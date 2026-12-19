@@ -113,6 +113,7 @@ CI runs these checks on every pull request (`.github/workflows/`):
 
 CodeQL (`codeql`: Python, C++ and the workflows) analyses every push, not
 pull requests, and weekly.
+Scorecard (`scorecard`) scores the repository weekly on `master`.
 
 ### The C++ solver
 
