@@ -101,7 +101,8 @@ CI runs these checks on every pull request (`.github/workflows/`):
   tighten, and only a `feat` commit may raise the tree budget.
 - `audit`: pip-audit over every `requirements*.txt` manifest, also daily.
 - `types`: pyright's error count against `pyright-baseline.json`; the run
-  on a push to `master` lowers the record as errors are fixed.
+  on a push to `master`, inside `ci gate`, lowers the record as errors are
+  fixed.
 - `lint`: pycodestyle (configured in `setup.cfg`) and pylint (configured in
   `.pylintrc`, errors and warnings only) over every tracked Python file,
   both pinned by hash in `requirements-lint.txt`.
@@ -122,10 +123,16 @@ CI runs these checks on every pull request (`.github/workflows/`):
   screen` lists test lines that assert a pinned dependency version.
 - `actionlint`: actionlint (a patched release, checksum-verified) and
   zizmor (pinned by hash in `.github/workflows/requirements.txt`) over every
-  workflow in `.github/workflows/`.
+  workflow in `.github/workflows/`; it runs only inside `ci gate`.
+- `ci gate`: on every pull request to `master` and every push to `master`,
+  runs `lint`, `types`, `actionlint`, pip-audit (`audit`) and CodeQL
+  (`codeql`) as its legs and ends in `aggregate`, which passes only when
+  every leg succeeded: a failed, cancelled or skipped leg fails it. `lint`
+  and `types` also run on their own on a pull request, and `audit` on its
+  own triggers.
 
-CodeQL (`codeql`: Python, C++ and the workflows) analyses every push, not
-pull requests, and weekly.
+CodeQL (`codeql`: Python, C++ and the workflows) analyses every push and
+weekly, and every pull request to `master` through `ci gate`.
 Scorecard (`scorecard`) scores the repository weekly on `master`.
 Dependabot (`.github/dependabot.yml`) proposes weekly updates to the
 actions, the root `requirements*.txt` pins and the zizmor pin.
