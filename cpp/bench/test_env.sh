@@ -38,6 +38,7 @@ check "unset" "$(probing)" 2
 check "prefixed name alone" "$(probing NONOGRAM_PROBING_MIN_SOLUTIONS=5)" 5
 check "bare name alone" "$(probing PROBING_MIN_SOLUTIONS=7)" 7
 check "both set, prefixed value wins" "$(probing NONOGRAM_PROBING_MIN_SOLUTIONS=3 PROBING_MIN_SOLUTIONS=7)" 3
+check "an empty prefixed name still wins" "$(probing NONOGRAM_PROBING_MIN_SOLUTIONS= PROBING_MIN_SOLUTIONS=7 2>/dev/null)" ""
 
 echo "no read site bypasses the helper"
 bypass=$(grep -n 'getenv("' "$root"/cpp/*.cpp)
