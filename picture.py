@@ -85,7 +85,9 @@ class SolveStrategy(Enum):
 class SolveState:
     PROBING_WINDOW = 100        # how many recent probes feed the yield estimate
     PROBING_THRESHOLD = 0.01    # disable probing once yield drops below this
-    PROBING_MIN_SOLUTIONS = int(os.environ.get('PROBING_MIN_SOLUTIONS', '2'))
+    PROBING_MIN_SOLUTIONS = int(os.environ.get(
+        'NONOGRAM_PROBING_MIN_SOLUTIONS',
+        os.environ.get('PROBING_MIN_SOLUTIONS', '2')))
 
     def __init__(self, print_progress=False):
         self.print_progress = print_progress
