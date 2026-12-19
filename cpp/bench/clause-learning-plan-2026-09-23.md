@@ -93,7 +93,7 @@ Next to `trail.row_unknown.assign(...)`: `trail.W = W; trail.cell_pos.assign(H *
 - [ ] **Step 5: Build, check exactness and cost**
 
 ```
-make -C /root/Nonogram/cpp solver stats
+make -C cpp solver stats
 taskset -c 5 ./solver ../nonograms/easy_medium/108      # Found 564,468
 taskset -c 5 ./solver ../nonograms/easy_large/7382       # Found 13,265,283
 NONOGRAM_MAX_NODES=150000 taskset -c 5 perf stat -e instructions:u ./solver ../nonograms/hard/3867   # "Found 6", instructions within 1% of 6.25G
@@ -103,8 +103,8 @@ If the instruction count rose more than 1%, the `push` helper is not inlined or 
 - [ ] **Step 6: Gate**
 
 ```
-taskset -c 4 python3 bench/nodes.py ./solver-stats -o /tmp/claude-0/-root-Nonogram/<session>/scratchpad/t1-nodes.jsonl --env NONOGRAM_STATE_CACHE_YIELD=0
-python3 bench/nodes.py --compare <reference>.jsonl /tmp/…/t1-nodes.jsonl
+taskset -c 4 python3 bench/nodes.py ./solver-stats -o /tmp/<tag>-nodes.jsonl --env NONOGRAM_STATE_CACHE_YIELD=0
+python3 bench/nodes.py --compare <reference>.jsonl /tmp/<tag>-nodes.jsonl
 ```
 Expected: `mismatches=0`, nodes equal except the four cycle-evicting hard puzzles.
 
@@ -228,7 +228,7 @@ tests/%: tests/%.cpp lines.cpp picture.cpp $(wildcard *.hpp)
 
 - [ ] **Step 2: Run it to see it fail**
 
-`make -C /root/Nonogram/cpp test` — expected: link error, `explain_deduction` undefined.
+`make -C cpp test` — expected: link error, `explain_deduction` undefined.
 
 - [ ] **Step 3: Implement**
 
@@ -279,7 +279,7 @@ For `explain_conflict` the sort key with `pos = -1` orders by position descendin
 
 - [ ] **Step 4: Run the tests**
 
-`make -C /root/Nonogram/cpp test` — expected `ok: N deductions, M conflicts explained` with both counts in the thousands.
+`make -C cpp test` — expected `ok: N deductions, M conflicts explained` with both counts in the thousands.
 
 - [ ] **Step 5: Commit**
 
@@ -340,7 +340,7 @@ Representation: `std::vector<int> arena` (clauses as `[n, lit0, lit1, ...]` at o
 ```
 Print `ok` and return 0 on success, 1 with a message on the first failure.
 
-- [ ] **Step 2: Run it to see it fail** — `make -C /root/Nonogram/cpp test`: compile error, no `clauses.hpp`.
+- [ ] **Step 2: Run it to see it fail** — `make -C cpp test`: compile error, no `clauses.hpp`.
 
 - [ ] **Step 3: Implement `clauses.hpp` / `clauses.cpp`** per the representation above. `propagate` is a template in the header. Keep `reduce()` out of line.
 

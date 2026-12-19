@@ -243,8 +243,9 @@ how soon the branch order finds a second solution, not the tree size.
 `bench/nodes.py --env NONOGRAM_<name>=value` passes the stats build's
 experiment knobs through; each is documented next to its definition in
 `search.cpp` with the numbers that kept it out of the shipped build. Every
-knob is read as `NONOGRAM_<name>`; the bare `<name>` is still read as a
-fallback, and the prefixed name wins when both are set:
+knob, like every other environment variable the solvers read, is read as
+`NONOGRAM_<name>`, with the bare `<name>` as a fallback that the prefixed name
+beats when both are set:
 
 | knob | what it changes |
 |---|---|
@@ -297,14 +298,14 @@ policy the stats build no longer carries:
   13, 23210 8.2), fewer than a block copy of the keys is worth.
 
 Three things hold in every build. `NONOGRAM_STATE_CACHE_MB` sets the
-state cache's budget (default 512; it starts small and doubles up to that). A count-mode
-run prints `progress: explored X% after Ys` once a minute, so a service's
-journal shows where a long run is. And SIGTERM or SIGINT stops the search
-at its next branch node instead of killing the process: the run then
-prints `Stopped by signal after Xs; explored Y% of the search space` and
-no `Found` line, so a `timeout 300 ./solver puzzle` still says how far it
-got, and two binaries can be compared on a puzzle that neither finishes by
-the fraction each reaches in the same time.
+state cache's budget (default 512; it starts small and doubles up to that).
+A count-mode run prints `progress: explored X% after Ys` once a minute, so a
+service's journal shows where a long run is. And SIGTERM or SIGINT stops the
+search at its next branch node instead of killing the process: the run then
+prints `Stopped by signal after Xs; explored Y% of the search space` and no
+`Found` line, so a `timeout 300 ./solver puzzle` still says how far it got,
+and two binaries can be compared on a puzzle that neither finishes by the
+fraction each reaches in the same time.
 
 ## House style
 

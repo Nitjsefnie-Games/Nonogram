@@ -95,7 +95,7 @@ New `cpp/clauses.hpp/.cpp`:
   `from_index`, sets forced cells through `Picture::set_known` + dirty marks +
   trail push with reason CLAUSE, returns the conflicting clause or none;
 - undo is by the existing trail revert (watches are lazy, nothing to undo);
-- database limit: keep at most `LEARN_MAX_CLAUSES` (default 50,000); when
+- database limit: keep at most `NONOGRAM_LEARN_MAX_CLAUSES` (default 50,000); when
   exceeded, delete half by LBD then activity, never a clause that is a reason
   on the current trail.
 
@@ -143,7 +143,7 @@ the most-constrained cell.
 ## 4. Flags and knobs
 
 - `--learn` (main.cpp): enables §3; default off.
-- `LEARN_MAX_CLAUSES`, `LEARN_MIN_LBD_KEEP` env knobs (stats build documents
+- `NONOGRAM_LEARN_MAX_CLAUSES`, `NONOGRAM_LEARN_MIN_LBD_KEEP` env knobs (stats build documents
   them in CONTRIBUTING's table).
 - `NONOGRAM_DEBUG_CACHE_STATS=1` prints: conflicts analysed, clauses learned / deleted,
   average clause length, cells forced by clauses, probe conflicts learned.
@@ -158,7 +158,7 @@ the most-constrained cell.
    single member of it does not (local minimality).
 3. Unit tests for the clause store: propagation and conflict detection on
    hand-built clause sets, watch invariants after trail reverts.
-4. Learned clauses are implied: in the stats build, `LEARN_CHECK=1` re-derives
+4. Learned clauses are implied: in the stats build, `NONOGRAM_LEARN_CHECK=1` re-derives
    each learned clause by a bounded search (or at least checks it against
    every solution found) on small puzzles.
 
@@ -189,7 +189,7 @@ practice (see CONTRIBUTING "The C++ solver").
 ## 8. Open input: the GANAK verdict
 
 Two-hour GANAK runs on pikachu and 9892 were started 2026-09-23 ~01:40 CEST
-(`/tmp/claude-0/-root-Nonogram/625aa262-ae05-4e18-800c-b94f7b534fae/scratchpad/ganak-*-2h.log`).
+(`/tmp/<tag>-ganak-*-2h.log`).
 If GANAK counts either, the tree under learning plus component caching is
 orders of magnitude smaller than ours and this design proceeds as written. If
 both time out in the counting phase, phase 1 is still worth its measurement
