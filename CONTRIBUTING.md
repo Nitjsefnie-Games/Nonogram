@@ -156,11 +156,11 @@ what changed is the training set and the code since. Count a change on
 the plain build (instructions repeat to 7 digits there, and PGO's
 inlining decisions move with the profile); ship and rebench the PGO one,
 re-checking `bench/harness.py gate` on it. A change to per-node work is
-also counted at `MAX_NODES=1500000` on hard/3867: the first 150k nodes
-are the top of the tree, large propagations and hardly any region
-searches, while the deep tree is mostly small region-search nodes, and a
-per-node cost weighs two to three times more there (the region key kept
-incrementally: -1.2% at 150k nodes, -2.7% at 1.5M). `./solver <puzzle> --balance 6` switches
+also counted at `NONOGRAM_MAX_NODES=1500000` on hard/3867: the first
+150k nodes are the top of the tree, large propagations and hardly any
+region searches, while the deep tree is mostly small region-search nodes,
+and a per-node cost weighs two to three times more there (the region key
+kept incrementally: -1.2% at 150k nodes, -2.7% at 1.5M). `./solver <puzzle> --balance 6` switches
 the branch score to `6*min - max` of the two probe fills, which shrinks
 exhaustive trees on hard unique puzzles several-fold (11-Dom 217k -> 28k
 nodes) but changes where a `--max N` run on a many-solution puzzle stops;
@@ -180,8 +180,8 @@ perf stat -e instructions:u,branch-misses:u ./solver <puzzle> --anytime --max 10
 ```
 
 Instructions retired repeat to 7 digits run to run. A count run sets
-`STATE_CACHE_YIELD=0` (as `nodes.py` does) so the state cache's gate is
-inert and the count is the cache always on. Until 2026-09-26 that
+`NONOGRAM_STATE_CACHE_YIELD=0` (as `nodes.py` does) so the state cache's
+gate is inert and the count is the cache always on. Until 2026-09-26 that
 override was what made a count reproducible at all: the gate and the
 table's eviction decided on measured cycles, and on a puzzle where the
 gate fired (easy_medium/12130) the tree and the count moved with
@@ -211,11 +211,12 @@ It runs about 50x slower and its totals match `instructions:u` within
 (alignment), so to ask which function moved between two release
 binaries, run callgrind on the release binaries without `--dump-instr`.
 
-`make stats` builds `solver-stats`, which with `DEBUG_CACHE_STATS=1` prints
-line-cache and probe statistics to stderr (lookups, misses, deductions per
-entry, lookups per probe, branch nodes). `LINE_CACHE_LEGACY=1` forces the
-string-keyed cache used for lines longer than 128 cells, for differential
-testing of the packed-key one. Neither affects results.
+`make stats` builds `solver-stats`, which with
+`NONOGRAM_DEBUG_CACHE_STATS=1` prints line-cache and probe statistics to
+stderr (lookups, misses, deductions per entry, lookups per probe, branch
+nodes). `NONOGRAM_LINE_CACHE_LEGACY=1` forces the string-keyed cache used
+for lines longer than 128 cells, for differential testing of the
+packed-key one. Neither affects results.
 
 A change to the search itself (branch heuristic, probing policy) is judged
 on branch-node counts, which are deterministic, rather than on wall time:
@@ -239,28 +240,30 @@ solution puzzles that do exercise it are `easy_large/6574`, `easy_large/5281`
 and `easy_medium/8098` (9-Dom). And the survey puzzles
 in `bench/survey/` have many solutions, so a `--max 2` run there measures
 how soon the branch order finds a second solution, not the tree size.
-`bench/nodes.py --env NAME=value` passes the stats build's experiment
-knobs through; each is documented next to its definition in `search.cpp`
-with the numbers that kept it out of the shipped build:
+`bench/nodes.py --env NONOGRAM_<name>=value` passes the stats build's
+experiment knobs through; each is documented next to its definition in
+`search.cpp` with the numbers that kept it out of the shipped build. Every
+knob is read as `NONOGRAM_<name>`; the bare `<name>` is still read as a
+fallback, and the prefixed name wins when both are set:
 
 | knob | what it changes |
 |---|---|
-| `BRANCH_K=k` | branch score `k*min - max` instead of min with the balanced tie-break |
-| `ANYTIME_TB=1/2` | anytime-mode tie-break on the max toward larger / smaller min |
-| `BRANCH_MAX=1` | the anytime order (larger probe fill first) in every mode: clears dead and sparse subtrees fast (pikachu 47% of the space in 300 s against 10%) but exhaustive trees grow, corpus +24% nodes and 9x probes (9-Dom 3k -> 114k nodes), so not shipped |
-| `FIRST_VAL=1` | explore the branch value whose probe settled fewer cells first |
-| `NO_SKIP=1` | never latch the probing shut-off |
-| `SMALL_NOPROBE=n` | branch without probing at non-root nodes with at most n unknown cells (shipped: 47; 0 disables) |
-| `PROBE_WINDOW`, `PROBE_THRESH` | the shut-off's yield window and threshold |
-| `DEAD_WINDOW`, `DEAD_FRAC` | the dead-work watchdog's window and fraction |
-| `EARLY_SOLVE=1` | anytime: stop the probe pass at a probe that completes the grid |
-| `NO_PROBE_SKIP=1` | probe every cell both ways even when an earlier probe of the same pass already bounds the fill below the best branch score (the skip is on in the shipped min-balanced and anytime-max orders; corpus probes -14.5%, counts and strategy labels unchanged) |
-| `PROBE_MEMO=1` | answer a probe from its memo while none of the lines it solved (the lines of the cells it settled) has had a committed change since: same outcome and fill, tree bit-for-bit the same (corpus gate 0 mismatches, probes -19.9%). Instructions 3867 (150k nodes) -5.3%, 7382 -3.8%, 12130 -0.4%, but cycles on a quiet core (medians of 7) 3867 +0.3%, 7382 +3.6%, 12130 +3.0%: it answers the short cache-hot probes and pays memo-line and stamp loads plus a 32-byte store per probe. Not shipped |
-| `DEBUG_IMPL=1/2` | implication graph with contrapositive edges: count / act |
-| `NO_STATE_CACHE=1` | count mode without the region state cache (the count of a region's state, keyed by its line keys, reused when another branch order reaches it; it also serves the region split, so a split-off region seen before is a hit at its search's root) |
-| `STATE_CACHE_PROBE_ONLY=1` | key and look up every node but never take a hit: the instruction delta against `NO_STATE_CACHE=1` is the cache's own cost |
-| `STATE_CACHE_YIELD=<x>` | the state cache's per-node-size gate: a size bucket stops using the cache while the branch nodes its hits save per lookup fall below x (default 0.1). The gate and the table's eviction ranked by cycle counters until 2026-09-26, so a long run's tree was not bit-for-bit reproducible (the four puzzles whose table evicts, hard/3867, 23210, 30532 and 38332, moved by thousands of nodes between two runs of one binary); both go by branch-node counts now, and the tree is the same on every run. On the corpus the gate does not fire, and `0` makes it inert, which is what `nodes.py` passes. Unlike the other knobs it is read by the shipped build too, so a release binary's count can be taken with the gate inert |
-| `DEBUG_CACHE_STATS=1` | the counters themselves, including the latched dead/live subtree histogram and the state cache's lookups, hits and evictions |
+| `NONOGRAM_BRANCH_K=k` | branch score `k*min - max` instead of min with the balanced tie-break |
+| `NONOGRAM_ANYTIME_TB=1/2` | anytime-mode tie-break on the max toward larger / smaller min |
+| `NONOGRAM_BRANCH_MAX=1` | the anytime order (larger probe fill first) in every mode: clears dead and sparse subtrees fast (pikachu 47% of the space in 300 s against 10%) but exhaustive trees grow, corpus +24% nodes and 9x probes (9-Dom 3k -> 114k nodes), so not shipped |
+| `NONOGRAM_FIRST_VAL=1` | explore the branch value whose probe settled fewer cells first |
+| `NONOGRAM_NO_SKIP=1` | never latch the probing shut-off |
+| `NONOGRAM_SMALL_NOPROBE=n` | branch without probing at non-root nodes with at most n unknown cells (shipped: 47; 0 disables) |
+| `NONOGRAM_PROBE_WINDOW`, `NONOGRAM_PROBE_THRESH` | the shut-off's yield window and threshold |
+| `NONOGRAM_DEAD_WINDOW`, `NONOGRAM_DEAD_FRAC` | the dead-work watchdog's window and fraction |
+| `NONOGRAM_EARLY_SOLVE=1` | anytime: stop the probe pass at a probe that completes the grid |
+| `NONOGRAM_NO_PROBE_SKIP=1` | probe every cell both ways even when an earlier probe of the same pass already bounds the fill below the best branch score (the skip is on in the shipped min-balanced and anytime-max orders; corpus probes -14.5%, counts and strategy labels unchanged) |
+| `NONOGRAM_PROBE_MEMO=1` | answer a probe from its memo while none of the lines it solved (the lines of the cells it settled) has had a committed change since: same outcome and fill, tree bit-for-bit the same (corpus gate 0 mismatches, probes -19.9%). Instructions 3867 (150k nodes) -5.3%, 7382 -3.8%, 12130 -0.4%, but cycles on a quiet core (medians of 7) 3867 +0.3%, 7382 +3.6%, 12130 +3.0%: it answers the short cache-hot probes and pays memo-line and stamp loads plus a 32-byte store per probe. Not shipped |
+| `NONOGRAM_DEBUG_IMPL=1/2` | implication graph with contrapositive edges: count / act |
+| `NONOGRAM_NO_STATE_CACHE=1` | count mode without the region state cache (the count of a region's state, keyed by its line keys, reused when another branch order reaches it; it also serves the region split, so a split-off region seen before is a hit at its search's root) |
+| `NONOGRAM_STATE_CACHE_PROBE_ONLY=1` | key and look up every node but never take a hit: the instruction delta against `NONOGRAM_NO_STATE_CACHE=1` is the cache's own cost |
+| `NONOGRAM_STATE_CACHE_YIELD=<x>` | the state cache's per-node-size gate: a size bucket stops using the cache while the branch nodes its hits save per lookup fall below x (default 0.1). The gate and the table's eviction ranked by cycle counters until 2026-09-26, so a long run's tree was not bit-for-bit reproducible (the four puzzles whose table evicts, hard/3867, 23210, 30532 and 38332, moved by thousands of nodes between two runs of one binary); both go by branch-node counts now, and the tree is the same on every run. On the corpus the gate does not fire, and `0` makes it inert, which is what `nodes.py` passes. Unlike the other knobs it is read by the shipped build too, so a release binary's count can be taken with the gate inert |
+| `NONOGRAM_DEBUG_CACHE_STATS=1` | the counters themselves, including the latched dead/live subtree histogram and the state cache's lookups, hits and evictions |
 
 Measured on the partially solved class (explored fraction and count after
 60-300 s on one core, build 6b570c1b3) and not shipped, each a search
@@ -293,8 +296,8 @@ policy the stats build no longer carries:
   trail: probes settle 8-13 cells on average (3867 9.8, 7382 12.8, pikachu
   13, 23210 8.2), fewer than a block copy of the keys is worth.
 
-Three things hold in every build. `STATE_CACHE_MB` sets the state cache's
-budget (default 512; it starts small and doubles up to that). A count-mode
+Three things hold in every build. `NONOGRAM_STATE_CACHE_MB` sets the
+state cache's budget (default 512; it starts small and doubles up to that). A count-mode
 run prints `progress: explored X% after Ys` once a minute, so a service's
 journal shows where a long run is. And SIGTERM or SIGINT stops the search
 at its next branch node instead of killing the process: the run then

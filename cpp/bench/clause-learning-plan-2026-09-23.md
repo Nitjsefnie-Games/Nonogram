@@ -14,8 +14,8 @@
 
 - Every commit lands on `master`, one task per commit, message in the repository's shape (subject `solver: …`, body with the numbers), trailer `Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>`; stage explicit paths.
 - `.gitignore` is deny-by-default: a new file needs its path named back (`cpp/tests/` is not yet allowed; Task 2 adds `!/cpp/tests/`, `/cpp/tests/*`, `!/cpp/tests/*.cpp`).
-- The shipped build must not change when `--learn` is off: every new hook is behind `g_learn` (a `const bool` read once) or a `constexpr false` in the default build; report `perf stat -e instructions:u` on `MAX_NODES=150000 ./solver ../nonograms/hard/3867` before and after each task (reference 6.25G; drift beyond 1% needs a folded hook).
-- Exactness gate after Tasks 1, 4, 5, 6: `python3 bench/nodes.py ./solver-stats -o /tmp/<tag>-nodes.jsonl --env STATE_CACHE_YIELD=0` (with `--env LEARN=1` from Task 5 on, see Task 5 for how the env flag maps to `--learn`), then `python3 bench/nodes.py --compare <reference>.jsonl <tag>.jsonl`: `mismatches=0`, and no puzzle with more nodes except hard/3867, hard/23210, hard/30532, hard/38332 by a few thousand (their state cache evicts by measured cycles). The reference is the same command on a stats build of `master` before Task 1; keep its jsonl.
+- The shipped build must not change when `--learn` is off: every new hook is behind `g_learn` (a `const bool` read once) or a `constexpr false` in the default build; report `perf stat -e instructions:u` on `NONOGRAM_MAX_NODES=150000 ./solver ../nonograms/hard/3867` before and after each task (reference 6.25G; drift beyond 1% needs a folded hook).
+- Exactness gate after Tasks 1, 4, 5, 6: `python3 bench/nodes.py ./solver-stats -o /tmp/<tag>-nodes.jsonl --env NONOGRAM_STATE_CACHE_YIELD=0` (with `--env NONOGRAM_LEARN=1` from Task 5 on, see Task 5 for how the env flag maps to `--learn`), then `python3 bench/nodes.py --compare <reference>.jsonl <tag>.jsonl`: `mismatches=0`, and no puzzle with more nodes except hard/3867, hard/23210, hard/30532, hard/38332 by a few thousand (their state cache evicts by measured cycles). The reference is the same command on a stats build of `master` before Task 1; keep its jsonl.
 - Never run more than one solver at a time on core 11 (a count unit may be running there); use cores 3-10 with `taskset -c N`.
 - No other solver of ours may be running while timing anything.
 - One action per shell command; long runs go to the background and their output files are read afterwards.
@@ -96,14 +96,14 @@ Next to `trail.row_unknown.assign(...)`: `trail.W = W; trail.cell_pos.assign(H *
 make -C /root/Nonogram/cpp solver stats
 taskset -c 5 ./solver ../nonograms/easy_medium/108      # Found 564,468
 taskset -c 5 ./solver ../nonograms/easy_large/7382       # Found 13,265,283
-MAX_NODES=150000 taskset -c 5 perf stat -e instructions:u ./solver ../nonograms/hard/3867   # "Found 6", instructions within 1% of 6.25G
+NONOGRAM_MAX_NODES=150000 taskset -c 5 perf stat -e instructions:u ./solver ../nonograms/hard/3867   # "Found 6", instructions within 1% of 6.25G
 ```
 If the instruction count rose more than 1%, the `push` helper is not inlined or `cell_pos` writes miss: check `-fopt-info-inline` on `push`.
 
 - [ ] **Step 6: Gate**
 
 ```
-taskset -c 4 python3 bench/nodes.py ./solver-stats -o /tmp/claude-0/-root-Nonogram/<session>/scratchpad/t1-nodes.jsonl --env STATE_CACHE_YIELD=0
+taskset -c 4 python3 bench/nodes.py ./solver-stats -o /tmp/claude-0/-root-Nonogram/<session>/scratchpad/t1-nodes.jsonl --env NONOGRAM_STATE_CACHE_YIELD=0
 python3 bench/nodes.py --compare <reference>.jsonl /tmp/…/t1-nodes.jsonl
 ```
 Expected: `mismatches=0`, nodes equal except the four cycle-evicting hard puzzles.
@@ -362,7 +362,7 @@ git commit -m "solver: a clause store with two watched literals (not yet wired i
 
 **Interfaces:**
 - Consumes: `ClauseStore` (Task 3), `Trail::push` (Task 1).
-- Produces: `const bool g_learn` semantics: `solve(..., learn=true)` sets a namespace-scope `bool g_learn_mode` read by the hooks; the stats build also honours `LEARN=1` in the environment so `bench/nodes.py --env LEARN=1` gates the mode. `Trail` gains `std::size_t clause_next = 0` (first trail index not yet clause-propagated). A global `ClauseStore g_clauses` and `int g_conflict_clause = -1`, `int g_conflict_line = -1; bool g_conflict_line_is_col`.
+- Produces: `const bool g_learn` semantics: `solve(..., learn=true)` sets a namespace-scope `bool g_learn_mode` read by the hooks; the stats build also honours `NONOGRAM_LEARN=1` in the environment so `bench/nodes.py --env NONOGRAM_LEARN=1` gates the mode. `Trail` gains `std::size_t clause_next = 0` (first trail index not yet clause-propagated). A global `ClauseStore g_clauses` and `int g_conflict_clause = -1`, `int g_conflict_line = -1; bool g_conflict_line_is_col`.
 
 - [ ] **Step 1: Record which line failed**
 
@@ -396,11 +396,11 @@ Clause propagation inside a probe runs on the probe trail only (literals set by 
 
 - [ ] **Step 5: `--learn` plumbing**
 
-`search.hpp`: add `bool learn = false` parameter; `solve()` sets `g_learn_mode = learn || (stats build: getenv("LEARN"))`, and when on: `g_clauses.init(H * W, max_clauses)` with `max_clauses` from `LEARN_MAX_CLAUSES` (default 50000). `main.cpp`: parse `--learn`, pass it, add one usage line: `--learn  Learn a clause from every contradiction (count mode)`.
+`search.hpp`: add `bool learn = false` parameter; `solve()` sets `g_learn_mode = learn || (stats build: env_knob("LEARN"))`, and when on: `g_clauses.init(H * W, max_clauses)` with `max_clauses` from `NONOGRAM_LEARN_MAX_CLAUSES` (default 50000). `main.cpp`: parse `--learn`, pass it, add one usage line: `--learn  Learn a clause from every contradiction (count mode)`.
 
 - [ ] **Step 6: Build, verify identical behaviour, gate**
 
-With no clauses ever added, `--learn` must give the same tree: `DEBUG_CACHE_STATS=1 ./solver-stats ../nonograms/easy_large/7382 --learn` and without: same `branch-nodes=` and count. Instructions on the 3867 budget without `--learn` within 1% of 6.25G. Gate (`--env LEARN=1`): 0 mismatches, nodes unchanged.
+With no clauses ever added, `--learn` must give the same tree: `NONOGRAM_DEBUG_CACHE_STATS=1 ./solver-stats ../nonograms/easy_large/7382 --learn` and without: same `branch-nodes=` and count. Instructions on the 3867 budget without `--learn` within 1% of 6.25G. Gate (`--env NONOGRAM_LEARN=1`): 0 mismatches, nodes unchanged.
 
 - [ ] **Step 7: Commit** — `git add cpp/search.cpp cpp/search.hpp cpp/main.cpp cpp/Makefile` then `git commit -m "solver: --learn wires clause propagation into the fixpoint loop (no clauses learned yet)"`.
 
@@ -460,15 +460,15 @@ In `solve_real`: `if (!propagate(...)) { if (g_learn_mode) analyze_conflict(trai
 
 - [ ] **Step 4: Stats**
 
-Counters `g_stat_conflicts`, `g_stat_learnt`, `g_stat_learnt_lits`, `g_stat_clause_forced`, `g_stat_clause_conflicts`, printed in the `DEBUG_CACHE_STATS` block as `cache-stats: learn conflicts=… clauses=… avg-len=… forced-by-clauses=… clause-conflicts=…`.
+Counters `g_stat_conflicts`, `g_stat_learnt`, `g_stat_learnt_lits`, `g_stat_clause_forced`, `g_stat_clause_conflicts`, printed in the `NONOGRAM_DEBUG_CACHE_STATS` block as `cache-stats: learn conflicts=… clauses=… avg-len=… forced-by-clauses=… clause-conflicts=…`.
 
 - [ ] **Step 5: Verify implied clauses (stats build)**
 
-`LEARN_CHECK=1`: after `solve()` returns on a puzzle with ≤ 10,000 solutions, re-run a plain count with every learned clause asserted as hard constraints… simpler and sufficient: in the stats build keep every solution's grid when `LEARN_CHECK=1` and a `--print`-style callback is possible, and at the end check that every learned clause is satisfied by every solution; do it on `easy_medium/108` (564,468 solutions is too many to store: use `nonograms/easy_small/*` and `trivial/*`, which have few) — add a `bench/learn_check.sh` that runs the stats build over `easy_small` with `LEARN_CHECK=1 LEARN=1` and fails on any `clause violated` line.
+`NONOGRAM_LEARN_CHECK=1`: after `solve()` returns on a puzzle with ≤ 10,000 solutions, re-run a plain count with every learned clause asserted as hard constraints… simpler and sufficient: in the stats build keep every solution's grid when `NONOGRAM_LEARN_CHECK=1` and a `--print`-style callback is possible, and at the end check that every learned clause is satisfied by every solution; do it on `easy_medium/108` (564,468 solutions is too many to store: use `nonograms/easy_small/*` and `trivial/*`, which have few) — add a `bench/learn_check.sh` that runs the stats build over `easy_small` with `NONOGRAM_LEARN_CHECK=1 NONOGRAM_LEARN=1` and fails on any `clause violated` line.
 
 - [ ] **Step 6: Gate and measure**
 
-Gate with `--env LEARN=1`: 0 mismatches; `--compare` against the reference: no puzzle with more nodes; report the total node and probe deltas. Then the sweep: for each of 9892 12548 19080 20058 13480: `taskset -c 10 timeout 300 ./solver ../nonograms/partially_solved/<p> --learn > /tmp/…/learn-<p>.log 2>&1`, read the last `progress:` line, compare with the baseline table (9892 50.037% / 722M; 12548 0.000016% / 2.2M; 19080 ~0% / 61G; 20058 ~0% / 1.6G; 13480 10.55% / 13.3G).
+Gate with `--env NONOGRAM_LEARN=1`: 0 mismatches; `--compare` against the reference: no puzzle with more nodes; report the total node and probe deltas. Then the sweep: for each of 9892 12548 19080 20058 13480: `taskset -c 10 timeout 300 ./solver ../nonograms/partially_solved/<p> --learn > /tmp/…/learn-<p>.log 2>&1`, read the last `progress:` line, compare with the baseline table (9892 50.037% / 722M; 12548 0.000016% / 2.2M; 19080 ~0% / 61G; 20058 ~0% / 1.6G; 13480 10.55% / 13.3G).
 
 - [ ] **Step 7: Commit** — `solver: --learn learns a 1UIP clause from every committed contradiction` with the gate and sweep numbers in the body.
 
@@ -485,7 +485,7 @@ Gate with `--env LEARN=1`: 0 mismatches; `--compare` against the reference: no p
 
 - [ ] **Step 3:** When both probes of a cell contradict, both clauses are learned and the node returns dead as before.
 
-- [ ] **Step 4:** Gate (`--env LEARN=1`, 0 mismatches, no puzzle with more nodes) and the same sweep as Task 5; report both.
+- [ ] **Step 4:** Gate (`--env NONOGRAM_LEARN=1`, 0 mismatches, no puzzle with more nodes) and the same sweep as Task 5; report both.
 
 - [ ] **Step 5: Commit** — `solver: --learn learns from every contradicting probe, and forced cells carry that clause as their reason`.
 
@@ -493,7 +493,7 @@ Gate with `--env LEARN=1`: 0 mismatches; `--compare` against the reference: no p
 
 ### Task 7: CONTRIBUTING
 
-- [ ] Add `--learn` to "The C++ solver": what it does, the phase-1 limits (chronological backtracking, unchanged decisions), the knobs `LEARN_MAX_CLAUSES` / `LEARN=1` (stats build) / `LEARN_CHECK=1`, the gate numbers from Task 6, the sweep table before/after, and the corpus instruction deltas on the 3867 budget, 7382, 12130, 23210 with `--learn` on. State plainly whether it ships as the default (only if no corpus puzzle loses more than noise) or stays a flag.
+- [ ] Add `--learn` to "The C++ solver": what it does, the phase-1 limits (chronological backtracking, unchanged decisions), the knobs `NONOGRAM_LEARN_MAX_CLAUSES` / `NONOGRAM_LEARN=1` (stats build) / `NONOGRAM_LEARN_CHECK=1`, the gate numbers from Task 6, the sweep table before/after, and the corpus instruction deltas on the 3867 budget, 7382, 12130, 23210 with `--learn` on. State plainly whether it ships as the default (only if no corpus puzzle loses more than noise) or stays a flag.
 - [ ] Commit: `git add CONTRIBUTING.md` — `docs: the --learn mode, its knobs and its numbers`.
 
 ---
