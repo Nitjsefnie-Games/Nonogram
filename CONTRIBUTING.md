@@ -276,6 +276,16 @@ the fraction each reaches in the same time.
   `picture.py`, search control in `search.py`, parsing in `puzzle_io.py`.
 - There is no linter or formatter config. Match the surrounding file.
 
+## Commit messages
+
+Every commit message follows Conventional Commits:
+`type(scope)!: subject`, the scope and `!` optional, the type one of
+`build`, `chore`, `ci`, `docs`, `feat`, `fix`, `perf`, `refactor`,
+`revert`, `style` or `test`. A breaking change carries `!`. Take the scope
+from the area the commit is about (`fix(solver): ...`, `perf(cpp): ...`,
+`docs(corpus): ...`). Messages an automation writes (a bot commit, a
+Dependabot prefix) follow it too.
+
 ## Pull requests
 
 Small and single-purpose. Include what changed and why, the corpus result
