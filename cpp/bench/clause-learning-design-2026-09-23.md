@@ -95,9 +95,9 @@ New `cpp/clauses.hpp/.cpp`:
   `from_index`, sets forced cells through `Picture::set_known` + dirty marks +
   trail push with reason CLAUSE, returns the conflicting clause or none;
 - undo is by the existing trail revert (watches are lazy, nothing to undo);
-- database limit: keep at most `NONOGRAM_LEARN_MAX_CLAUSES` (default 50,000); when
-  exceeded, delete half by LBD then activity, never a clause that is a reason
-  on the current trail.
+- database limit: keep at most `NONOGRAM_LEARN_MAX_CLAUSES` (default 50,000);
+  when exceeded, delete half by LBD then activity, never a clause that is a
+  reason on the current trail.
 
 `propagate_t` becomes: drain rows, drain columns, clause-propagate the cells
 set since the last clause pass, repeat until no queue and no new cells.
@@ -143,10 +143,11 @@ the most-constrained cell.
 ## 4. Flags and knobs
 
 - `--learn` (main.cpp): enables §3; default off.
-- `NONOGRAM_LEARN_MAX_CLAUSES`, `NONOGRAM_LEARN_MIN_LBD_KEEP` env knobs (stats build documents
-  them in CONTRIBUTING's table).
-- `NONOGRAM_DEBUG_CACHE_STATS=1` prints: conflicts analysed, clauses learned / deleted,
-  average clause length, cells forced by clauses, probe conflicts learned.
+- `NONOGRAM_LEARN_MAX_CLAUSES`, `NONOGRAM_LEARN_MIN_LBD_KEEP` env knobs (stats
+  build documents them in CONTRIBUTING's table).
+- `NONOGRAM_DEBUG_CACHE_STATS=1` prints: conflicts analysed, clauses learned /
+  deleted, average clause length, cells forced by clauses, probe conflicts
+  learned.
 
 ## 5. Correctness gates (every task)
 
@@ -158,9 +159,9 @@ the most-constrained cell.
    single member of it does not (local minimality).
 3. Unit tests for the clause store: propagation and conflict detection on
    hand-built clause sets, watch invariants after trail reverts.
-4. Learned clauses are implied: in the stats build, `NONOGRAM_LEARN_CHECK=1` re-derives
-   each learned clause by a bounded search (or at least checks it against
-   every solution found) on small puzzles.
+4. Learned clauses are implied: in the stats build, `NONOGRAM_LEARN_CHECK=1`
+   re-derives each learned clause by a bounded search (or at least checks it
+   against every solution found) on small puzzles.
 
 ## 6. Performance metrics
 
