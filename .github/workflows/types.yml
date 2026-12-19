@@ -4,10 +4,14 @@ on:
   push:
     branches: [main, master]
   workflow_dispatch:
+  workflow_call:
+    secrets:
+      MASTER_PUSH_DEPLOY_KEY:
+        required: true
 permissions:
   contents: read
 concurrency:
-  group: types-${{ github.event_name == 'push' && github.sha || github.ref }}
+  group: ${{ github.workflow == 'types' && format('types-{0}', github.event_name == 'push' && github.sha || github.ref) || format('types-called-{0}', github.run_id) }}
   cancel-in-progress: true
 jobs:
   types:
