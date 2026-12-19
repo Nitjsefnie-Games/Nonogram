@@ -86,6 +86,23 @@ numbers on a loaded machine are noise and will be treated as such.
 A PR that adds a real regression suite (a handful of puzzles with known
 solutions, asserted end to end) is welcome on its own.
 
+CI runs these checks on every pull request (`.github/workflows/`):
+
+- `secrets`: gitleaks over the working tree and the whole git history, and
+  the commit-scope rule under [Commit messages](#commit-messages).
+- `comment share`: each tracked source file's comment share, against a 15%
+  target for an unrecorded file; records in `.github/comment-share.json`
+  only tighten.
+- `size baseline`: each file's line count against its type's ceiling, and
+  the `tests/` tree's total line count against its budget; records only
+  tighten, and only a `feat` commit may raise the tree budget.
+- `audit`: pip-audit over every `requirements*.txt` manifest, also daily.
+- `types`: pyright's error count against `pyright-baseline.json`; the run
+  on a push to `master` lowers the record as errors are fixed.
+- `pr gate` checks the description against the pull-request template and
+  each commit's Conventional Commits subject and attribution; `pin test
+  screen` lists test lines that assert a pinned dependency version.
+
 ### The C++ solver
 
 `cpp/` has its own gate and benchmark protocol; a performance claim about
@@ -285,6 +302,11 @@ Every commit message follows Conventional Commits:
 from the area the commit is about (`fix(solver): ...`, `perf(cpp): ...`,
 `docs(corpus): ...`). Messages an automation writes (a bot commit, a
 Dependabot prefix) follow it too.
+
+A workflow's `name:` is a commit scope only with the `ci` type: `ci(claim)`
+changes the workflow, while `fix(claim)` would claim to fix some other file.
+The `secrets` workflow's commit-scopes step fails a pull request commit whose
+scope names a workflow while its type is not `ci`.
 
 ## Pull requests
 
