@@ -12,7 +12,7 @@ def load_clues(filename):
         elif line[0] == '#':
             continue
         elif line == '---':
-            rows, cols = cols,rows
+            rows, cols = cols, rows
         else:
             cols.append([int(x) for x in line.split()])
     return rows, cols
