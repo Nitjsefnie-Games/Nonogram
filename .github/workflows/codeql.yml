@@ -1,9 +1,7 @@
 name: codeql
 
-# Findings land in the Security tab, not a red build.
-
 on:
-  # Not pull_request: SARIF goes up against the event's SHA, not the PR head.
+  # Every branch: Scorecard's SAST check wants commits analysed before master.
   push:
     paths-ignore:
       - '**/*.md'
@@ -34,11 +32,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # actions: the workflows; python: the solver; c-cpp: cpp/, built by hand.
           - language: actions
             build-mode: none
           - language: python
             build-mode: none
-          # Manual: the Makefile links statically with LTO.
           - language: c-cpp
             build-mode: manual
 
