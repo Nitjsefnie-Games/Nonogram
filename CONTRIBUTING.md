@@ -111,6 +111,9 @@ CI runs these checks on every pull request (`.github/workflows/`):
   each commit's Conventional Commits subject and attribution; `pin test
   screen` lists test lines that assert a pinned dependency version.
 
+CodeQL (`codeql`: Python, C++ and the workflows) analyses every push, not
+pull requests, and weekly.
+
 ### The C++ solver
 
 `cpp/` has its own gate and benchmark protocol; a performance claim about
