@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "env.hpp"
 #include "picture.hpp"
 #include "puzzle_io.hpp"
 #include "search.hpp"
@@ -219,7 +220,7 @@ int main(int argc, char** argv) {
         std::printf("Estimating solution count via %lld Knuth dives...\n", estimate_dives);
         std::fflush(stdout);
         auto t0 = std::chrono::steady_clock::now();
-        const char* se = std::getenv("ESTIMATE_SEED");
+        const char* se = env_knob("ESTIMATE_SEED");
         unsigned long seed = se ? std::strtoul(se, nullptr, 10) : 0xC0FFEEUL;
         double est = estimate_solutions(clues.rows, clues.cols, static_cast<long>(estimate_dives), seed);
         double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
