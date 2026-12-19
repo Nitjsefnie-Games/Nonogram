@@ -1,0 +1,61 @@
+name: actionlint
+
+on:
+  push:
+    # Default branch only: a pull-request head would run twice.
+    branches: [master]
+    paths-ignore: [CONTRIBUTING.md, README.md, LICENSE]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: actionlint-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  actionlint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      # Fork release: stock 1.7.12 rejects claim.yml's `queue: max`
+      # (rhysd/actionlint#657); return to rhysd's once it ships the key.
+      NONOGRAM_ACTIONLINT_VERSION: 1.7.12-queue.3
+      NONOGRAM_ACTIONLINT_REPO: Nitjsefnie-OSC/actionlint
+      NONOGRAM_ACTIONLINT_SHA256: 56693f8e7182360d8ecb67cbfc39cc674cde5d1b510507fff562b158bb4fc7bc
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+
+      - name: Install actionlint
+        run: |
+          tarball="actionlint_${NONOGRAM_ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          .github/scripts/download.sh \
+            "https://github.com/${NONOGRAM_ACTIONLINT_REPO}/releases/download/v${NONOGRAM_ACTIONLINT_VERSION}/${tarball}" "$tarball"
+          echo "${NONOGRAM_ACTIONLINT_SHA256}  ${tarball}" | sha256sum -c -
+          tar -xzf "$tarball" actionlint
+          ./actionlint --version
+
+      - name: Install zizmor
+        id: install_zizmor
+        run: |
+          .github/scripts/retry.sh python3 -m pip install --require-hashes --only-binary=:all: -r .github/workflows/requirements.txt
+
+      - name: actionlint
+        run: ./actionlint -color .github/workflows/*.yml
+
+      - name: zizmor
+        # Runs after a red actionlint, not after a failed install.
+        if: ${{ !cancelled() && steps.install_zizmor.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: zizmor --no-progress .github/workflows/

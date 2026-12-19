@@ -110,6 +110,9 @@ CI runs these checks on every pull request (`.github/workflows/`):
 - `pr gate` checks the description against the pull-request template and
   each commit's Conventional Commits subject and attribution; `pin test
   screen` lists test lines that assert a pinned dependency version.
+- `actionlint`: actionlint (a patched release, checksum-verified) and
+  zizmor (pinned by hash in `.github/workflows/requirements.txt`) over every
+  workflow in `.github/workflows/`.
 
 CodeQL (`codeql`: Python, C++ and the workflows) analyses every push, not
 pull requests, and weekly.

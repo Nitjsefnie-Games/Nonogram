@@ -42,6 +42,11 @@
 !/.github/workflows/lint.yml
 !/.github/workflows/codeql.yml
 !/.github/workflows/scorecard.yml
+!/.github/workflows/actionlint.yml
+!/.github/workflows/requirements.txt
+!/.github/scripts/
+/.github/scripts/*
+!/.github/scripts/*.sh
 !/.github/comment-share.json
 !/.github/size-baseline.json
 !/.github/dependabot.yml
