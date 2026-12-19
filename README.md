@@ -67,7 +67,7 @@ clue (`0`). Lines starting with `#` are ignored.
 
 ## Install
 
-Requires Python 3.9+ and:
+Requires Python 3.14+ and:
 
 ```
 pip install -r requirements.txt
