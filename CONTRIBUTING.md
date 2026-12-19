@@ -118,7 +118,7 @@ CodeQL (`codeql`: Python, C++ and the workflows) analyses every push, not
 pull requests, and weekly.
 Scorecard (`scorecard`) scores the repository weekly on `master`.
 Dependabot (`.github/dependabot.yml`) proposes weekly updates to the
-actions and the root `requirements*.txt` pins.
+actions, the root `requirements*.txt` pins and the zizmor pin.
 
 ### The C++ solver
 
