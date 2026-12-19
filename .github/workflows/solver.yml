@@ -40,3 +40,19 @@ jobs:
       - name: Gate, anytime mode
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 cpp/bench/harness.py gate-anytime --unshielded
+
+      # Run even when a gate is red.
+      - name: Install solver dependencies
+        id: install_test
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: >-
+          python -m pip install --require-hashes --only-binary=:all:
+          --retries 8 --timeout 60 -r requirements-test.txt
+
+      - name: Test the environment knobs
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.install_test.outcome == 'success' }}
+        run: bash cpp/bench/test_env.sh
+
+      - name: Test shield and unshield
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash cpp/bench/test_shield.sh
