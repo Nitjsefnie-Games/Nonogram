@@ -29,7 +29,7 @@ solver: $(OBJS)
 clean:
 	rm -f $(OBJS) solver solver-stats
 
-# Diagnostic build: DEBUG_CACHE_STATS=1 prints line-cache and probe
+# Diagnostic build: NONOGRAM_DEBUG_CACHE_STATS=1 prints line-cache and probe
 # statistics to stderr. Separate binary because the counters cost ~3% of
 # instructions on the hot path when compiled in.
 stats: solver-stats
@@ -57,13 +57,13 @@ pgo: pgo-clean
 	# node caps keep the training under 15 s. The state cache's yield gate
 	# is held inert so the training tree, and with it the profile, is the
 	# same on every build.
-	STATE_CACHE_YIELD=0 MAX_NODES=150000 ./solver ../nonograms/hard/3867 > /dev/null
-	STATE_CACHE_YIELD=0 MAX_NODES=300000 ./solver ../nonograms/hard/30532 > /dev/null
-	STATE_CACHE_YIELD=0 ./solver ../nonograms/easy_large/7382 > /dev/null
-	STATE_CACHE_YIELD=0 ./solver ../nonograms/easy_medium/12130 > /dev/null
-	STATE_CACHE_YIELD=0 ./solver ../nonograms/easy_large/4 > /dev/null
-	STATE_CACHE_YIELD=0 ./solver ../nonograms/easy_medium/63 > /dev/null
-	STATE_CACHE_YIELD=0 ./solver ../nonograms/trivial/1 > /dev/null
+	NONOGRAM_STATE_CACHE_YIELD=0 NONOGRAM_MAX_NODES=150000 ./solver ../nonograms/hard/3867 > /dev/null
+	NONOGRAM_STATE_CACHE_YIELD=0 NONOGRAM_MAX_NODES=300000 ./solver ../nonograms/hard/30532 > /dev/null
+	NONOGRAM_STATE_CACHE_YIELD=0 ./solver ../nonograms/easy_large/7382 > /dev/null
+	NONOGRAM_STATE_CACHE_YIELD=0 ./solver ../nonograms/easy_medium/12130 > /dev/null
+	NONOGRAM_STATE_CACHE_YIELD=0 ./solver ../nonograms/easy_large/4 > /dev/null
+	NONOGRAM_STATE_CACHE_YIELD=0 ./solver ../nonograms/easy_medium/63 > /dev/null
+	NONOGRAM_STATE_CACHE_YIELD=0 ./solver ../nonograms/trivial/1 > /dev/null
 	@echo "=== PGO Stage 3: build optimized binary ==="
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -fprofile-use=$(PGO_DIR) -Werror=missing-profile $(SRCS) -o solver
 
