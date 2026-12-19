@@ -1,0 +1,77 @@
+name: ci gate
+
+# `aggregate` is one always-reporting verdict over every gate leg below.
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-gate-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    uses: $/.github/workflows/lint.yml
+
+  types:
+    uses: $/.github/workflows/types.yml
+    secrets:
+      # Resolves from the master-push environment types.yml's job selects.
+      MASTER_PUSH_DEPLOY_KEY: ${{ secrets.MASTER_PUSH_DEPLOY_KEY }}
+
+  actionlint:
+    uses: $/.github/workflows/actionlint.yml
+
+  audit:
+    uses: $/.github/workflows/audit.yml
+
+  codeql:
+    uses: $/.github/workflows/codeql.yml
+    # The caller's grant caps what the callee's jobs may hold.
+    permissions:
+      security-events: write
+      actions: read
+      contents: read
+
+  aggregate:
+    needs: [lint, types, actionlint, audit, codeql]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+
+    steps:
+      - name: Require every leg to succeed
+        env:
+          NONOGRAM_NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'EOF'
+          import json
+          import os
+          import sys
+
+          try:
+              needs = json.loads(os.environ["NONOGRAM_NEEDS_JSON"])
+          except (KeyError, ValueError):
+              sys.exit("::error::The needs document is missing or does not parse.")
+          if not isinstance(needs, dict) or not needs:
+              sys.exit("::error::The needs document names no leg.")
+          failed = []
+          for leg, job in needs.items():
+              result = job.get("result") if isinstance(job, dict) else None
+              if result != "success":
+                  failed.append(f"{leg}: {result}")
+          for line in failed:
+              print(f"::error::{line}")
+          if failed:
+              sys.exit(f"{len(failed)} of {len(needs)} legs did not succeed.")
+          print(f"All {len(needs)} legs succeeded: {', '.join(needs)}.")
+          EOF
