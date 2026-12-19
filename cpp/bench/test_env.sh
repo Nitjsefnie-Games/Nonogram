@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Each solver knob reads NONOGRAM_<name>, else the bare <name>; the prefixed
-# one wins. Usage: [PYTHON=python3] bash cpp/bench/test_env.sh [path/to/solver]
+# one wins. Usage:
+#   [NONOGRAM_PYTHON=python3] bash cpp/bench/test_env.sh [path/to/solver]
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -33,7 +34,7 @@ check "bare name alone" "$(estimate ESTIMATE_SEED=1)" "$seed1"
 check "both set, prefixed seed wins" "$(estimate NONOGRAM_ESTIMATE_SEED=2 ESTIMATE_SEED=1)" "$seed2"
 
 echo "PROBING_MIN_SOLUTIONS (Python solver)"
-probing() { (cd "$root" && env "${clear[@]}" "$@" "${PYTHON:-python3}" -c 'import picture; print(picture.SolveState.PROBING_MIN_SOLUTIONS)'); }
+probing() { (cd "$root" && env "${clear[@]}" "$@" "${NONOGRAM_PYTHON:-python3}" -c 'import picture; print(picture.SolveState.PROBING_MIN_SOLUTIONS)'); }
 check "unset" "$(probing)" 2
 check "prefixed name alone" "$(probing NONOGRAM_PROBING_MIN_SOLUTIONS=5)" 5
 check "bare name alone" "$(probing PROBING_MIN_SOLUTIONS=7)" 7
@@ -41,7 +42,7 @@ check "both set, prefixed value wins" "$(probing NONOGRAM_PROBING_MIN_SOLUTIONS=
 check "an empty prefixed name still wins" "$(probing NONOGRAM_PROBING_MIN_SOLUTIONS= PROBING_MIN_SOLUTIONS=7 2>/dev/null)" ""
 
 echo "no read site bypasses the helper"
-bypass=$(grep -n 'getenv("' "$root"/cpp/*.cpp)
-check "no getenv(\"...\") in cpp/*.cpp" "$bypass" ""
+bypass=$(grep -n getenv "$root"/cpp/*.cpp "$root"/cpp/*.hpp | grep -v '/env.hpp:')
+check "no getenv outside cpp/env.hpp" "$bypass" ""
 
 exit $fail
