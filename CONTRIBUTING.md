@@ -70,7 +70,8 @@ make -C cpp
 
 ## Tests and benchmarks
 
-There is no pytest suite; the corpus under `nonograms/` is the test set and
+The pytest suite is `cpp/bench/test_*.py`, which the `tests` check below
+runs; beyond it the corpus under `nonograms/` is the test set and
 `baseline.jsonl` is the reference. Before and after a change that touches
 the solver:
 
@@ -104,12 +105,18 @@ CI runs these checks on every pull request (`.github/workflows/`):
 - `lint`: pycodestyle (configured in `setup.cfg`) and pylint (configured in
   `.pylintrc`, errors and warnings only) over every tracked Python file,
   both pinned by hash in `requirements-lint.txt`.
-- `solver`: builds the C++ solver and runs the harness's `gate` and
-  `gate-anytime` over the gate puzzles with `--unshielded`: exact solution
-  count (and, in `gate`, strategy) against each puzzle's golden header. It
-  then runs `cpp/bench/test_env.sh` (the `NONOGRAM_`-prefixed against the bare
-  name of each solver knob) and `cpp/bench/test_shield.sh` (`shield.sh` and
-  `unshield.sh` against a temporary cgroup tree).
+- `tests`: builds the C++ solver and runs `cpp/bench/test_*.py` through
+  `Nitjsefnie-Actions/test-ratchet` (jobs `plan`, `test` and `report`): the
+  harness's `gate` and `gate-anytime` over the gate puzzles with
+  `--unshielded` (exact solution count, and in `gate` strategy, against each
+  puzzle's golden header), `cpp/bench/test_env.sh` (the `NONOGRAM_`-prefixed
+  against the bare name of each solver knob) and `cpp/bench/test_shield.sh`
+  (`shield.sh` and `unshield.sh` against a temporary cgroup tree). `report`
+  gates the coverage of the Python solver's modules against the floor in
+  `.github/ci-thresholds.json`, which only rises; on a push to `master` it
+  commits the raised records and the test times in `.github/test-times.json`.
+  `test-ratchet comment` writes its pull-request comment for a fork's or
+  Dependabot's pull request.
 - `pr gate` checks the description against the pull-request template and
   each commit's Conventional Commits subject and attribution; `pin test
   screen` lists test lines that assert a pinned dependency version.

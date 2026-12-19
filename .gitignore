@@ -38,7 +38,8 @@
 !/.github/workflows/size-baseline.yml
 !/.github/workflows/audit.yml
 !/.github/workflows/types.yml
-!/.github/workflows/solver.yml
+!/.github/workflows/tests.yml
+!/.github/workflows/test-ratchet-comment.yml
 !/.github/workflows/lint.yml
 !/.github/workflows/codeql.yml
 !/.github/workflows/scorecard.yml
@@ -49,6 +50,8 @@
 !/.github/scripts/*.sh
 !/.github/comment-share.json
 !/.github/size-baseline.json
+!/.github/ci-thresholds.json
+!/.github/test-times.json
 !/.github/dependabot.yml
 
 # the C++ solver
