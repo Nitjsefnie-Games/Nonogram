@@ -6,9 +6,11 @@
 # already allowed, so a restriction the operator set stays in force.
 #
 # Usage: shield.sh [core]
-# Default: the highest online core that no other top-level cgroup is confined
-# to. A cgroup holding exactly one core (a slice the operator reserved, say
-# for interactive sessions) owns it, and that core is never the default.
+# Default: the core already shielded, else the highest online core that no
+# other top-level cgroup is confined to. A cgroup holding exactly one core (a
+# slice the operator reserved, say for interactive sessions) owns it, and that
+# core is never the default. A second, different core is refused until
+# unshield.sh has run.
 set -u
 CG=${NONOGRAM_CGROUP_ROOT:-/sys/fs/cgroup}
 ONLINE_FILE=${NONOGRAM_CPU_ONLINE:-/sys/devices/system/cpu/online}
@@ -25,8 +27,11 @@ join() { paste -sd, -; }
 
 ONLINE=$(expand < "$ONLINE_FILE")
 
+BENCH=$(cat "$CG/bench/cpuset.cpus" 2>/dev/null)
 if [ $# -ge 1 ]; then
   CORE=$1
+elif [ -n "$BENCH" ]; then
+  CORE=$BENCH   # already shielded: the same core again
 else
   # Deliberately from the online set, not cpuset.cpus.effective: that set
   # shrinks every time this script runs, so re-running it would shield a
@@ -39,6 +44,12 @@ else
   CORE=$(echo "$ONLINE" | grep -vxF -f <(echo "$TAKEN") | tail -1)
 fi
 [ -n "${CORE:-}" ] || { echo "[shield] no core left to shield" >&2; exit 1; }
+echo "$ONLINE" | grep -qxF "$CORE" || { echo "[shield] core ${CORE} is not online" >&2; exit 1; }
+# unshield.sh gives back the bench cgroup's one core, so a second core taken here would never come back.
+if [ -n "$BENCH" ] && [ "$BENCH" != "$CORE" ]; then
+  echo "[shield] core ${BENCH} is already shielded: run unshield.sh before shielding core ${CORE}" >&2
+  exit 1
+fi
 OTHERS=$(echo "$ONLINE" | grep -vxF "$CORE" | join)
 
 echo "[shield] taking core ${CORE} from the top-level cgroups"
