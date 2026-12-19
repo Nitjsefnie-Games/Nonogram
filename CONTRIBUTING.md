@@ -70,7 +70,7 @@ make -C cpp
 
 ## Tests and benchmarks
 
-The pytest suite is `cpp/bench/test_*.py`, which the `tests` check below
+The pytest suite is `cpp/bench/test_*.py`, which the `tests` leg below
 runs; beyond it the corpus under `nonograms/` is the test set and
 `baseline.jsonl` is the reference. Before and after a change that touches
 the solver:
@@ -87,7 +87,9 @@ numbers on a loaded machine are noise and will be treated as such.
 A PR that adds a real regression suite (a handful of puzzles with known
 solutions, asserted end to end) is welcome on its own.
 
-CI runs these checks on every pull request (`.github/workflows/`):
+CI runs these workflows on every pull request to `master`
+(`.github/workflows/`); `tests`, `types`, `lint` and `actionlint` run only as
+legs of `ci gate`:
 
 - `secrets`: gitleaks over the working tree and the whole git history, the
   commit-scope rule under [Commit messages](#commit-messages), and
