@@ -31,7 +31,7 @@ updates:
     commit-message:
       prefix: build
       include: scope
-    # pylint's bounds: mccabe<0.8, isort<10. Re-derive on a pylint bump.
+    # pylint's bounds: mccabe<0.8, isort<10; a security update can pass them.
     ignore:
       - dependency-name: isort
         update-types: ["version-update:semver-major"]
