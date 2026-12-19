@@ -1,0 +1,3 @@
+# pip-audit, installed from this file by the Nitjsefnie-Actions/dependency-audit
+# step of .github/workflows/audit.yml (its pip-audit-requirements input).
+pip-audit==2.10.1
