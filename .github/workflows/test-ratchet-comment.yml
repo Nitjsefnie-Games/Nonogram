@@ -1,7 +1,8 @@
 name: test-ratchet comment
 on:
   workflow_run:  # zizmor: ignore[dangerous-triggers] nothing from the pull request is checked out or run
-    workflows: [tests]
+    # tests runs only as a ci gate leg, inside that workflow's run.
+    workflows: [ci gate]
     types: [completed]
 
 permissions: {}

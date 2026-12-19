@@ -1,16 +1,15 @@
 name: tests
 
 on:
-  push:
-    branches: [master]
-  pull_request:
+  # ci gate runs it, and its report, on pull requests and pushes to master.
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: tests-${{ github.event_name == 'push' && github.sha || github.ref }}
+  group: ${{ github.workflow == 'tests' && format('tests-{0}', github.event_name == 'push' && github.sha || github.ref) || format('tests-called-{0}', github.run_id) }}
   cancel-in-progress: true
 
 jobs:
@@ -62,25 +61,3 @@ jobs:
           cell: ${{ matrix.os }}-py${{ matrix.python }}
           shard: ${{ matrix.shard }}
           source: solver,search,picture,lines,puzzle_io
-
-  report:
-    needs: test
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    environment: ${{ github.event_name == 'push' && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && format('{0}-push', github.event.repository.default_branch) || '' }}
-    permissions:
-      contents: read
-      pull-requests: write
-      actions: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: Nitjsefnie-Actions/test-ratchet/report@2f597ef7ce2a66f28095434d7642ccf8a2bf1025 # v2.7.0
-        with:
-          github-token: ${{ github.token }}
-          cell: ubuntu-latest-py3.15
-          times: .github/test-times.json
-          push-key: ${{ secrets.MASTER_PUSH_DEPLOY_KEY }}
