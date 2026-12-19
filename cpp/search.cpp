@@ -243,12 +243,12 @@ struct SlotBuf {
     void swap(SlotBuf& o) { std::swap(p, o.p); std::swap(bytes, o.bytes); std::swap(mapped, o.mapped); }
 };
 
-// NONOGRAM_DEBUG_CACHE_STATS=1: count line-cache lookups / misses and histogram the
-// deduction count of inserted entries, printed to stderr when solve() returns.
-// Inert when unset.
-// (Needs a `make stats` build, -DNONOGRAM_STATS. In the default build the
-// flag is a constexpr false so every counter folds away: the run-time checks
-// alone measured 3% of instructions on the anytime hot path.)
+// NONOGRAM_DEBUG_CACHE_STATS=1: count line-cache lookups / misses and histogram
+// the deduction count of inserted entries, printed to stderr when solve()
+// returns. Inert when unset. (Needs a `make stats` build, -DNONOGRAM_STATS. In
+// the default build the flag is a constexpr false so every counter folds away:
+// the run-time checks alone measured 3% of instructions on the anytime hot
+// path.)
 #ifdef NONOGRAM_STATS
 const bool g_debug_stats = env_knob("DEBUG_CACHE_STATS") != nullptr;
 #else
@@ -310,10 +310,10 @@ struct SmallTimer {
 // 4.4x; 16 is half the gain.
 constexpr int kSmallNoProbe = 47;
 
-// NONOGRAM_BRANCH_K=<k> (stats build only): score branch cells by k*min - max instead
-// of the shipped (min, then smaller max) order, for exploring the balance
-// penalty. Values of 4-8 halve 9-Dom's tree again and cut webpbn 12548 13x,
-// but 18297 grows 7-18x and k=3 grows medium/3929 by 50%, so it is not
+// NONOGRAM_BRANCH_K=<k> (stats build only): score branch cells by k*min - max
+// instead of the shipped (min, then smaller max) order, for exploring the
+// balance penalty. Values of 4-8 halve 9-Dom's tree again and cut webpbn 12548
+// 13x, but 18297 grows 7-18x and k=3 grows medium/3929 by 50%, so it is not
 // shipped. Unset = the shipped order.
 #ifdef NONOGRAM_STATS
 const bool g_branch_k_set = env_knob("BRANCH_K") != nullptr;
@@ -323,56 +323,60 @@ constexpr bool g_branch_k_set = false;
 constexpr double g_branch_k = 0.0;
 #endif
 
-// NONOGRAM_DEBUG_IMPL=<n> (stats build only): implication-graph experiment. Every
-// successful probe (p=c) that settles q=v yields the implication p_c -> q_v
-// and its contrapositive q_!v -> p_!c (Wu et al. 2013's FP2 insight;
-// direct implications are already transitively closed by propagation, so
-// only paths that use a contrapositive edge can add anything). A literal
-// that reaches its own negation is false. n=1 counts what that would force
-// at each branch node; n=2 commits those cells and restarts the node.
-// Measured (with the balanced tie-break): 9-Dom 10 forced cells over 3,232
-// nodes (tree 3,232 -> 3,231), extreme/6574 none over 154 nodes,
-// easy_large/5281 3 cells and a slightly larger tree, so it is not shipped.
+// NONOGRAM_DEBUG_IMPL=<n> (stats build only): implication-graph experiment.
+// Every successful probe (p=c) that settles q=v yields the implication p_c ->
+// q_v and its contrapositive q_!v -> p_!c (Wu et al. 2013's FP2 insight; direct
+// implications are already transitively closed by propagation, so only paths
+// that use a contrapositive edge can add anything). A literal that reaches its
+// own negation is false. n=1 counts what that would force at each branch node;
+// n=2 commits those cells and restarts the node. Measured (with the balanced
+// tie-break): 9-Dom 10 forced cells over 3,232 nodes (tree 3,232 -> 3,231),
+// extreme/6574 none over 154 nodes, easy_large/5281 3 cells and a slightly
+// larger tree, so it is not shipped.
 #ifdef NONOGRAM_STATS
 const int g_debug_impl = env_knob("DEBUG_IMPL") ? std::atoi(env_knob("DEBUG_IMPL")) : 0;
-// NONOGRAM_ANYTIME_TB=1 breaks anytime-mode ties on the max toward the larger min,
-// =2 toward the smaller min (the shipped order is first-found).
+// NONOGRAM_ANYTIME_TB=1 breaks anytime-mode ties on the max toward the larger
+// min, =2 toward the smaller min (the shipped order is first-found).
 const int g_anytime_tb = env_knob("ANYTIME_TB") ? std::atoi(env_knob("ANYTIME_TB")) : 0;
-// NONOGRAM_BRANCH_MAX=1 scores branch cells by the larger probe fill (the anytime
-// order) in every mode. Count mode then clears dead and sparse subtrees
-// far faster (300 s: pikachu 47% of the space against 10%, 7785 50%
-// against 8%, 13480 50% against 11% with zero solutions in that half)
-// but exhaustive trees grow: corpus +24% branch nodes and 9x probes,
-// 9-Dom 3,232 -> 114,021 nodes, 6574 154 -> 102,529. Not shipped.
+// NONOGRAM_BRANCH_MAX=1 scores branch cells by the larger probe fill (the
+// anytime order) in every mode. Count mode then clears dead and sparse subtrees
+// far faster (300 s: pikachu 47% of the space against 10%, 7785 50% against 8%,
+// 13480 50% against 11% with zero solutions in that half) but exhaustive trees
+// grow: corpus +24% branch nodes and 9x probes, 9-Dom 3,232 -> 114,021 nodes,
+// 6574 154 -> 102,529. Not shipped.
 const bool g_branch_max = env_knob("BRANCH_MAX") != nullptr;
-// NONOGRAM_FIRST_VAL=1 explores the branch value whose probe settled FEWER cells
-// first (the shipped order explores the one that settled more).
+// NONOGRAM_FIRST_VAL=1 explores the branch value whose probe settled FEWER
+// cells first (the shipped order explores the one that settled more).
 const bool g_first_val_low = env_knob("FIRST_VAL") != nullptr;
-// NONOGRAM_NO_SKIP=1 never latches the adaptive probing shut-off in default mode.
+// NONOGRAM_NO_SKIP=1 never latches the adaptive probing shut-off in default
+// mode.
 const bool g_no_skip = env_knob("NO_SKIP") != nullptr;
 // NONOGRAM_SMALL_NOPROBE=<n> overrides the small-node probing cut-off (see
 // kSmallNoProbe; 0 disables it).
 const int g_small_noprobe = env_knob("SMALL_NOPROBE") ? std::atoi(env_knob("SMALL_NOPROBE")) : kSmallNoProbe;
-// NONOGRAM_EARLY_SOLVE=1 (anytime mode): stop the probe pass at the first probe that
-// completes the grid and branch on that cell. Measured on pikachu --anytime
-// --max 300000: probes 23.1M -> 21.7M, wall within noise (7.10/7.54/7.01s
-// vs 7.11/6.75/6.85s), so not shipped.
+// NONOGRAM_EARLY_SOLVE=1 (anytime mode): stop the probe pass at the first probe
+// that completes the grid and branch on that cell. Measured on pikachu
+// --anytime --max 300000: probes 23.1M -> 21.7M, wall within noise
+// (7.10/7.54/7.01s vs 7.11/6.75/6.85s), so not shipped.
 const bool g_early_solve = env_knob("EARLY_SOLVE") != nullptr;
-// NONOGRAM_PROBE_WINDOW / NONOGRAM_PROBE_THRESH override the shut-off window and yield threshold.
+// NONOGRAM_PROBE_WINDOW / NONOGRAM_PROBE_THRESH override the shut-off window
+// and yield threshold.
 const std::size_t g_probe_window = env_knob("PROBE_WINDOW") ? std::strtoull(env_knob("PROBE_WINDOW"), nullptr, 10) : 100;
 const double g_probe_thresh = env_knob("PROBE_THRESH") ? std::atof(env_knob("PROBE_THRESH")) : 0.01;
-// NONOGRAM_DEAD_WINDOW / NONOGRAM_DEAD_FRAC override the dead-work watchdog's window and fraction.
+// NONOGRAM_DEAD_WINDOW / NONOGRAM_DEAD_FRAC override the dead-work watchdog's
+// window and fraction.
 const std::uint64_t g_dead_window = env_knob("DEAD_WINDOW") ? std::strtoull(env_knob("DEAD_WINDOW"), nullptr, 10) : 4096;
 const double g_dead_frac = env_knob("DEAD_FRAC") ? std::atof(env_knob("DEAD_FRAC")) : 0.9;
 // NONOGRAM_NO_STATE_CACHE=1 (count mode) turns the region state cache off, for
 // measuring what it saves (see SolveState::state_cache).
 const bool g_no_state_cache = env_knob("NO_STATE_CACHE") != nullptr;
-// NONOGRAM_STATE_CACHE_PROBE_ONLY=1 keys and looks up every node but never takes a
-// hit, so the tree is the no-cache tree and the instruction delta against
-// NONOGRAM_NO_STATE_CACHE=1 is the cache's own cost.
+// NONOGRAM_STATE_CACHE_PROBE_ONLY=1 keys and looks up every node but never
+// takes a hit, so the tree is the no-cache tree and the instruction delta
+// against NONOGRAM_NO_STATE_CACHE=1 is the cache's own cost.
 const bool g_state_cache_probe_only = env_knob("STATE_CACHE_PROBE_ONLY") != nullptr;
-// NONOGRAM_NO_PROBE_SKIP=1 probes every cell both ways even when an earlier probe
-// of the pass bounds the result (see ProbeBounds), for measuring the skip.
+// NONOGRAM_NO_PROBE_SKIP=1 probes every cell both ways even when an earlier
+// probe of the pass bounds the result (see ProbeBounds), for measuring the
+// skip.
 const bool g_no_probe_skip = env_knob("NO_PROBE_SKIP") != nullptr;
 #else
 constexpr bool g_no_state_cache = false;
@@ -961,8 +965,9 @@ void set_line_tags(const std::vector<const LineSpec*>& mapped_rows, const std::v
     }
 }
 
-// NONOGRAM_LINE_CACHE_LEGACY=1 forces the string-keyed cache (the fallback for lines
-// longer than kMaxFastCells) on every puzzle; used to differential-test the two.
+// NONOGRAM_LINE_CACHE_LEGACY=1 forces the string-keyed cache (the fallback for
+// lines longer than kMaxFastCells) on every puzzle; used to differential-test
+// the two.
 void reset_line_cache(int height, int width, std::size_t budget_bytes, bool reserve_enabled) {
     const int max_line_len = std::max(height, width);
     g_fast_mode = max_line_len <= kMaxFastCells && env_knob("LINE_CACHE_LEGACY") == nullptr;
@@ -1505,9 +1510,10 @@ struct SolveState {
     std::deque<int> probe_outcomes;
     int probe_outcome_sum = 0;  // sum of probe_outcomes
 
-    // Benchmark hook: if NONOGRAM_MAX_NODES is set (>0), abort the search after that many
-    // backtrack nodes. Lets pikachu-class never-terminating puzzles be timed
-    // over a deterministic, fixed amount of work. 0 = unlimited (normal).
+    // Benchmark hook: if NONOGRAM_MAX_NODES is set (>0), abort the search after
+    // that many backtrack nodes. Lets pikachu-class never-terminating puzzles
+    // be timed over a deterministic, fixed amount of work. 0 = unlimited
+    // (normal).
     std::uint64_t node_limit = 0;
     std::uint64_t nodes = 0;
     std::uint64_t branch_nodes = 0;  // every branch node; the state cache's work measure
@@ -3370,10 +3376,10 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
 
         // A probe whose bound (ProbeBounds) is below the best score so far
         // is consistent and cannot become the branch cell, so it is skipped
-        // and the bound stands in for its fill. The NONOGRAM_BRANCH_K score needs
-        // both real fills and the NONOGRAM_ANYTIME_TB experiments read the loser's
-        // fill on a tie, so the skip is off in those; it is on in the
-        // shipped min-balanced and anytime-max orders.
+        // and the bound stands in for its fill. The NONOGRAM_BRANCH_K score
+        // needs both real fills and the NONOGRAM_ANYTIME_TB experiments read
+        // the loser's fill on a tie, so the skip is off in those; it is on in
+        // the shipped min-balanced and anytime-max orders.
         static thread_local ProbeBounds bounds;
         const bool skip_ok = !g_no_probe_skip && state.balance_k <= 0.0 && g_anytime_tb == 0;
         bounds.reset(H, W);
@@ -3783,7 +3789,8 @@ void solve(const std::vector<std::vector<int>>& rows,
     for (std::size_t d = 0; d < g_half_pow.size(); ++d) g_half_pow[d] = std::ldexp(1.0, -static_cast<int>(d));
     g_row_clues = &rows;
     g_col_clues = &cols;
-    // The stats build's NONOGRAM_BRANCH_K knob is the same switch, for bench/nodes.py.
+    // The stats build's NONOGRAM_BRANCH_K knob is the same switch, for
+    // bench/nodes.py.
     state.balance_k = g_branch_k_set ? g_branch_k : balance_k;
     Trail trail;
     // Every cell at most once on the trail, and write_intersection appends
