@@ -101,6 +101,9 @@ CI runs these checks on every pull request (`.github/workflows/`):
 - `audit`: pip-audit over every `requirements*.txt` manifest, also daily.
 - `types`: pyright's error count against `pyright-baseline.json`; the run
   on a push to `master` lowers the record as errors are fixed.
+- `solver`: builds the C++ solver and runs the harness's `gate` and
+  `gate-anytime` over the gate puzzles with `--unshielded`: exact solution
+  count (and, in `gate`, strategy) against each puzzle's golden header.
 - `pr gate` checks the description against the pull-request template and
   each commit's Conventional Commits subject and attribution; `pin test
   screen` lists test lines that assert a pinned dependency version.
