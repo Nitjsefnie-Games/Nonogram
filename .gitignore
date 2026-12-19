@@ -22,6 +22,9 @@
 !/.github/ISSUE_TEMPLATE/
 /.github/ISSUE_TEMPLATE/*
 !/.github/ISSUE_TEMPLATE/issue.md
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/claim.yml
 
 # the C++ solver
 !/cpp/
