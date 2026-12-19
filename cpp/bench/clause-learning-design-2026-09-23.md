@@ -145,12 +145,12 @@ the most-constrained cell.
 - `--learn` (main.cpp): enables §3; default off.
 - `LEARN_MAX_CLAUSES`, `LEARN_MIN_LBD_KEEP` env knobs (stats build documents
   them in CONTRIBUTING's table).
-- `DEBUG_CACHE_STATS=1` prints: conflicts analysed, clauses learned / deleted,
+- `NONOGRAM_DEBUG_CACHE_STATS=1` prints: conflicts analysed, clauses learned / deleted,
   average clause length, cells forced by clauses, probe conflicts learned.
 
 ## 5. Correctness gates (every task)
 
-1. `bench/nodes.py ./solver-stats -o … --env STATE_CACHE_YIELD=0` with
+1. `bench/nodes.py ./solver-stats -o … --env NONOGRAM_STATE_CACHE_YIELD=0` with
    `--learn` on: 0 mismatches over the corpus; `--compare` against the
    reference: no puzzle with more nodes.
 2. Unit tests for `explain_deduction` / `explain_conflict`: for random lines,
