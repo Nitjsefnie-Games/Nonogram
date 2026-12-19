@@ -34,6 +34,11 @@ check "IRQs leave core 10 only" "$tmp/irq/7/smp_affinity_list" 0,1,2,3,4,5,6,7,8
 bash "$here/shield.sh" > /dev/null
 check "a second run shields the same core" "$tmp/cg/bench/cpuset.cpus" 10
 
+echo "a different or offline core while one is shielded"
+if bash "$here/shield.sh" 5 > /dev/null 2>&1; then echo "  FAIL shielding core 5 over core 10 is refused"; fail=1; else echo "  PASS shielding core 5 over core 10 is refused"; fi
+check "the refusal took nothing" "$tmp/cg/limited.slice/cpuset.cpus" 0,1,2,3,4,5,6,7,8,9
+if bash "$here/shield.sh" 99 > /dev/null 2>&1; then echo "  FAIL a core that is not online is refused"; fail=1; else echo "  PASS a core that is not online is refused"; fi
+
 echo "unshield puts back what shield took"
 bash "$here/unshield.sh" > /dev/null
 check "the unrestricted cgroup is cleared" "$tmp/cg/free.slice/cpuset.cpus" ""
