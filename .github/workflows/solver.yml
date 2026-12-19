@@ -36,7 +36,7 @@ jobs:
       - name: Gate, default mode
         run: python3 cpp/bench/harness.py gate --unshielded
 
-      # Runs even when the default gate is red, not when the build failed.
+      # Runs even when the default gate is red.
       - name: Gate, anytime mode
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 cpp/bench/harness.py gate-anytime --unshielded
