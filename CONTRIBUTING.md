@@ -107,29 +107,30 @@ CI runs these checks on every pull request (`.github/workflows/`):
   `.pylintrc`, errors and warnings only) over every tracked Python file,
   both pinned by hash in `requirements-lint.txt`.
 - `tests`: builds the C++ solver and runs `cpp/bench/test_*.py` through
-  `Nitjsefnie-Actions/test-ratchet` (jobs `plan`, `test` and `report`): the
-  harness's `gate` and `gate-anytime` over the gate puzzles with
-  `--unshielded` (exact solution count, and in `gate` strategy, against each
-  puzzle's golden header), `cpp/bench/test_env.sh` (the `NONOGRAM_`-prefixed
-  against the bare name of each solver knob) and `cpp/bench/test_shield.sh`
-  (`shield.sh` and `unshield.sh` against a temporary cgroup tree). `report`
-  gates the coverage of the Python solver's modules against the floor in
-  `.github/ci-thresholds.json`, which only rises; on a push to `master` it
-  commits the raised records and the test times in `.github/test-times.json`.
-  `test-ratchet comment` writes its pull-request comment for a fork's or
-  Dependabot's pull request.
+  `Nitjsefnie-Actions/test-ratchet` (jobs `plan` and `test` in `tests.yml`,
+  `report` in `ci gate`): the harness's `gate` and `gate-anytime` over the
+  gate puzzles with `--unshielded` (exact solution count, and in `gate`
+  strategy, against each puzzle's golden header), `cpp/bench/test_env.sh`
+  (the `NONOGRAM_`-prefixed against the bare name of each solver knob) and
+  `cpp/bench/test_shield.sh` (`shield.sh` and `unshield.sh` against a
+  temporary cgroup tree). `report` gates the coverage of the Python solver's
+  modules against the floor in `.github/ci-thresholds.json`, which only
+  rises; on a push to `master` it commits the raised records and the test
+  times in `.github/test-times.json`. `test-ratchet comment` writes its
+  pull-request comment for a fork's or Dependabot's pull request once
+  `ci gate` completes.
 - `pr gate` checks the description against the pull-request template and
   each commit's Conventional Commits subject and attribution; `pin test
   screen` lists test lines that assert a pinned dependency version.
 - `actionlint`: actionlint (a patched release, checksum-verified) and
   zizmor (pinned by hash in `.github/workflows/requirements.txt`) over every
-  workflow in `.github/workflows/`; it runs only inside `ci gate`.
+  workflow in `.github/workflows/`.
 - `ci gate`: on every pull request to `master` and every push to `master`,
-  runs `lint`, `types`, `actionlint`, pip-audit (`audit`) and CodeQL
-  (`codeql`) as its legs and ends in `aggregate`, which passes only when
-  every leg succeeded: a failed, cancelled or skipped leg fails it. `lint`
-  and `types` also run on their own on a pull request, and `audit` on its
-  own triggers.
+  runs `tests` and its `report`, `lint`, `types`, `actionlint`, pip-audit
+  (`audit`) and CodeQL (`codeql`) as its legs and ends in `aggregate`, which
+  passes only when every leg succeeded: a failed, cancelled or skipped leg
+  fails it. The legs run only through it, except `audit` and `codeql`,
+  which keep their own triggers.
 
 CodeQL (`codeql`: Python, C++ and the workflows) analyses every push and
 weekly, and every pull request to `master` through `ci gate`.
