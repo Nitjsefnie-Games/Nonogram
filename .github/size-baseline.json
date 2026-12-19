@@ -1,0 +1,10 @@
+{
+  "trees": {
+    "tests/": 0
+  },
+  "schema_version": 1,
+  "baseline": {
+    "categorize.py": 693,
+    "hw6_extracted.py": 630
+  }
+}
