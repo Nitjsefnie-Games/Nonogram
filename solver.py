@@ -21,7 +21,7 @@ def solve_file(location, number=-1):
         return -1
     start = time.time()
     i = 0
-    for pic in solve(rows, cols):
+    for _ in solve(rows, cols):
         i += 1
         print(f"{i}", end=' ')
         if i == number:

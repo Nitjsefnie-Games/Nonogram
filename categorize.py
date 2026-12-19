@@ -585,7 +585,7 @@ def main():
     if joined:
         print(f"Pinned to exclusive cpuset core(s): {joined}")
     else:
-        print(f"(no exclusive cpuset; run scripts/cpuset_setup.sh as root for stable timings)")
+        print("(no exclusive cpuset; run scripts/cpuset_setup.sh as root for stable timings)")
 
     global KEEP_OLD_HEADERS
     KEEP_OLD_HEADERS = args.keep_old_headers
