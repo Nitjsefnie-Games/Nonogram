@@ -3,9 +3,7 @@ name: lint
 # Configured by setup.cfg (pycodestyle) and .pylintrc (pylint).
 
 on:
-  push:
-    # Default branch only: a pull-request head would run twice.
-    branches: [master]
+  # ci gate runs it on a push to master.
   pull_request:
   workflow_dispatch:
   workflow_call:

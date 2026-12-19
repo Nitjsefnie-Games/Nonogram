@@ -1,11 +1,7 @@
 name: actionlint
 
 on:
-  push:
-    # Default branch only: a pull-request head would run twice.
-    branches: [master]
-    paths-ignore: [CONTRIBUTING.md, README.md, LICENSE]
-  pull_request:
+  # ci gate runs it on pull requests and pushes to master.
   workflow_dispatch:
   workflow_call:
 

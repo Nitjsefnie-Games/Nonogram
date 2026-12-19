@@ -44,6 +44,7 @@
 !/.github/workflows/codeql.yml
 !/.github/workflows/scorecard.yml
 !/.github/workflows/actionlint.yml
+!/.github/workflows/ci-gate.yml
 !/.github/workflows/requirements.txt
 !/.github/scripts/
 /.github/scripts/*
