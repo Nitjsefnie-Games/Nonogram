@@ -40,6 +40,7 @@
 !/.github/workflows/types.yml
 !/.github/workflows/solver.yml
 !/.github/workflows/lint.yml
+!/.github/workflows/codeql.yml
 !/.github/comment-share.json
 !/.github/size-baseline.json
 
