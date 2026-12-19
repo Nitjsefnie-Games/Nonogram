@@ -88,8 +88,10 @@ solutions, asserted end to end) is welcome on its own.
 
 CI runs these checks on every pull request (`.github/workflows/`):
 
-- `secrets`: gitleaks over the working tree and the whole git history, and
-  the commit-scope rule under [Commit messages](#commit-messages).
+- `secrets`: gitleaks over the working tree and the whole git history, the
+  commit-scope rule under [Commit messages](#commit-messages), and
+  freshness, which fails a pull request whose head lacks a commit of
+  `master` that touches a file a required check reads.
 - `comment share`: each tracked source file's comment share, against a 15%
   target for an unrecorded file; records in `.github/comment-share.json`
   only tighten.
