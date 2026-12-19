@@ -101,6 +101,9 @@ CI runs these checks on every pull request (`.github/workflows/`):
 - `audit`: pip-audit over every `requirements*.txt` manifest, also daily.
 - `types`: pyright's error count against `pyright-baseline.json`; the run
   on a push to `master` lowers the record as errors are fixed.
+- `lint`: pycodestyle (configured in `setup.cfg`) and pylint (configured in
+  `.pylintrc`, errors and warnings only) over every tracked Python file,
+  both pinned by hash in `requirements-lint.txt`.
 - `solver`: builds the C++ solver and runs the harness's `gate` and
   `gate-anytime` over the gate puzzles with `--unshielded`: exact solution
   count (and, in `gate`, strategy) against each puzzle's golden header.
@@ -298,7 +301,8 @@ the fraction each reaches in the same time.
   integers.
 - One responsibility per module: DP kernels in `lines.py`, grid state in
   `picture.py`, search control in `search.py`, parsing in `puzzle_io.py`.
-- There is no linter or formatter config. Match the surrounding file.
+- The `lint` workflow runs pycodestyle (`setup.cfg`) and pylint
+  (`.pylintrc`); there is no formatter. Match the surrounding file.
 
 ## Commit messages
 

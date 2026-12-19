@@ -18,6 +18,8 @@
 !/requirements-lint.txt
 !/requirements-test.txt
 !/pyright-baseline.json
+!/.pylintrc
+!/setup.cfg
 
 # the filing and pull-request forms
 !/.github/
@@ -37,6 +39,7 @@
 !/.github/workflows/audit.yml
 !/.github/workflows/types.yml
 !/.github/workflows/solver.yml
+!/.github/workflows/lint.yml
 !/.github/comment-share.json
 !/.github/size-baseline.json
 
