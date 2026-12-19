@@ -52,7 +52,7 @@ was. That is fine in both directions.
 
 ## Getting it running
 
-Requires **Python 3.9+**:
+Requires **Python 3.14+**:
 
 ```
 pip install -r requirements.txt
