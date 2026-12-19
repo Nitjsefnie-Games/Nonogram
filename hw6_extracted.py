@@ -627,4 +627,4 @@ if __name__ == '__main__':
     test_6()
     test_bonus()
 
-reviewed by: Stanislav Boboň on 2021-01-29 14:05 CET
+# reviewed by: Stanislav Boboň on 2021-01-29 14:05 CET
