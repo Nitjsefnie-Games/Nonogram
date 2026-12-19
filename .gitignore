@@ -15,6 +15,14 @@
 !/*.py
 !/514331-hw6-hw6.py-by-485181-63381.html
 
+# the filing and pull-request forms
+!/.github/
+/.github/*
+!/.github/PULL_REQUEST_TEMPLATE.md
+!/.github/ISSUE_TEMPLATE/
+/.github/ISSUE_TEMPLATE/*
+!/.github/ISSUE_TEMPLATE/issue.md
+
 # the C++ solver
 !/cpp/
 /cpp/*
