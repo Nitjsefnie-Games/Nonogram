@@ -1,0 +1,42 @@
+name: audit
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '12 4 * * *'
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow == 'audit' && format('audit-{0}', github.event_name == 'push' && github.sha || github.ref) || format('audit-called-{0}', github.run_id) }}
+  cancel-in-progress: true
+jobs:
+  pip-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Audit dependencies
+        uses: Nitjsefnie-Actions/dependency-audit@afd328c7470f02cf263f735066b78982739f24dd # v1.1.2
+        with:
+          manifests: 'requirements*.txt'
+          pip-audit-requirements: 'requirements-pip-audit.txt'
+          python-version: '3.15'
+          only-binary: 'false'
+          require-hashes: 'false'
+          install-retry: 'whole-command'
+          audit-options: ''
+          retry-on: 'transport-and-service'
+          audit-retry: 'three-attempts'
+          project: 'false'
+          pyproject-extras: 'false'
+          local-version-manifest: ''
+          sdist-wheels: ''
+          sdist-wheels-for: ''
+          ignore-vulns: ''
+          ecosystems: 'python'
+          node-version: '24.24.0'
+          pnpm-version: '12.23.0'

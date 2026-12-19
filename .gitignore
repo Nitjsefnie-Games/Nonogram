@@ -14,6 +14,7 @@
 !/webpbn_progress.txt
 !/*.py
 !/514331-hw6-hw6.py-by-485181-63381.html
+!/requirements-pip-audit.txt
 
 # the filing and pull-request forms
 !/.github/
@@ -28,6 +29,7 @@
 !/.github/workflows/pr-gate.yml
 !/.github/workflows/pin-guard.yml
 !/.github/workflows/secrets.yml
+!/.github/workflows/audit.yml
 
 # the C++ solver
 !/cpp/
