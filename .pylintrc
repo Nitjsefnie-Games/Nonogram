@@ -8,7 +8,8 @@
 ignore=hw6_extracted.py
 
 [MESSAGES CONTROL]
-# subprocess-run-check: the callers read returncode themselves.
+# subprocess-run-check: the callers judge the solver by its parsed output,
+#   not its exit status.
 # global-statement: module state kept in a global is the house style.
 # redefined-outer-name, redefined-builtin: a local reusing a module-level
 #   name, and categorize.py's flush-always `print`, are deliberate.
