@@ -41,6 +41,7 @@
 !/.github/workflows/solver.yml
 !/.github/workflows/lint.yml
 !/.github/workflows/codeql.yml
+!/.github/workflows/scorecard.yml
 !/.github/comment-share.json
 !/.github/size-baseline.json
 
