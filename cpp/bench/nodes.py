@@ -4,16 +4,17 @@
 Wall time is noisy and the two corpus-dominating puzzles run with probing
 shut off, so a change to the branch heuristic is judged here instead: the
 `solver-stats` binary (make stats) prints `branch-nodes=` and `probes=` with
-DEBUG_CACHE_STATS=1, and those counts are deterministic. Every puzzle (minus
---exclude categories) is solved to full enumeration; solution count and
+NONOGRAM_DEBUG_CACHE_STATS=1, and those counts are deterministic. Every puzzle
+(minus --exclude categories) is solved to full enumeration; solution count and
 strategy are checked against the golden header like bench/corpus.py.
 
 Usage:
   bench/nodes.py ./solver-stats -o bench/results/<tag>-nodes.jsonl [--env K=V ...]
   bench/nodes.py --compare a.jsonl b.jsonl [--top 15]
 
---env passes extra environment variables to the solver (the experimental
-branch-score switches live behind such variables in the stats build).
+--env passes extra NONOGRAM_ variables to the solver (the
+experimental branch-score switches live behind such variables in the stats
+build).
 """
 import argparse
 import json
@@ -71,7 +72,7 @@ def puzzles(exclude):
 
 def run(binary, out_path, exclude, timeout, extra_env):
     env = dict(os.environ)
-    env["DEBUG_CACHE_STATS"] = "1"
+    env["NONOGRAM_DEBUG_CACHE_STATS"] = "1"
     env.update(extra_env)
     items = puzzles(exclude)
     print(f"{len(items)} puzzles, binary {binary}, env {extra_env}")
@@ -136,7 +137,7 @@ def main():
     ap.add_argument("--timeout", type=float, default=900.0)
     ap.add_argument("--exclude", default="", help="extra categories to skip, comma-separated, on top of " + ",".join(DEFAULT_EXCLUDE) + "; --include-all runs everything")
     ap.add_argument("--include-all", action="store_true", help="run every category, the defaults included")
-    ap.add_argument("--env", action="append", default=[], metavar="K=V")
+    ap.add_argument("--env", action="append", default=[], metavar="K=V", help="extra solver environment variable, by its NONOGRAM_-prefixed name")
     ap.add_argument("--compare", nargs=2, metavar=("A", "B"))
     ap.add_argument("--top", type=int, default=15)
     args = ap.parse_args()
