@@ -15,6 +15,9 @@
 !/*.py
 !/514331-hw6-hw6.py-by-485181-63381.html
 !/requirements-pip-audit.txt
+!/requirements-lint.txt
+!/requirements-test.txt
+!/pyright-baseline.json
 
 # the filing and pull-request forms
 !/.github/
@@ -30,6 +33,7 @@
 !/.github/workflows/pin-guard.yml
 !/.github/workflows/secrets.yml
 !/.github/workflows/audit.yml
+!/.github/workflows/types.yml
 
 # the C++ solver
 !/cpp/
