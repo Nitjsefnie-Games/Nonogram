@@ -34,7 +34,6 @@ jobs:
         run: make -C cpp
 
       - name: Gate, default mode
-        if: ${{ steps.build.outcome == 'success' }}
         run: python3 cpp/bench/harness.py gate --unshielded
 
       # Runs even when the default gate is red, not when the build failed.
