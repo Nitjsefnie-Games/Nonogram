@@ -27,6 +27,7 @@
 !/.github/workflows/claim.yml
 !/.github/workflows/pr-gate.yml
 !/.github/workflows/pin-guard.yml
+!/.github/workflows/secrets.yml
 
 # the C++ solver
 !/cpp/
