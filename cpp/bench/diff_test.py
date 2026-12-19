@@ -43,7 +43,7 @@ def run(binary, path, timeout):
         return ("TIMEOUT", None)
     return parse(r.stdout)
 
-def collect(timeout):
+def collect():
     paths = []
     # fast, broad coverage
     for cat in ("trivial", "easy_small", "easy_medium", "easy_large", "medium"):
@@ -54,7 +54,7 @@ def collect(timeout):
 def main():
     ref, new = sys.argv[1], sys.argv[2]
     timeout = float(sys.argv[3]) if len(sys.argv) > 3 else 15.0
-    paths = collect(timeout)
+    paths = collect()
     print(f"comparing {len(paths)} puzzles, timeout {timeout}s each")
     mism = 0
     checked = 0
