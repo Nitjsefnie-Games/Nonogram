@@ -36,12 +36,13 @@ else
   # Deliberately from the online set, not cpuset.cpus.effective: that set
   # shrinks every time this script runs, so re-running it would shield a
   # second core, then a third.
-  TAKEN=$(for f in "$CG"/*/cpuset.cpus; do
+  TAKEN=
+  for f in "$CG"/*/cpuset.cpus; do
     [ "$f" = "$CG/bench/cpuset.cpus" ] && continue
     cur=$(cat "$f" 2>/dev/null)
-    case $cur in ''|*[,-]*) ;; *) echo "$cur" ;; esac
-  done)
-  CORE=$(echo "$ONLINE" | grep -vxF -f <(echo "$TAKEN") | tail -1)
+    case $cur in ''|*[,-]*) ;; *) TAKEN+="$cur"$'\n' ;; esac
+  done
+  CORE=$(echo "$ONLINE" | grep -vxF -f <(printf '%s' "$TAKEN") | tail -1)
 fi
 [ -n "${CORE:-}" ] || { echo "[shield] no core left to shield" >&2; exit 1; }
 echo "$ONLINE" | grep -qxF "$CORE" || { echo "[shield] core ${CORE} is not online" >&2; exit 1; }
