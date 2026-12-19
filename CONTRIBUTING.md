@@ -120,7 +120,8 @@ make                                 # development build: plain -O3, what a chan
 make pgo                             # the binary that ships (see below on PGO)
 python3 bench/harness.py gate        # solution count + strategy vs golden
 python3 bench/harness.py gate-anytime   # same puzzles with --anytime (count only)
-                                     # add --unshielded to either gate where no core is reserved (CI): it skips run.sh
+                                     # add --unshielded to either gate where
+                                     # no core is reserved (CI): skips run.sh
 python3 bench/harness.py bench 3     # default-mode timing suite, best of 3
 bench/run.sh ./solver ../nonograms/partially_solved/pikachu --anytime --max 300000
 ```
