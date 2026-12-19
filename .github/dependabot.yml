@@ -31,13 +31,14 @@ updates:
     commit-message:
       prefix: build
       include: scope
-    # pylint's bounds: mccabe<0.8, isort<10; a security update can pass them.
+    # pylint's bounds: astroid<=4.5, mccabe<0.8, isort<10; security updates pass.
     ignore:
       - dependency-name: isort
         update-types: ["version-update:semver-major"]
       - dependency-name: mccabe
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
   - package-ecosystem: pip
+    # Watches the zizmor pin.
     directory: /.github/workflows
     schedule:
       interval: weekly
