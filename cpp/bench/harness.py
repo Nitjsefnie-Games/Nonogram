@@ -12,6 +12,8 @@ Modes:
             only (probing stays on, so the reported strategy may differ).
   bench  -- timing: run each bench puzzle REPS times, report best/median.
   both   -- gate then bench (default).
+
+--unshielded (gate modes only): skip run.sh, for a runner with no reserved core.
 """
 import os, re, subprocess, sys, time, statistics
 
@@ -61,13 +63,13 @@ def run(path, extra=(), isolated=True):
     solve_t = float(mt.group(1)) if mt else dt
     return n, strat, solve_t
 
-def do_gate(extra=()):
+def do_gate(extra=(), isolated=True):
     label = " ".join(extra)
     print(f"=== GATE (correctness{' ' + label if label else ''}) ===")
     ok = True
     for p in GATE:
         gn, gs = golden(p)
-        n, s, t = run(p, extra)
+        n, s, t = run(p, extra, isolated)
         # --anytime keeps lookahead probing on, so the strategy it reports may
         # legitimately differ from the golden (default-mode) one; the solution
         # count never may.
@@ -93,13 +95,17 @@ def do_bench(reps=3):
     return results
 
 if __name__ == "__main__":
-    mode = sys.argv[1] if len(sys.argv) > 1 else "both"
-    reps = int(sys.argv[2]) if len(sys.argv) > 2 else 3
+    args = [a for a in sys.argv[1:] if a != "--unshielded"]
+    unshielded = len(args) < len(sys.argv) - 1
+    mode = args[0] if args else "both"
+    reps = int(args[1]) if len(args) > 1 else 3
+    if unshielded and mode not in ("gate", "gate-anytime"):
+        sys.exit("harness.py: --unshielded applies to gate and gate-anytime only")
     rc = 0
     if mode in ("gate", "both"):
-        if not do_gate(): rc = 1
+        if not do_gate(isolated=not unshielded): rc = 1
     if mode == "gate-anytime":
-        if not do_gate(("--anytime",)): rc = 1
+        if not do_gate(("--anytime",), not unshielded): rc = 1
     if mode in ("bench", "both"):
         do_bench(reps)
     sys.exit(rc)
