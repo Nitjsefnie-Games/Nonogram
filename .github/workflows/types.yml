@@ -1,7 +1,6 @@
 name: types
 on:
-  # ci gate runs it, and so the ratchet push, on a push to master.
-  pull_request:
+  # ci gate runs it on pull requests and pushes to master, ratchet push included.
   workflow_dispatch:
   workflow_call:
     secrets:

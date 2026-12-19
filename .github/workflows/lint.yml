@@ -3,8 +3,7 @@ name: lint
 # Configured by setup.cfg (pycodestyle) and .pylintrc (pylint).
 
 on:
-  # ci gate runs it on a push to master.
-  pull_request:
+  # ci gate runs it on pull requests and pushes to master.
   workflow_dispatch:
   workflow_call:
 
