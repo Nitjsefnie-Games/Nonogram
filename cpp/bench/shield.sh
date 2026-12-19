@@ -1,37 +1,67 @@
 #!/usr/bin/env bash
 # Shield one CPU core for benchmarking. Reversible via unshield.sh.
-# Restricts every top-level cgroup to the remaining cores, steers movable IRQs
-# off the shielded one, then makes /sys/fs/cgroup/bench an exclusive partition
-# owning it.
+# Takes that core away from every other top-level cgroup, steers movable IRQs
+# off it, then makes /sys/fs/cgroup/bench an exclusive partition owning it.
+# A cgroup keeps every other core it had: none gains a core it was not
+# already allowed, so a restriction the operator set stays in force.
 #
-# Usage: shield.sh [core]     (default: highest online core)
+# Usage: shield.sh [core]
+# Default: the highest online core that no other top-level cgroup is confined
+# to. A cgroup holding exactly one core (a slice the operator reserved, say
+# for interactive sessions) owns it, and that core is never the default.
 set -u
-CG=/sys/fs/cgroup
+CG=${NONOGRAM_CGROUP_ROOT:-/sys/fs/cgroup}
+ONLINE_FILE=${NONOGRAM_CPU_ONLINE:-/sys/devices/system/cpu/online}
+IRQ=${NONOGRAM_IRQ_ROOT:-/proc/irq}
+
+# "0-3,8" -> one core per line
+expand() {
+  tr ',' '\n' | while IFS=- read -r a b; do
+    [ -n "$a" ] && seq "$a" "${b:-$a}"
+  done
+}
+# one core per line -> "0,1,2"
+join() { paste -sd, -; }
+
+ONLINE=$(expand < "$ONLINE_FILE")
+
 if [ $# -ge 1 ]; then
   CORE=$1
 else
-  # Highest ONLINE core, e.g. "0-5" -> 5, "0-3,8-11" -> 11.
-  # Deliberately not cpuset.cpus.effective: that set shrinks every time this
-  # script runs, so re-running it would shield a second core, then a third.
-  CORE=$(tr ',' '\n' < /sys/devices/system/cpu/online | tail -1 | sed 's/.*-//')
+  # Deliberately from the online set, not cpuset.cpus.effective: that set
+  # shrinks every time this script runs, so re-running it would shield a
+  # second core, then a third.
+  TAKEN=$(for f in "$CG"/*/cpuset.cpus; do
+    [ "$f" = "$CG/bench/cpuset.cpus" ] && continue
+    cur=$(cat "$f" 2>/dev/null)
+    case $cur in ''|*[,-]*) ;; *) echo "$cur" ;; esac
+  done)
+  CORE=$(echo "$ONLINE" | grep -vxF -f <(echo "$TAKEN") | tail -1)
 fi
-OTHERS=0-$((CORE - 1))
+[ -n "${CORE:-}" ] || { echo "[shield] no core left to shield" >&2; exit 1; }
+OTHERS=$(echo "$ONLINE" | grep -vxF "$CORE" | join)
 
-echo "[shield] restricting top-level cgroups to ${OTHERS}"
+echo "[shield] taking core ${CORE} from the top-level cgroups"
 for d in "$CG"/*/; do
   name=$(basename "$d")
   [ "$name" = "bench" ] && continue
   [ -f "$d/cpuset.cpus" ] || continue
-  echo "$OTHERS" > "$d/cpuset.cpus" 2>/dev/null \
-    && echo "  ok   $name" || echo "  skip $name"
+  cur=$(cat "$d/cpuset.cpus" 2>/dev/null)
+  had=$(if [ -n "$cur" ]; then echo "$cur" | expand; else echo "$ONLINE"; fi)
+  keep=$(echo "$had" | grep -vxF "$CORE" | join)
+  if [ -z "$keep" ]; then
+    echo "  skip $name (confined to core ${CORE})"
+  elif echo "$keep" > "$d/cpuset.cpus" 2>/dev/null; then
+    echo "  ok   $name"
+  else
+    echo "  skip $name"
+  fi
 done
 
 echo "[shield] steering movable IRQs off core ${CORE}"
 moved=0
-for f in /proc/irq/*/smp_affinity_list; do
+for f in "$IRQ"/*/smp_affinity_list; do
   [ -w "$f" ] || continue
-  cur=$(cat "$f" 2>/dev/null) || continue
-  case ",$cur," in *",$CORE,"*|*"-"*) ;; esac
   echo "$OTHERS" > "$f" 2>/dev/null && moved=$((moved+1))
 done
 echo "  steered $moved IRQs (managed/per-cpu IRQs refuse and are left as-is)"
@@ -47,6 +77,6 @@ elif echo root > "$CG/bench/cpuset.cpus.partition" 2>/dev/null; then
 else
   echo "  partition: member (exclusive via sibling restriction only)"
 fi
-echo "[shield] state: $(cat "$CG/bench/cpuset.cpus.partition") cpus=$(cat "$CG/bench/cpuset.cpus.effective")"
+echo "[shield] state: $(cat "$CG/bench/cpuset.cpus.partition") cpus=$(cat "$CG/bench/cpuset.cpus.effective" 2>/dev/null)"
 echo "[shield] threads still on core ${CORE}:"
 ps -eLo psr,comm | awk -v c="$CORE" '$1==c {print "  "$2}' | sort | uniq -c
