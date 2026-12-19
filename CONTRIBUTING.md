@@ -106,7 +106,10 @@ CI runs these checks on every pull request (`.github/workflows/`):
   both pinned by hash in `requirements-lint.txt`.
 - `solver`: builds the C++ solver and runs the harness's `gate` and
   `gate-anytime` over the gate puzzles with `--unshielded`: exact solution
-  count (and, in `gate`, strategy) against each puzzle's golden header.
+  count (and, in `gate`, strategy) against each puzzle's golden header. It
+  then runs `cpp/bench/test_env.sh` (the `NONOGRAM_`-prefixed against the bare
+  name of each solver knob) and `cpp/bench/test_shield.sh` (`shield.sh` and
+  `unshield.sh` against a temporary cgroup tree).
 - `pr gate` checks the description against the pull-request template and
   each commit's Conventional Commits subject and attribution; `pin test
   screen` lists test lines that assert a pinned dependency version.
