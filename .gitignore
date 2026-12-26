@@ -6,6 +6,7 @@
 
 # repository root
 !/.gitignore
+!/.gitleaks.toml
 !/CONTRIBUTING.md
 !/LICENSE
 !/README.md

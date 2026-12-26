@@ -94,7 +94,8 @@ legs of `ci gate`:
 - `secrets`: gitleaks over the working tree and the whole git history, the
   commit-scope rule under [Commit messages](#commit-messages), and
   freshness, which fails a pull request whose head lacks a commit of
-  `master` that touches a file a required check reads.
+  `master` that touches a file a required check reads. It also runs daily,
+  which rescans the history.
 - `comment share`: each tracked source file's comment share, against a 15%
   target for an unrecorded file; records in `.github/comment-share.json`
   only tighten.
@@ -117,7 +118,8 @@ legs of `ci gate`:
   `cpp/bench/test_shield.sh` (`shield.sh` and `unshield.sh` against a
   temporary cgroup tree). `report` gates the coverage of the Python solver's
   modules against the floor in `.github/ci-thresholds.json`, which only
-  rises; on a push to `master` it commits the raised records and the test
+  rises (it is low because the suite drives the C++ solver, not the Python
+  one); on a push to `master` it commits the raised records and the test
   times in `.github/test-times.json`. `test-ratchet comment` writes its
   pull-request comment for a fork's or Dependabot's pull request once
   `ci gate` completes.
@@ -126,7 +128,8 @@ legs of `ci gate`:
   screen` lists test lines that assert a pinned dependency version.
 - `actionlint`: actionlint (a patched release, checksum-verified) and
   zizmor (pinned by hash in `.github/workflows/requirements.txt`) over every
-  workflow in `.github/workflows/`.
+  workflow in `.github/workflows/`, after a check that no tracked file carries
+  a merge-conflict marker.
 - `ci gate`: on every pull request to `master` and every push to `master`,
   runs `tests` and its `report`, `lint`, `types`, `actionlint`, pip-audit
   (`audit`) and CodeQL (`codeql`) as its legs and ends in `aggregate`, which

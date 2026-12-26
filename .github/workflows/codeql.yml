@@ -10,6 +10,7 @@ on:
   schedule:
     - cron: '47 3 * * 3'
   workflow_dispatch:
+  # ci gate calls it for pull requests.
   workflow_call:
 
 permissions: {}

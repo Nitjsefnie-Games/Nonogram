@@ -34,6 +34,20 @@ jobs:
         with:
           python-version: "3.15"
 
+      - name: Check no tracked file carries a merge-conflict marker
+        run: |
+          # A git grep error must not read as a clean tree.
+          found=0
+          git grep -nI -E '^(<{7}( |$)|>{7}( |$)|={7}$)' -- . || found=$?
+          if [ "$found" -gt 1 ]; then
+            echo "git grep exited $found, so no marker was looked for."
+            exit "$found"
+          fi
+          if [ "$found" -eq 0 ]; then
+            echo "A merge-conflict marker is committed. Resolve the conflict, rebase onto the target branch and push again."
+            exit 1
+          fi
+
       - name: Install actionlint
         run: |
           tarball="actionlint_${NONOGRAM_ACTIONLINT_VERSION}_linux_amd64.tar.gz"
@@ -56,4 +70,12 @@ jobs:
         if: ${{ !cancelled() && steps.install_zizmor.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: zizmor --no-progress .github/workflows/
+        # Exit 1 is an audit error, retried; a finding exits 11-14.
+        run: |
+          for attempt in 1 2 3; do
+            status=0
+            zizmor --no-progress .github/workflows/ || status=$?
+            if [ "$status" -ne 1 ] || [ "$attempt" -eq 3 ]; then exit "$status"; fi
+            echo "attempt $attempt: zizmor exited 1, an audit error; retrying"
+            sleep $(( attempt * 15 ))
+          done
