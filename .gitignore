@@ -9,6 +9,8 @@
 !/.gitleaks.toml
 !/CONTRIBUTING.md
 !/LICENSE
+!/LICENSES/
+!/LICENSES/MIT.txt
 !/README.md
 !/requirements.txt
 !/baseline.jsonl
