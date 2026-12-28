@@ -3,7 +3,8 @@
   "cells": {
     "ubuntu-latest-py3.15": {
       "cpp/bench/test_solver.py": [
-        3.21
+        3.21,
+        4.5
       ]
     }
   }
