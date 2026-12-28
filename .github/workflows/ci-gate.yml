@@ -57,6 +57,9 @@ jobs:
 
   audit:
     uses: $/.github/workflows/audit.yml
+    permissions:
+      contents: read
+      issues: write
 
   codeql:
     uses: $/.github/workflows/codeql.yml
