@@ -143,6 +143,15 @@ Scorecard (`scorecard`) scores the repository weekly on `master`.
 Dependabot (`.github/dependabot.yml`) proposes weekly updates to the
 actions, the root `requirements*.txt` pins and the zizmor pin.
 
+### CI choices that differ from the other repositories
+
+- `actionlint`, `lint` and `codeql` get their pull-request runs from `ci gate`
+  instead of a `pull_request` trigger of their own, because the required check
+  `aggregate` covers only the legs `ci gate` calls.
+- `secrets` also hosts freshness and commit-scopes because its `gitleaks` job is
+  a required check that runs on every pull request with the full history, so a
+  failure of either blocks the merge.
+
 ### The C++ solver
 
 `cpp/` has its own gate and benchmark protocol; a performance claim about
