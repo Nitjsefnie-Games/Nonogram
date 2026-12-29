@@ -31,6 +31,14 @@ updates:
     commit-message:
       prefix: build
       include: scope
+    groups:
+      pip:
+        patterns:
+          - "*"
+      pip-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
     # pylint's bounds: astroid<=4.5, mccabe<0.8, isort<10; security updates pass.
     ignore:
       - dependency-name: isort
@@ -49,3 +57,11 @@ updates:
     commit-message:
       prefix: ci
       include: scope
+    groups:
+      pip:
+        patterns:
+          - "*"
+      pip-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
