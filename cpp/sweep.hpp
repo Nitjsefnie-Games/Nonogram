@@ -34,7 +34,8 @@ public:
         }
     }
     const SweepLine* insert(const SweepLine& e) {
-        if (++count_ * 4 > slots()) {
+        // Denser while it is small, as FastLineCache.
+        if (++count_ * (slots() == kMinSlots ? 2 : 4) > slots()) {
             if (slots() < max_slots_) grow();
             else if (count_ * 2 > slots()) alloc(slots());  // full: everything goes
         }
@@ -42,7 +43,7 @@ public:
     }
 
 private:
-    static constexpr std::size_t kMinSlots = 4096;
+    static constexpr std::size_t kMinSlots = 512;
     std::size_t index(__m128i key) const { return static_cast<std::size_t>(_mm_cvtsi128_si64(key)) & mask_; }
     const SweepLine* place(const SweepLine& e) {
         std::size_t i = index(e.key);
@@ -51,7 +52,7 @@ private:
         return &slots_[i];
     }
     void alloc(std::size_t n) {
-        slots_.assign(n);
+        slots_.assign(n, true);
         mask_ = n - 1;
         count_ = 1;
     }
@@ -59,7 +60,7 @@ private:
         HugeArray<SweepLine> old;
         old.swap(slots_);
         const std::size_t n = count_;
-        alloc(old.size() * 2);
+        alloc(old.size() == kMinSlots ? kMinSlots * 8 : old.size() * 2);
         count_ = n;
         for (const SweepLine& e : old) if (!_mm_testz_si128(e.key, e.key)) place(e);
     }

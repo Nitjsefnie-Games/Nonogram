@@ -213,14 +213,15 @@ struct SlotBuf {
         p = nullptr;
         bytes = 0;
     }
-    void allocate(std::size_t n) {
+    // `whole`: all of a small buffer is going to be used.
+    void allocate(std::size_t n, bool whole = false) {
         release();
         if (n < kHugePage) {
             // A 2 MB alignment on a small table faults in a whole zeroed
             // hugepage, ~0.3 ms of startup on puzzles that solve in 0.1 ms.
             // Mapped pages are zero without being touched: a small puzzle
             // uses few of the 64 its two tables start with.
-            void* mem = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            void* mem = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | (whole ? MAP_POPULATE : 0), -1, 0);
             if (mem == MAP_FAILED) throw std::bad_alloc();
             p = static_cast<unsigned char*>(mem);
             bytes = n;
@@ -742,7 +743,9 @@ public:
         // 1/3 at the budget, to keep the capacity, measured -2% there.
         // Prefetching the next slot with the line's own instead, at 1/3,
         // was -3% for +1% instructions.
-        if ((count_ + 1) * 8 > nslots_) {
+        // A table that a nearer cache holds has cheap extra steps, and one
+        // that starts small spares a small puzzle most of its page faults.
+        if ((count_ + 1) * (nslots_ == kMinSlots ? 2 : 8) > nslots_) {
             if (nslots_ >= max_slots_) {
                 clear_slots();  // OOM-safe generational eviction (cold path)
             } else {
@@ -847,7 +850,7 @@ public:
     }
 
 private:
-    static constexpr std::size_t kMinSlots = 1u << 12;  // 128 KB at 32-byte slots
+    static constexpr std::size_t kMinSlots = 1u << 10;  // 32 KiB at 32-byte slots
 
     unsigned char* slot(std::size_t idx) const { return buf_.p + (idx << slot_shift_); }
 
@@ -858,7 +861,7 @@ private:
     }
 
     void alloc(std::size_t n) {
-        buf_.allocate(n << slot_shift_);  // zero-filled: every slot free
+        buf_.allocate(n << slot_shift_, true);  // zero-filled: every slot free
         nslots_ = n;
         mask_ = n - 1;
         count_ = 0;
@@ -886,7 +889,7 @@ private:
         // workload has proven large -- and in anytime mode, where it will
         // keep growing -- jump 8x and skip two of the three intermediate
         // rehashes. Capped by the budget-derived max_slots_.
-        std::size_t factor = (grow_ahead_ && old_n >= kGrowAheadFrom) ? 8 : 2;
+        std::size_t factor = old_n == kMinSlots ? 4 : (grow_ahead_ && old_n >= kGrowAheadFrom) ? 8 : 2;
         while (factor > 2 && old_n * factor > max_slots_) factor /= 2;
         alloc(old_n * factor);
         for (std::size_t i = 0; i < old_n; ++i) {
@@ -1180,8 +1183,8 @@ public:
     HugeArray(const HugeArray&) = delete;
     HugeArray& operator=(const HugeArray&) = delete;
     // Zero-filled by SlotBuf (fresh prefaulted huge pages, no memset pass).
-    void assign(std::size_t n) {
-        buf_.allocate(n * sizeof(T));
+    void assign(std::size_t n, bool whole = false) {
+        buf_.allocate(n * sizeof(T), whole);
         data_ = reinterpret_cast<T*>(buf_.p);
         n_ = n;
     }
@@ -1863,7 +1866,7 @@ inline __m128i line_share(__m128i seed, __m128i residual) {
 // is the line's KW key words, its seed's first word (0: empty) and the key.
 // Resuming the builder's sweeps from the line's previous key was dropped with
 // it: +-0.3% once most calls stop here.
-constexpr int kKeyMemoBits = 14;
+constexpr int kKeyMemoBits = 10;
 struct FreeDeleter { void operator()(std::uint64_t* p) const { std::free(p); } };
 HugeArray<std::uint64_t> g_key_memo;
 std::uint64_t g_stat_key_memo_misses = 0;
