@@ -8,18 +8,46 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpsabi"  // 64-byte vectors stay inside this header
 
-// The line solver for lines of up to 62 cells, by clue block instead of by
+// A set of a line's cells, or of the boundaries between them, in W words.
+template <int W>
+struct Cells {
+    std::uint64_t w[W] = {};
+    static Cells below(int n) { Cells c; for (int i = 0; i < W; ++i) c.w[i] = ~0ULL; return c.below_only(static_cast<unsigned>(n)); }
+    bool any() const { std::uint64_t o = 0; for (const std::uint64_t x : w) o |= x; return o != 0; }
+    int first() const { return W == 1 || w[0] != 0 ? __builtin_ctzll(w[0]) : 64 + __builtin_ctzll(w[W - 1]); }
+    int last() const { return W == 1 || w[W - 1] == 0 ? 63 - __builtin_clzll(w[0]) : 127 - __builtin_clzll(w[W - 1]); }
+    int count() const { int n = 0; for (const std::uint64_t x : w) n += __builtin_popcountll(x); return n; }
+    bool has(int i) const { return (w[W == 1 ? 0 : i >> 6] >> (i & 63)) & 1; }
+    void add(int i) { w[W == 1 ? 0 : i >> 6] |= 1ULL << (i & 63); }
+    // The members below n.
+    Cells below_only(unsigned n) const {
+        Cells c;
+        c.w[0] = _bzhi_u64(w[0], n);
+        if (W == 2) c.w[W - 1] = _bzhi_u64(w[W - 1], std::max(n, 64u) - 64);
+        return c;
+    }
+#define EACH_WORD(op) Cells c; for (int i = 0; i < W; ++i) c.w[i] = op; return c
+    friend Cells operator&(const Cells& a, const Cells& b) { EACH_WORD(a.w[i] & b.w[i]); }
+    friend Cells operator|(const Cells& a, const Cells& b) { EACH_WORD(a.w[i] | b.w[i]); }
+    friend Cells operator^(const Cells& a, const Cells& b) { EACH_WORD(a.w[i] ^ b.w[i]); }
+    Cells minus(const Cells& b) const { const Cells& a = *this; EACH_WORD(a.w[i] & ~b.w[i]); }
+#undef EACH_WORD
+};
+
+// The line solver for lines of up to 126 cells, by clue block instead of by
 // cell: a word holds a set of cells or of boundaries between cells, so a block
 // takes a few shifts wherever it can stand (LineSpec and solve_line_batch in
-// lines.hpp serve the longer lines).
+// lines.hpp serve the other lines). W: 1 for lines of up to 62 cells, else 2.
 struct BlockSpec {
-    static constexpr int kMaxCells = 62;
-    static constexpr int kMaxBlocks = 32;
+    static constexpr int kMaxCells = 126;
+    static constexpr int kMaxBlocks = 64;
+    static constexpr int words(int n) { return n <= 62 ? 1 : 2; }
     alignas(64) std::uint64_t len[kMaxBlocks] = {};
     int blocks = 0;
     int longest = 1;
-    // The solver takes the clue: not one that fits no such line, nor one with
-    // a 0 beside other blocks, which the automaton reads as a wider gap.
+    // solve() takes the clue: not one that fits no such line, nor one with
+    // a 0 beside other blocks, which the automaton reads as a wider gap, nor a
+    // block a shift of one word cannot pass.
     bool usable = false;
 
     BlockSpec() = default;
@@ -27,69 +55,146 @@ struct BlockSpec {
         if (clue.size() == 1 && clue[0] == 0) usable = true;
         if (usable || clue.size() >= kMaxBlocks) return;
         for (const int c : clue) {
-            if (c <= 0 || c > kMaxCells) return;
+            if (c <= 0 || c > 62) return;
             len[blocks++] = static_cast<std::uint64_t>(c);
             longest = std::max(longest, c);
         }
         usable = true;
     }
+    bool takes(int n) const { return usable && n <= kMaxCells; }
 
-    // n: the line's cells. may_full / may_empty: the cells not known EMPTY /
-    // not known FULL. False when no filling fits; else the cells FULL and
-    // those EMPTY in some filling, and the cells each block starts at in one
-    // (starts has room for kMaxBlocks, rounded up to 8).
-    bool solve(int n, std::uint64_t may_full, std::uint64_t may_empty, std::uint64_t& full, std::uint64_t& empty, std::uint64_t* starts) const {
+    // What a line's unknown cells are left with: those both FULL and EMPTY in
+    // some filling, those FULL in one, and language().
+    template <int W>
+    struct Left { Cells<W> open, full; __m128i language = _mm_setzero_si128(); };
+
+    // n: the line's cells. False when no filling fits. The language is worked
+    // out only where asked for and a cell is open.
+    template <bool LANGUAGE, int W>
+    bool solve(int n, const Cells<W>& unknown, const Cells<W>& known_full, Left<W>& left) const {
+        int k = blocks;  // the blocks left to place
+        if (W == 2) {
+            // The known cells up to the last EMPTY one before the first unknown
+            // cell, and from the first EMPTY one after the last, leave a line
+            // of their own between them, mostly one of a single word (cutting
+            // one-word lines too: +2 to +16% cycles).
+            const Cells<W> known_empty = Cells<W>::below(n).minus(unknown | known_full);
+            int lo = n, hi = n;
+            if (unknown.any()) {
+                const Cells<W> before = known_empty.below_only(static_cast<unsigned>(unknown.first()));
+                const Cells<W> after = known_empty.minus(Cells<W>::below(unknown.last()));
+                lo = before.any() ? before.last() + 1 : 0;
+                hi = after.any() ? after.first() : n;
+            }
+            const Cells<W> head = known_full.below_only(static_cast<unsigned>(lo)), tail = known_full.minus(Cells<W>::below(hi));
+            const int from = runs(head);
+            k -= from + runs(tail);
+            if (k < 0 || !same_lengths(head | tail, from, k)) return false;
+            if (lo == n) {
+                left.open = left.full = Cells<W>{};
+                return k == 0;
+            }
+            if (hi - lo <= 62) {
+                Left<1> mid;
+                if (!place<LANGUAGE, 1>(hi - lo, len + from, k, Cells<1>{{shr(unknown, lo).w[0]}}, Cells<1>{{shr(known_full, lo).below_only(static_cast<unsigned>(hi - lo)).w[0]}}, mid)) return false;
+                left.open = shl_far(Cells<W>{{mid.open.w[0]}}, lo);
+                left.full = shl_far(Cells<W>{{mid.full.w[0]}}, lo);
+                left.language = mid.language;
+                return true;
+            }
+            k = blocks;
+        }
+        return place<LANGUAGE, W>(n, len, k, unknown, known_full, left);
+    }
+
+private:
+    template <int W>
+    struct Starts { Cells<W> of[kMaxBlocks]; };
+
+    template <int W>
+    static int runs(const Cells<W>& x) { return x.minus(shl(x, 1)).count(); }
+    // Whether the runs of x are as long as the blocks but the k from `from` on.
+    template <int W>
+    bool same_lengths(const Cells<W>& x, int from, int k) const {
+        Cells<W> begin = x.minus(shl(x, 1)), end = shl(x, 1).minus(x);
+        for (int w = 0, v = 0, j = 0;; ++j) {
+            while (w < W && begin.w[w] == 0) ++w;
+            if (w == W) return true;
+            while (end.w[v] == 0) ++v;
+            const int l = 64 * (v - w) + __builtin_ctzll(end.w[v]) - __builtin_ctzll(begin.w[w]);
+            if (static_cast<std::uint64_t>(l) != len[j < from ? j : j + k]) return false;
+            begin.w[w] &= begin.w[w] - 1;
+            end.w[v] &= end.w[v] - 1;
+        }
+    }
+
+    // solve() for the k blocks of `len`, the whole clue of a line of n cells.
+    template <bool LANGUAGE, int W>
+    bool place(int n, const std::uint64_t* len, int k, const Cells<W>& unknown, const Cells<W>& known_full, Left<W>& left) const {
+        const Cells<W> may_full = unknown | known_full, may_empty = Cells<W>::below(n).minus(known_full);
+        Starts<W> starts;
         // Boundary p lies before cell p; a blank is added at both ends.
         // up[j]: the boundaries that the first j blocks, each with the blank
         // behind it, can be done by. down[j]: likewise the blocks from j on,
         // each with the blank before it, boundaries counted from the end.
-        alignas(64) std::uint64_t up[kMaxBlocks + 8], down[kMaxBlocks + 8], fits[kMaxBlocks], fits_down[kMaxBlocks];
-        const int k = blocks;
-        const std::uint64_t end = 1ULL << n;
-        const std::uint64_t blank = may_empty | end, blank_down = (reverse(may_empty) >> (64 - n)) | end;
+        Column<W> up, down, fits, fits_down;
+        const int turn = 64 * W - 1 - n;  // turned round, boundary p is n - p
+        Cells<W> blank = may_empty, blank_down = shr(reverse(may_empty), turn + 1);
+        blank.add(n);
+        blank_down.add(n);
+        const Wide<W> wide_blank = all(blank), wide_down = all(blank_down);
         for (int g = 0; g < k; g += 8) {
             // The starts of the runs of len cells that may be full, by doubling.
-            Lanes x = all(may_full), have = all(1);
+            Wide<W> x = all(may_full);
+            Lanes have = all(1);
             const Lanes l = load(len + g);
             for (int done = 1; done < longest; done *= 2) {
                 const Lanes by = least(have, l - have);
-                x &= x >> by;
+                x = both(x, shr(x, by));
                 have += by;
             }
-            store(fits + g, x & (all(blank) >> l));
-            store(fits_down + g, (reverse(x) >> (all(static_cast<std::uint64_t>(63 - n)) + l)) & (all(blank_down) >> l));
+            fits.store(g, both(x, shr(wide_blank, l)));
+            fits_down.store(g, both(shr(turned(x, turn), l), shr(wide_down, l)));
         }
-        std::uint64_t a = flood(1, blank), b = flood(1, blank_down);
-        up[0] = a;
-        down[k] = b;
+        Cells<W> a, b;
+        a.w[0] = b.w[0] = 1;
+        a = flood(a, blank);
+        b = flood(b, blank_down);
+        up.set(0, a);
+        down.set(k, b);
         for (int j = 0; j < k; ++j) {
             const int i = k - 1 - j;
-            a = flood((a & fits[j]) << 1 << len[j], blank);
-            b = flood((b & fits_down[i]) << 1 << len[i], blank_down);
-            up[j + 1] = a;
-            down[i] = b;
+            a = flood(shl(a & fits.get(j), static_cast<unsigned>(len[j]) + 1), blank);
+            b = flood(shl(b & fits_down.get(i), static_cast<unsigned>(len[i]) + 1), blank_down);
+            up.set(j + 1, a);
+            down.set(i, b);
         }
-        if (((a >> n) >> 1) == 0) return false;
+        if (!a.has(n + 1)) return false;
         // Turned round, down[j]'s boundary p lies before cell p too. A cell can
         // be EMPTY where up[j] has just passed a blank that down[j] starts with.
-        const std::uint64_t turn = static_cast<std::uint64_t>(63 - n);
-        std::uint64_t e = (up[0] >> 1) & (reverse(down[0]) >> turn), f = 0;
+        Cells<W> f, e = shr(up.get(0), 1) & shr(reverse(down.get(0)), turn);
         for (int g = 0; g < k; g += 8) {
-            const Lanes l = load(len + g), rest = reverse(load(down + g + 1)) >> all(turn);
-            Lanes x = load(up + g) & load(fits + g) & (rest >> l), have = all(1);
-            store(starts + g, x);
-            Lanes gap = (load(up + g + 1) >> all(1)) & rest;
+            const Lanes l = load(len + g);
+            const Wide<W> rest = turned(down.load(g + 1), turn);
+            Wide<W> x = both(both(up.load(g), fits.load(g)), shr(rest, l));
+            for (int w = 0; w < W; ++w)
+                for (int j = 0; j < 8; ++j) starts.of[g + j].w[w] = x.w[w][j];
+            const Wide<W> gap = both(shr(up.load(g + 1), all(1)), rest);
+            Lanes have = all(1);
             for (int done = 1; done < longest; done *= 2) {
                 const Lanes by = least(have, l - have);
-                x |= x << by;
+                x = either(x, shl(x, by));
                 have += by;
             }
             const int lanes = std::min(8, k - g);
-            f |= any(x, lanes);
-            e |= any(gap, lanes);
+            for (int w = 0; w < W; ++w) {
+                f.w[w] |= any(x.w[w], lanes);
+                e.w[w] |= any(gap.w[w], lanes);
+            }
         }
-        full = f;
-        empty = e & (end - 1);
+        left.full = unknown & f;
+        left.open = left.full & e;
+        if (LANGUAGE && left.open.any()) left.language = language(len, k, left.open, known_full, starts);
         return true;
     }
 
@@ -100,43 +205,97 @@ struct BlockSpec {
     // what every member holds is xored on, and the hash of two such parts is
     // the later one's xor a mix of the other's. Neither blocks nor known cells
     // enter it: contents that leave the unknown cells the same choices hash
-    // the same (language_hash in search.cpp does this for any line).
-    // starts: as solve() leaves them; full: the known FULL cells.
-    __m128i language(std::uint64_t unknown, std::uint64_t full, const std::uint64_t* starts) const {
+    // the same (language_hash in search.cpp does this for any line). Cells
+    // count from the first open one, wherever the line was cut.
+    // starts: where each block starts in some filling; full: the known FULL
+    // cells.
+    template <int W>
+    static __m128i language(const std::uint64_t* len, int blocks, const Cells<W>& open, Cells<W> full, const Starts<W>& starts) {
+        const int origin = open.first();
         const __m128i k0 = _mm_set_epi64x(0x452821E638D01377LL, static_cast<long long>(0xBE5466CF34E90C6CULL));
         const __m128i k1 = _mm_set_epi64x(static_cast<long long>(0xC0AC29B7C97C50DDULL), 0x3F84D5B5B5470917LL);
-        __m128i h[2][64];  // by start, for this block and the one behind it
+        __m128i h[2][64 * W];  // by start, for this block and the one behind it
         h[blocks & 1][0] = _mm_set_epi64x(0x243F6A8885A308D3LL, 0x13198A2E03707344LL);
-        std::uint64_t behind = 0;
-        full |= 1ULL << 63;  // cuts the last start off from the one behind it
+        Cells<W> behind;
+        full.add(64 * W - 1);  // cuts the last start off from the one behind it
         for (int j = blocks - 1; j >= 0; --j) {
             const __m128i* const from = h[~j & 1];
             __m128i* const to = h[j & 1];
             const unsigned l = static_cast<unsigned>(len[j]);
             __m128i later = _mm_setzero_si128();
-            unsigned next = 64;
-            std::uint64_t m = starts[j];
-            for (int i = __builtin_popcountll(m) - 1; i >= 0; --i) {
-                const unsigned t = 63 - static_cast<unsigned>(__builtin_clzll(m));
-                m = _bzhi_u64(m, t);
-                const std::uint64_t cells = _bzhi_u64(unknown, t + l) >> t << t;
-                const __m128i here = _mm_xor_si128(from[__builtin_popcountll(_bzhi_u64(behind, t + l + 1))], _mm_cvtsi64_si128(static_cast<long long>(cells)));
-                if ((_bzhi_u64(full, next) >> t) != 0) later = here;
-                else later = _mm_xor_si128(later, _mm_aesenc_si128(_mm_aesenc_si128(_mm_aesenc_si128(_mm_xor_si128(here, k0), k1), k0), k1));
-                to[i] = later;
-                next = t;
+            unsigned next = 64 * W;
+            int i = starts.of[j].count();
+            for (int w = W - 1; w >= 0; --w) {
+                for (std::uint64_t m = starts.of[j].w[w]; m != 0;) {
+                    const unsigned bit = 63 - static_cast<unsigned>(__builtin_clzll(m)), t = 64 * static_cast<unsigned>(w) + bit;
+                    m = _bzhi_u64(m, bit);
+                    const Cells<W> run = shr(open.below_only(t + l) ^ open.below_only(t), origin);
+                    const __m128i here = _mm_xor_si128(from[behind.below_only(t + l + 1).count()],
+                                                       W == 1 ? _mm_cvtsi64_si128(static_cast<long long>(run.w[0]))
+                                                              : _mm_set_epi64x(static_cast<long long>(run.w[W - 1]), static_cast<long long>(run.w[0])));
+                    if ((full.below_only(next) ^ full.below_only(t)).any()) later = here;
+                    else later = _mm_xor_si128(later, _mm_aesenc_si128(_mm_aesenc_si128(_mm_aesenc_si128(_mm_xor_si128(here, k0), k1), k0), k1));
+                    to[--i] = later;
+                    next = t;
+                }
             }
-            behind = starts[j];
+            behind = starts.of[j];
         }
         return h[0][0];
     }
 
-private:
+    // A set for each of eight blocks.
     typedef std::uint64_t Lanes __attribute__((vector_size(64)));
+    template <int W>
+    struct Wide { Lanes w[W]; };
+    // A set for each block, a word at a time.
+    template <int W>
+    struct Column {
+        alignas(64) std::uint64_t v[W][kMaxBlocks + 8];
+        Cells<W> get(int j) const { Cells<W> c; for (int w = 0; w < W; ++w) c.w[w] = v[w][j]; return c; }
+        void set(int j, const Cells<W>& c) { for (int w = 0; w < W; ++w) v[w][j] = c.w[w]; }
+        Wide<W> load(int j) const { Wide<W> c; for (int w = 0; w < W; ++w) c.w[w] = BlockSpec::load(v[w] + j); return c; }
+        void store(int j, const Wide<W>& c) { for (int w = 0; w < W; ++w) __builtin_memcpy(v[w] + j, &c.w[w], 64); }
+    };
     static Lanes all(std::uint64_t v) { return Lanes{} + v; }
+    template <int W>
+    static Wide<W> all(const Cells<W>& c) { Wide<W> v; for (int w = 0; w < W; ++w) v.w[w] = all(c.w[w]); return v; }
     static Lanes load(const std::uint64_t* p) { Lanes v; __builtin_memcpy(&v, p, 64); return v; }
-    static void store(std::uint64_t* p, Lanes v) { __builtin_memcpy(p, &v, 64); }
     static Lanes least(Lanes a, Lanes b) { return a < b ? a : b; }
+    template <int W>
+    static Wide<W> both(Wide<W> a, const Wide<W>& b) { for (int w = 0; w < W; ++w) a.w[w] &= b.w[w]; return a; }
+    template <int W>
+    static Wide<W> either(Wide<W> a, const Wide<W>& b) { for (int w = 0; w < W; ++w) a.w[w] |= b.w[w]; return a; }
+    // Shifts by less than 64: S is a word or Lanes, X an array of W of them.
+    template <int W, class X, class S>
+    static X shr_words(X x, S by) {
+        if (W == 2) x.w[0] = (x.w[0] >> by) | ((x.w[W - 1] << 1) << (63 - by));
+        else x.w[0] >>= by;
+        if (W == 2) x.w[W - 1] >>= by;
+        return x;
+    }
+    template <int W, class X, class S>
+    static X shl_words(X x, S by) {
+        if (W == 2) x.w[W - 1] = (x.w[W - 1] << by) | ((x.w[0] >> 1) >> (63 - by));
+        x.w[0] <<= by;
+        return x;
+    }
+    template <int W>
+    static Wide<W> shr(const Wide<W>& x, Lanes by) { return shr_words<W>(x, by); }
+    template <int W>
+    static Wide<W> shl(const Wide<W>& x, Lanes by) { return shl_words<W>(x, by); }
+    template <int W>
+    static Cells<W> shl(const Cells<W>& x, unsigned by) { return shl_words<W>(x, by); }
+    template <int W>
+    static Cells<W> shr(Cells<W> x, int by) {
+        if (W == 2 && by >= 64) { x.w[0] = x.w[W - 1]; x.w[W - 1] = 0; by -= 64; }
+        return shr_words<W>(x, static_cast<unsigned>(by));
+    }
+    template <int W>
+    static Cells<W> shl_far(Cells<W> x, int by) {
+        if (W == 2 && by >= 64) { x.w[W - 1] = x.w[0]; x.w[0] = 0; by -= 64; }
+        return shl(x, static_cast<unsigned>(by));
+    }
     static std::uint64_t any(Lanes v, int lanes) {
 #ifdef __AVX512F__
         return static_cast<std::uint64_t>(_mm512_mask_reduce_or_epi64(static_cast<__mmask8>((1u << lanes) - 1), reinterpret_cast<__m512i>(v)));
@@ -152,7 +311,12 @@ private:
         x = ((x >> 2) & 0x3333333333333333ULL) | ((x & 0x3333333333333333ULL) << 2);
         return ((x >> 4) & 0x0F0F0F0F0F0F0F0FULL) | ((x & 0x0F0F0F0F0F0F0F0FULL) << 4);
     }
-    static std::uint64_t reverse(std::uint64_t x) { return __builtin_bswap64(swap_bits(x)); }
+    template <int W>
+    static Cells<W> reverse(const Cells<W>& x) {
+        Cells<W> r;
+        for (int w = 0; w < W; ++w) r.w[w] = __builtin_bswap64(swap_bits(x.w[W - 1 - w]));
+        return r;
+    }
     static Lanes reverse(Lanes v) {
 #if defined(__AVX512BW__) && defined(__GFNI__)
         const __m512i bits = _mm512_gf2p8affine_epi64_epi8(reinterpret_cast<__m512i>(v), _mm512_set1_epi64(static_cast<long long>(0x8040201008040201ULL)), 0);
@@ -163,10 +327,26 @@ private:
         return v;
 #endif
     }
+    // Reversed, then shifted down by `turn`.
+    template <int W>
+    static Wide<W> turned(const Wide<W>& x, int turn) {
+        Wide<W> r;
+        for (int w = 0; w < W; ++w) r.w[w] = reverse(x.w[W - 1 - w]);
+        if (W == 2 && turn >= 64) { r.w[0] = r.w[W - 1]; r.w[W - 1] = Lanes{}; turn -= 64; }
+        return shr(r, all(static_cast<std::uint64_t>(turn)));
+    }
     // The boundaries reached from those of x over blanks: a carry runs up
     // each run of blanks from its first boundary in x.
-    static std::uint64_t flood(std::uint64_t x, std::uint64_t blanks) {
-        return x | (((x & blanks) + blanks) ^ blanks);
+    template <int W>
+    static Cells<W> flood(const Cells<W>& x, const Cells<W>& blanks) {
+        Cells<W> r;
+        unsigned long long sum;
+        unsigned char carry = 0;
+        for (int w = 0; w < W; ++w) {
+            carry = _addcarry_u64(carry, x.w[w] & blanks.w[w], blanks.w[w], &sum);
+            r.w[w] = x.w[w] | (sum ^ blanks.w[w]);
+        }
+        return r;
     }
 };
 #pragma GCC diagnostic pop
