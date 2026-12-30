@@ -116,7 +116,8 @@ legs of `ci gate`:
   strategy, against each puzzle's golden header), `cpp/bench/test_env.sh`
   (the `NONOGRAM_`-prefixed against the bare name of each solver knob) and
   `cpp/bench/test_shield.sh` (`shield.sh` and `unshield.sh` against a
-  temporary cgroup tree). `report` gates the coverage of the Python solver's
+  temporary cgroup tree) and `cpp/bench/count_test.py` (count mode against
+  enumeration on random grids). `report` gates the coverage of the Python solver's
   modules against the floor in `.github/ci-thresholds.json`, which only
   rises (it is low because the suite drives the C++ solver, not the Python
   one); on a push to `master` it commits the raised records and the test
@@ -286,7 +287,9 @@ beats when both are set:
 | `NONOGRAM_BRANCH_MAX=1` | the anytime order (larger probe fill first) in every mode: clears dead and sparse subtrees fast (pikachu 47% of the space in 300 s against 10%) but exhaustive trees grow, corpus +24% nodes and 9x probes (9-Dom 3k -> 114k nodes), so not shipped |
 | `NONOGRAM_FIRST_VAL=1` | explore the branch value whose probe settled fewer cells first |
 | `NONOGRAM_NO_SKIP=1` | never latch the probing shut-off |
-| `NONOGRAM_SMALL_NOPROBE=n` | branch without probing at non-root nodes with at most n unknown cells (shipped: 47; 0 disables) |
+| `NONOGRAM_SMALL_NOPROBE=n` | outside count mode: branch without probing at non-root nodes with at most n unknown cells (shipped: 47; 0 disables) |
+| `NONOGRAM_SWEEP_BELOW=n` | count mode: regions of at most n unknown cells are counted by row or column sweeps instead of probing (shipped: 250) |
+| `NONOGRAM_SWEEP_RACE=n` | branch nodes each of the four sweep directions gets on trial (shipped: 2000) |
 | `NONOGRAM_PROBE_WINDOW`, `NONOGRAM_PROBE_THRESH` | the shut-off's yield window and threshold |
 | `NONOGRAM_DEAD_WINDOW`, `NONOGRAM_DEAD_FRAC` | the dead-work watchdog's window and fraction |
 | `NONOGRAM_EARLY_SOLVE=1` | anytime: stop the probe pass at a probe that completes the grid |

@@ -18,6 +18,10 @@ def test_gate_anytime():
     assert passes(sys.executable, "cpp/bench/harness.py", "gate-anytime", "--unshielded")
 
 
+def test_count_mode_matches_enumeration():
+    assert passes(sys.executable, "cpp/bench/count_test.py", "cpp/solver")
+
+
 def test_env_knobs():
     assert passes("bash", "cpp/bench/test_env.sh")
 
