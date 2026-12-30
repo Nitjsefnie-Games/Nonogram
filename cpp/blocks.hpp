@@ -36,8 +36,9 @@ struct BlockSpec {
 
     // n: the line's cells. may_full / may_empty: the cells not known EMPTY /
     // not known FULL. False when no filling fits; else the cells FULL and
-    // those EMPTY in some filling.
-    bool solve(int n, std::uint64_t may_full, std::uint64_t may_empty, std::uint64_t& full, std::uint64_t& empty) const {
+    // those EMPTY in some filling, and the cells each block starts at in one
+    // (starts has room for kMaxBlocks, rounded up to 8).
+    bool solve(int n, std::uint64_t may_full, std::uint64_t may_empty, std::uint64_t& full, std::uint64_t& empty, std::uint64_t* starts) const {
         // Boundary p lies before cell p; a blank is added at both ends.
         // up[j]: the boundaries that the first j blocks, each with the blank
         // behind it, can be done by. down[j]: likewise the blocks from j on,
@@ -76,6 +77,7 @@ struct BlockSpec {
         for (int g = 0; g < k; g += 8) {
             const Lanes l = load(len + g), rest = reverse(load(down + g + 1)) >> all(turn);
             Lanes x = load(up + g) & load(fits + g) & (rest >> l), have = all(1);
+            store(starts + g, x);
             Lanes gap = (load(up + g + 1) >> all(1)) & rest;
             for (int done = 1; done < longest; done *= 2) {
                 const Lanes by = least(have, l - have);
@@ -89,6 +91,44 @@ struct BlockSpec {
         full = f;
         empty = e & (end - 1);
         return true;
+    }
+
+    // The hash of the choices a line leaves its unknown cells: of the family
+    // of the sets of them that can be the FULL ones together. The family of
+    // the blocks from j on, with block j at t or later, is that with block j
+    // later and that with it at t; the hash of a set is the set itself, so
+    // what every member holds is xored on, and the hash of two such parts is
+    // the later one's xor a mix of the other's. Neither blocks nor known cells
+    // enter it: contents that leave the unknown cells the same choices hash
+    // the same (language_hash in search.cpp does this for any line).
+    // starts: as solve() leaves them; full: the known FULL cells.
+    __m128i language(std::uint64_t unknown, std::uint64_t full, const std::uint64_t* starts) const {
+        const __m128i k0 = _mm_set_epi64x(0x452821E638D01377LL, static_cast<long long>(0xBE5466CF34E90C6CULL));
+        const __m128i k1 = _mm_set_epi64x(static_cast<long long>(0xC0AC29B7C97C50DDULL), 0x3F84D5B5B5470917LL);
+        __m128i h[2][64];  // by start, for this block and the one behind it
+        h[blocks & 1][0] = _mm_set_epi64x(0x243F6A8885A308D3LL, 0x13198A2E03707344LL);
+        std::uint64_t behind = 0;
+        full |= 1ULL << 63;  // cuts the last start off from the one behind it
+        for (int j = blocks - 1; j >= 0; --j) {
+            const __m128i* const from = h[~j & 1];
+            __m128i* const to = h[j & 1];
+            const unsigned l = static_cast<unsigned>(len[j]);
+            __m128i later = _mm_setzero_si128();
+            unsigned next = 64;
+            std::uint64_t m = starts[j];
+            for (int i = __builtin_popcountll(m) - 1; i >= 0; --i) {
+                const unsigned t = 63 - static_cast<unsigned>(__builtin_clzll(m));
+                m = _bzhi_u64(m, t);
+                const std::uint64_t cells = _bzhi_u64(unknown, t + l) >> t << t;
+                const __m128i here = _mm_xor_si128(from[__builtin_popcountll(_bzhi_u64(behind, t + l + 1))], _mm_cvtsi64_si128(static_cast<long long>(cells)));
+                if ((_bzhi_u64(full, next) >> t) != 0) later = here;
+                else later = _mm_xor_si128(later, _mm_aesenc_si128(_mm_aesenc_si128(_mm_aesenc_si128(_mm_xor_si128(here, k0), k1), k0), k1));
+                to[i] = later;
+                next = t;
+            }
+            behind = starts[j];
+        }
+        return h[0][0];
     }
 
 private:

@@ -479,40 +479,40 @@ private:
         SweepLine e{};
         e.key = h;
         e.lang = _mm_set1_epi8(-1);
-        std::int8_t cells[kMaxFastCells + 8];
-        bool fits, have_cells = false;
         if (n <= BlockSpec::kMaxCells && spec.blocks.usable) {
-            std::uint64_t unknown = 0, known_full = 0, full, empty;
-            for (int w = 0; w < std::min(KW, 2); ++w) {
-                unknown |= _pext_u64(k[w], kUnknownBits) << (32 * w);
-                known_full |= _pext_u64(k[w], ~kUnknownBits) << (32 * w);
-            }
-            fits = spec.blocks.solve(n, unknown | known_full, ((1ULL << n) - 1) & ~known_full, full, empty);
-            if (fits) {
-                const std::uint64_t settled = unknown & ~(full & empty);
+            const LineCells c = line_cells<KW>(k);
+            std::uint64_t full, empty, starts[BlockSpec::kMaxBlocks];
+            if (spec.blocks.solve(n, c.unknown | c.full, ((1ULL << n) - 1) & ~c.full, full, empty, starts)) {
+                const std::uint64_t open = c.unknown & full & empty, settled = c.unknown ^ open;
                 for (int w = 0; w < std::min(KW, 2); ++w)
                     e.delta[w] = _pdep_u64(settled >> (32 * w), kUnknownBits) | _pdep_u64((settled & full) >> (32 * w), ~kUnknownBits);
+                if (SWEEP) {
+                    std::uint64_t closed[KW];
+                    for (int w = 0; w < KW; ++w) closed[w] = k[w] ^ e.delta[w];
+                    e.lang = open == 0 ? _mm_setzero_si128() : with_unknowns<KW>(spec.blocks.language(open, c.full, starts), closed);
+                }
+            } else {
+                e.delta[0] = SweepLine::kContradiction;
             }
         } else {
+            std::int8_t cells[kMaxFastCells + 8];
             std::uint64_t unknown = 0;
             for (int w = 0; w < KW; ++w) unknown |= k[w] & kUnknownBits;
             unpack(k, static_cast<std::size_t>(n), cells);
             solve_line_batch(cells, 1, static_cast<std::size_t>(n), k, spec, res_, unknown != 0, &g_line_memo[static_cast<std::size_t>(s == 0 ? i : n_[0] + i)]);
-            fits = res_.total != 0;
             for (const int enc : res_.deductions) {
                 const int p = deduce_pos(enc);
                 e.delta[p >> 5] ^= static_cast<std::uint64_t>(UNKNOWN ^ deduce_val(enc)) << (2 * (p & 31));
                 cells[p] = deduce_val(enc);
             }
-            have_cells = true;
-        }
-        if (!fits) {
-            e.delta[0] = SweepLine::kContradiction;
-        } else if (SWEEP) {
-            std::uint64_t closed[KW], unknown = 0;
-            for (int w = 0; w < KW; ++w) unknown |= (closed[w] = k[w] ^ e.delta[w]) & kUnknownBits;
-            if (!have_cells) unpack(closed, static_cast<std::size_t>(n), cells);
-            e.lang = unknown == 0 ? _mm_setzero_si128() : residual_key_miss<KW>(spec, cells, 1, static_cast<std::size_t>(n), closed);
+            if (res_.total == 0) {
+                e.delta[0] = SweepLine::kContradiction;
+            } else if (SWEEP) {
+                std::uint64_t closed[KW];
+                unknown = 0;
+                for (int w = 0; w < KW; ++w) unknown |= (closed[w] = k[w] ^ e.delta[w]) & kUnknownBits;
+                e.lang = unknown == 0 ? _mm_setzero_si128() : residual_key_miss<KW>(spec, cells, 1, static_cast<std::size_t>(n), closed);
+            }
         }
         return (SWEEP ? table_ : probe_table_).insert(e);
     }

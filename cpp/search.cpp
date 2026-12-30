@@ -1716,7 +1716,8 @@ inline void residual_sweeps(const LineSpec& spec, const std::int8_t* cells, std:
 // reach bwd) gets the hash of its two successors, a known cell passes its
 // successor's hash on, and a state's index never enters. So two contents
 // that leave the unknowns the same choices hash the same however the known
-// cells between them are filled, which the cells' digits kept apart.
+// cells between them are filled, which the cells' digits kept apart. For lines
+// that BlockSpec takes, its language() does the same by clue block.
 template <int NW>
 __attribute__((always_inline))
 inline __m128i language_hash(const LineSpec& spec, const std::int8_t* cells, std::size_t stride,
@@ -1772,6 +1773,30 @@ inline __m128i language_hash(const LineSpec& spec, const std::int8_t* cells, std
     return kDead;
 }
 
+// A language hash with the unknown cells it speaks of.
+template <int KW>
+inline __m128i with_unknowns(__m128i x, const std::uint64_t* words) {
+    const __m128i sd = _mm_set_epi64x(0x3F84D5B5B5470917LL, static_cast<long long>(0x9216D5D98979FB1BULL));
+    x = _mm_xor_si128(x, sd);
+    for (int w = 0; w < KW; w += 2) {
+        const std::uint64_t v0 = words[w] & kUnknownBits, v1 = w + 1 < KW ? words[w + 1] & kUnknownBits : 0;
+        x = _mm_aesenc_si128(x, _mm_set_epi64x(static_cast<long long>(v1), static_cast<long long>(v0)));
+    }
+    return _mm_aesenc_si128(_mm_aesenc_si128(_mm_aesenc_si128(x, sd), sd), sd);
+}
+
+// The cells of a line of up to BlockSpec::kMaxCells as sets, from its key.
+struct LineCells { std::uint64_t unknown = 0, full = 0; };
+template <int KW>
+inline LineCells line_cells(const std::uint64_t* words) {
+    LineCells c;
+    for (int w = 0; w < std::min(KW, 2); ++w) {
+        c.unknown |= _pext_u64(words[w], kUnknownBits) << (32 * w);
+        c.full |= _pext_u64(words[w], ~kUnknownBits) << (32 * w);
+    }
+    return c;
+}
+
 // KW: the key word count, so the loops over the words fold for the common
 // one-word case. Kept out of line: the instantiations inlined into
 // residual_key made one 50 KB function that cost easy_medium/12130 0.9% more
@@ -1782,6 +1807,12 @@ __attribute__((noinline))
 __m128i residual_key_miss(const LineSpec& spec, const std::int8_t* cells, std::size_t stride,
                                       std::size_t n, const std::uint64_t* words) {
     constexpr int kw = KW;
+    if (n <= BlockSpec::kMaxCells && spec.blocks.usable) {
+        const LineCells c = line_cells<KW>(words);
+        std::uint64_t full, empty, starts[BlockSpec::kMaxBlocks];
+        spec.blocks.solve(static_cast<int>(n), c.unknown | c.full, ((1ULL << n) - 1) & ~c.full, full, empty, starts);
+        return with_unknowns<KW>(spec.blocks.language(c.unknown, c.full, starts), words);
+    }
     // First and last unknown cell from the packed key.
     std::size_t fu = 0, lu = 0;
     for (int w = 0; w < kw; ++w) {
@@ -1798,18 +1829,9 @@ __m128i residual_key_miss(const LineSpec& spec, const std::int8_t* cells, std::s
     if (nw == 1) residual_sweeps<1>(spec, cells, stride, n, fu, lu1, fwd, bwd);
     else if (nw == 2) residual_sweeps<2>(spec, cells, stride, n, fu, lu1, fwd, bwd);
     else residual_sweeps<3>(spec, cells, stride, n, fu, lu1, fwd, bwd);
-    const __m128i sd = _mm_set_epi64x(0x3F84D5B5B5470917LL, static_cast<long long>(0x9216D5D98979FB1BULL));
-    __m128i x;
-    if (nw == 1) x = language_hash<1>(spec, cells, stride, fu, lu, fwd, bwd);
-    else if (nw == 2) x = language_hash<2>(spec, cells, stride, fu, lu, fwd, bwd);
-    else x = language_hash<3>(spec, cells, stride, fu, lu, fwd, bwd);
-    // Which cells the unknowns are.
-    x = _mm_xor_si128(x, sd);
-    for (int w = 0; w < kw; w += 2) {
-        const std::uint64_t v0 = words[w] & kUnknownBits, v1 = w + 1 < kw ? words[w + 1] & kUnknownBits : 0;
-        x = _mm_aesenc_si128(x, _mm_set_epi64x(static_cast<long long>(v1), static_cast<long long>(v0)));
-    }
-    return _mm_aesenc_si128(_mm_aesenc_si128(_mm_aesenc_si128(x, sd), sd), sd);
+    if (nw == 1) return with_unknowns<KW>(language_hash<1>(spec, cells, stride, fu, lu, fwd, bwd), words);
+    if (nw == 2) return with_unknowns<KW>(language_hash<2>(spec, cells, stride, fu, lu, fwd, bwd), words);
+    return with_unknowns<KW>(language_hash<3>(spec, cells, stride, fu, lu, fwd, bwd), words);
 }
 
 inline __m128i load128(const void* p) { return _mm_loadu_si128(static_cast<const __m128i*>(p)); }
