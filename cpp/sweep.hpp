@@ -232,14 +232,11 @@ public:
                 lineage_.push_back(Ancestor{s.parent, s.weight});
                 unsigned char* const other = slot();
                 copy(frame_at(s.frame), frame_at(other), s.rg);
+                const unsigned ok = settle_both(settle_[0], frame_at(other), settle_[1], frame_at(s.frame), row, col, s.rg);
                 for (const int val : {FULL, EMPTY}) {
                     unsigned char* const to = val == FULL ? other : s.frame;
-                    if (settle(frame_at(to), row, col, static_cast<std::int8_t>(val))) {
-                        update_key(frame_at(to));
-                        put(to, s.rg, s.weight, id);
-                    } else {
-                        free_.push_back(to);
-                    }
+                    if (ok >> (val == EMPTY) & 1) put(to, s.rg, s.weight, id);
+                    else free_.push_back(to);
                 }
             }
         }
@@ -676,30 +673,48 @@ private:
         return c;
     }
 
-    // Looks up every line of side s in `dirty`, settles what they force and
-    // flags the lines crossing it. False on a contradiction. ALONG: the sweep
-    // goes along the lines of side s.
-    template <bool ALONG>
-    __attribute__((always_inline)) bool drain(const Frame& f, int s, const Set& dirty, Set& cross) {
-        int at[kMaxFastCells];
+    // What update_key() takes of a line's last lookup.
+    struct Asked { __m128i key, lang; };
+    // A settle under way in frame f: it asks the table for all dirty lines of
+    // side s at once, by number in at[0..m), then takes the answers in turn.
+    struct Settle {
+        Frame f;
+        Set dirty[2], touched[2];  // touched: the lines looked up so far
+        int s, m, at[kMaxFastCells];
+        alignas(64) Asked asked[2][kMaxFastCells];
+    };
+    __attribute__((always_inline)) void ask(Settle& x, int s) const {
+        const Set dirty = x.dirty[s];
+        x.dirty[s] = Set{};
+        x.touched[s] = x.touched[s] | dirty;
+        const Line* const own = x.f.line[s];
         int m = 0;
-        Line* const own = f.line[s];
-        Line* const other = f.line[1 - s];
         for (int b = 0; b < LW; ++b) {
             for (std::uint64_t d = dirty.w[b]; d != 0; d &= d - 1) {
                 const int i = 64 * b + __builtin_ctzll(d);
                 table_.prefetch(own[i].hash);
-                at[m++] = i;
+                x.at[m++] = i;
             }
         }
-        touched_[s] = touched_[s] | dirty;
+        x.s = s;
+        x.m = m;
+    }
+    // Settles what the lines asked for force and flags the lines crossing it.
+    // False on a contradiction. ALONG: the sweep goes along the lines of side s.
+    template <bool ALONG>
+    __attribute__((always_inline)) bool answer(Settle& x) {
+        const Frame f = x.f;
+        const int s = x.s, m = x.m;
+        Line* const own = f.line[s];
+        Line* const other = f.line[1 - s];
+        Set cross;
         for (int j = 0; j < m; ++j) {
-            const int i = at[j];
+            const int i = x.at[j];
             Line& l = own[i];
             const SweepLine* e = table_.find(l.hash);
             if (__builtin_expect(e == nullptr, 0)) e = miss(s, i, cells(f, s, i), l.hash);
             if (_mm_test_all_ones(e->lang)) return false;
-            asked_[s][i] = Asked{e->key, e->lang};
+            x.asked[s][i] = Asked{e->key, e->lang};
             const int iw = LW == 1 ? 0 : i >> 6, ib = i & 63;
             __m128i h = l.hash;
             for (int w = 0; w < LW; ++w) {
@@ -725,20 +740,22 @@ private:
             }
             l.hash = h;
         }
+        x.dirty[1 - s] = x.dirty[1 - s] | cross;
         return true;
     }
     // Brings the key and the live lines up to date after a settle() that did
     // not end in a contradiction (half of medium/18297's do, with 3 in 4 of the lookups).
-    __attribute__((always_inline)) void update_key(const Frame& f) {
+    __attribute__((always_inline)) void update_key(const Settle& x) {
+        const Frame f = x.f;
         __m128i key = f.h->key;
         for (int s = 0; s < 2; ++s) {
             Line* const own = f.line[s];
             for (int b = 0; b < LW; ++b) {
                 std::uint64_t closed = 0;
-                for (std::uint64_t d = touched_[s].w[b]; d != 0; d &= d - 1) {
+                for (std::uint64_t d = x.touched[s].w[b]; d != 0; d &= d - 1) {
                     const int i = 64 * b + __builtin_ctzll(d);
-                    __m128i lang = asked_[s][i].lang;
-                    if (__builtin_expect(same(lang, unasked()), 0)) lang = language(s, i, cells(f, s, i), asked_[s][i].key);
+                    __m128i lang = x.asked[s][i].lang;
+                    if (__builtin_expect(same(lang, unasked()), 0)) lang = language(s, i, cells(f, s, i), x.asked[s][i].key);
                     const std::uint64_t alive = !_mm_testz_si128(lang, lang);
                     const __m128i c = _mm_and_si128(contribution(s, i, lang), _mm_set1_epi64x(-static_cast<long long>(alive)));
                     Line& l = own[i];
@@ -757,37 +774,68 @@ private:
     // contradiction. medium/18297's average one then takes 18 lookups instead
     // of 31, but those saved are in the nearest cache: cycles there -2%,
     // hard/3867 +3%.
-    __attribute__((always_inline)) bool settle(const Frame& f, int row, int col, std::int8_t val) {
+    bool settle(Settle& x, const Frame& f, int row, int col, std::int8_t val) {
+        begin(x, f, row, col, val);
+        while (answer(x)) {
+            if (!x.dirty[1 - x.s].any()) return true;
+            ask(x, 1 - x.s);
+        }
+        return false;
+    }
+    // Settles the cell FULL in x and EMPTY in y, turn by turn: what one has
+    // asked for arrives while the other goes on. Bits 0 and 1 of the result:
+    // whether x and y end without a contradiction, with update_key() done.
+    // FULL is searched first, and its entry of the state table, mostly in no
+    // cache, is fetched as soon as its key is known.
+    __attribute__((always_inline)) unsigned settle_both(Settle& x, const Frame& full, Settle& y, const Frame& empty, int row, int col, const Region& rg) {
+        return along_ == 0 ? settle_both<0>(x, full, y, empty, row, col, rg) : settle_both<1>(x, full, y, empty, row, col, rg);
+    }
+    template <int ALONG>
+    unsigned settle_both(Settle& x, const Frame& full, Settle& y, const Frame& empty, int row, int col, const Region& rg) {
+        begin(x, full, row, col, FULL);
+        begin(y, empty, row, col, EMPTY);
+        // Both begin with their row, so they stay on the same side.
+        unsigned open = 3, ok = 0;
+        for (;;) {
+            if (!turn<ALONG == 0>(x, y, 0, rg, open, ok)) return ok;
+            if (!turn<ALONG == 1>(x, y, 1, rg, open, ok)) return ok;
+        }
+    }
+    template <bool ALONG>
+    __attribute__((always_inline)) bool turn(Settle& x, Settle& y, int s, const Region& rg, unsigned& open, unsigned& ok) {
+        for (unsigned bit = 1; bit <= 2; ++bit) {
+            if (!(open & bit)) continue;
+            Settle& z = bit == 1 ? x : y;
+            z.s = s;
+            if (!answer<ALONG>(z)) {
+                open ^= bit;
+            } else if (z.dirty[1 - s].any()) {
+                ask(z, 1 - s);
+            } else {
+                open ^= bit;
+                ok |= bit;
+                update_key(z);
+                if (bit == 1) prefetch_state(z.f, rg);
+            }
+        }
+        return open != 0;
+    }
+    void begin(Settle& x, const Frame& f, int row, int col, std::int8_t val) const {
         Line &r = f.line[0][row], &c = f.line[1][col];
         r.hash = _mm_xor_si128(r.hash, cell_[col][val]);
         c.hash = _mm_xor_si128(c.hash, cell_[row][val]);
         const int i = along_ == 0 ? row : col, p = along_ == 0 ? col : row, w = LW == 1 ? 0 : p >> 6;
         f.open[w * lines_ + i] ^= 1ULL << (p & 63);
         f.full[w * lines_ + i] |= static_cast<std::uint64_t>(val) << (p & 63);
-        touched_[0] = touched_[1] = Set{};
-        Set dirty[2];
-        dirty[0].add(row);
-        dirty[1].add(col);
+        x.f = f;
+        x.touched[0] = x.touched[1] = x.dirty[0] = x.dirty[1] = Set{};
+        x.dirty[0].add(row);
+        x.dirty[1].add(col);
         // The row's own cells leave this column as it is.
         table_.prefetch(c.hash);
-        return along_ == 0 ? close<0>(f, dirty) : close<1>(f, dirty);
+        ask(x, 0);
     }
-    template <int ALONG>
-    __attribute__((always_inline)) bool close(const Frame& f, Set* dirty) {
-        do {
-            if (dirty[0].any()) {
-                const Set d = dirty[0];
-                dirty[0] = Set{};
-                if (!drain<ALONG == 0>(f, 0, d, dirty[1])) return false;
-            }
-            if (dirty[1].any()) {
-                const Set d = dirty[1];
-                dirty[1] = Set{};
-                if (!drain<ALONG == 1>(f, 1, d, dirty[0])) return false;
-            }
-        } while (dirty[0].any());
-        return true;
-    }
+    bool answer(Settle& x) { return x.s == along_ ? answer<true>(x) : answer<false>(x); }
 
     Set open_cells(const Frame& f, int i) const {
         Set c;
@@ -887,10 +935,8 @@ private:
                 // in this node's frame: their entries of the state table,
                 // mostly in no cache, arrive meanwhile.
                 copy(f, g, rg);
-                const bool full = settle(g, row, col, FULL);
-                if (full) { update_key(g); prefetch_state(g, rg); }
-                const bool empty = settle(f, row, col, EMPTY);
-                if (empty) update_key(f);
+                const unsigned ok = settle_both(settle_[0], g, settle_[1], f, row, col, rg);
+                const bool full = ok & 1, empty = ok & 2;
                 if (full && empty) {
                     prefetch_state(f, rg);
                     if (!branch(spare, at, free, rg, total)) return false;
@@ -963,10 +1009,10 @@ private:
         if (i < 0 || !(f.h->live[along_] & rg.lines[along_]).has(i) || !open_cells(f, i).has(p)) return true;
         credit_ = std::max(credit_ - 1, -1);
         copy(f, g, rg);
-        if (settle(g, e.row, e.col, e.likely)) return true;
+        if (settle(settle_[0], g, e.row, e.col, e.likely)) return true;
         copy(f, g, rg);
-        if (settle(g, e.row, e.col, e.likely ^ 1)) {
-            update_key(g);
+        if (settle(settle_[0], g, e.row, e.col, e.likely ^ 1)) {
+            update_key(settle_[0]);
             last_end_.likely ^= 1;
             std::swap(f, g);
             std::swap(at, spare);
@@ -1107,10 +1153,7 @@ private:
     int credit_ = 0;
     unsigned untested_ = 0;
 
-    // What update_key() takes of a line's last lookup.
-    struct Asked { __m128i key, lang; };
-    alignas(64) Asked asked_[2][kMaxFastCells];
-    Set touched_[2];  // the lines looked up since the settle began
+    Settle settle_[2];
     // The last lines solved, for their languages.
     static constexpr std::uint64_t kUnaskedKept = 8;
     struct Unasked { std::uint64_t closed[KW]; BlockSpec::Later later; };
