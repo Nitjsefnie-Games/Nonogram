@@ -882,6 +882,7 @@ private:
             z.s = s;
             if (!answer<ALONG>(z)) {
                 open ^= bit;
+                if (bit == 1 && (ok & 2)) prefetch_next(y.f, rg);
             } else if (z.dirty[1 - s].any()) {
                 ask(z, 1 - s);
             } else {
@@ -889,6 +890,7 @@ private:
                 ok |= bit;
                 update_key(z);
                 if (bit == 1) prefetch_state(z.f, rg);
+                if (bit == 1 || !((open | ok) & 1)) prefetch_next(z.f, rg);
             }
         }
         return open != 0;
@@ -1217,6 +1219,22 @@ private:
     static StateTable::Key state_key(const Frame& f, const Region& rg) {
         const __m128i k = _mm_sub_epi64(f.h->key, rg.base);
         return StateTable::normalize(static_cast<std::uint64_t>(_mm_cvtsi128_si64(k)), static_cast<std::uint64_t>(_mm_extract_epi64(k, 1)));
+    }
+    // What the next node on frame f asks the line table for first.
+    __attribute__((always_inline)) void prefetch_next(const Frame& f, const Region& rg) const {
+        const Set left = f.h->live[along_] & rg.lines[along_];
+        if (!left.any()) return;
+        const int line = first_line(st_.sweep_dir, left), cell = open_cells(f, line).first();
+        const int row = along_ == 0 ? line : cell, col = along_ == 0 ? cell : line;
+        const __m128i r = f.line[0][row].hash, c = f.line[1][col].hash;
+#pragma GCC unroll 2
+        for (int val = 0; val < 2; ++val) {
+            const __m128i a = _mm_xor_si128(r, cell_[col][val]), b = _mm_xor_si128(c, cell_[row][val]);
+            table_.prefetch(a);
+            table_.prefetch_second(a);
+            table_.prefetch(b);
+            table_.prefetch_second(b);
+        }
     }
     void prefetch_state(const Frame& f, const Region& rg) const { st_.state_cache.prefetch(state_key(f, rg)); }
 
