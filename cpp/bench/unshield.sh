@@ -39,8 +39,8 @@ if [ -n "$CORE" ]; then
     [ -n "$cur" ] || continue
     back=$( (echo "$cur" | expand; echo "$CORE") | sort -n -u | join)
     if [ "$back" = "$(expand < "$ONLINE_FILE" | join)" ]; then
-      # every online core again: clear it so systemd manages it
-      : > "$d/cpuset.cpus" 2>/dev/null || true
+      # not cleared: refused where processes are
+      echo "$ALL" > "$d/cpuset.cpus" 2>/dev/null
     else
       echo "$back" > "$d/cpuset.cpus" 2>/dev/null
     fi
