@@ -41,7 +41,7 @@ if bash "$here/shield.sh" 99 > /dev/null 2>&1; then echo "  FAIL a core that is 
 
 echo "unshield puts back what shield took"
 bash "$here/unshield.sh" > /dev/null
-check "the unrestricted cgroup is cleared" "$tmp/cg/free.slice/cpuset.cpus" ""
+check "the unrestricted cgroup has every core again" "$tmp/cg/free.slice/cpuset.cpus" 0-11
 check "the restricted cgroup has its eleven cores again" "$tmp/cg/limited.slice/cpuset.cpus" 0,1,2,3,4,5,6,7,8,9,10
 check "the reserved core is still reserved" "$tmp/cg/reserved.slice/cpuset.cpus" 11
 [ -d "$tmp/cg/bench" ] && { echo "  FAIL the bench cgroup is gone"; fail=1; } || echo "  PASS the bench cgroup is gone"
