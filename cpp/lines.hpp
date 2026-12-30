@@ -1,4 +1,6 @@
 #pragma once
+#include "blocks.hpp"
+
 #include <cstdint>
 #include <vector>
 
@@ -26,6 +28,7 @@ struct LineSpec {
     std::vector<std::uint64_t> full_mask;
     std::size_t len_states = 0;
     std::size_t n_words = 0;
+    BlockSpec blocks;  // for lines of up to BlockSpec::kMaxCells cells
     int id = -1;  // index in the solve()'s spec pool; identifies the clue in cache keys
     // The per-cell-value transition tables of the DFA sweeps, by value
     // (EMPTY, FULL, UNKNOWN) and state word, for clues of up to four
