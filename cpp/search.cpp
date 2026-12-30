@@ -1106,6 +1106,9 @@ struct Trail {
     // hold the minimum key instead of testing every row.
     std::vector<std::uint64_t> row_bucket;
     std::vector<int> col_hist;
+    // Off in count mode, whose sweeps never scan for a cell: then only bucket
+    // 0 (rows without unknowns) is kept.
+    bool buckets = true;
     int row_words = 0;
     // Lines whose packed key changed since the state cache last read their
     // hash (count mode only; see SolveState::state_cache). settle and
@@ -1126,6 +1129,11 @@ struct Trail {
         const int old = row_unknown[r]--;
         std::uint64_t* b = row_bucket.data() + static_cast<std::size_t>(r >> 6);
         const std::uint64_t bit = 1ULL << (r & 63);
+        if (!buckets) {
+            if (old == 1) b[0] |= bit;
+            --col_unknown[c];
+            return;
+        }
         b[static_cast<std::size_t>(old) * row_words] &= ~bit;
         b[static_cast<std::size_t>(old - 1) * row_words] |= bit;
         const int oc = col_unknown[c]--;
@@ -1143,6 +1151,11 @@ struct Trail {
         const int old = row_unknown[r]++;
         std::uint64_t* b = row_bucket.data() + static_cast<std::size_t>(r >> 6);
         const std::uint64_t bit = 1ULL << (r & 63);
+        if (!buckets) {
+            b[0] &= ~bit;
+            ++col_unknown[c];
+            return;
+        }
         b[static_cast<std::size_t>(old) * row_words] &= ~bit;
         b[static_cast<std::size_t>(old + 1) * row_words] |= bit;
         const int oc = col_unknown[c]++;
@@ -3928,6 +3941,7 @@ void solve(const std::vector<std::vector<int>>& rows,
         trail.row_bucket[static_cast<std::size_t>(W) * trail.row_words + (r >> 6)] |= 1ULL << (r & 63);
     trail.col_hist.assign(static_cast<std::size_t>(H + 1), 0);
     trail.col_hist[static_cast<std::size_t>(H)] = W;
+    trail.buckets = !count_mode || g_sweep_below < g_small_noprobe;
     state.count_mode = count_mode;
     // Every branch settles a cell and every region split nests inside a
     // branch with fewer cells, so the path holds at most one character per
