@@ -801,7 +801,17 @@ private:
         if (rest.any()) {
             if (!split(at, spare, free, first, rest, total)) return false;
         } else {
-            for (;;) {
+            bool open = outlives_last_end(f, g, at, spare, rg);
+            if (open) {
+                left = f.h->live[along_] & rg.lines[along_];
+                if (!left.any()) {
+                    if (rg.whole) st_.solution_found();
+                    total = 1;
+                    open = false;
+                }
+            }
+            if (!open) explored(st_.branch_depth);
+            while (open) {
                 if (st_.node_limit && ++st_.nodes > st_.node_limit) return false;
                 if (g_stop_requested) {
                     g_stop_path = st_.path_string();
@@ -828,6 +838,7 @@ private:
                     break;
                 }
                 if (!full && !empty) {
+                    last_end_ = End{row, col, FULL};
                     explored(st_.branch_depth);
                     break;
                 }
@@ -876,6 +887,35 @@ private:
         st_.state_evictions += st_.state_cache.insert(key, total, st_.branch_nodes - nodes_at_entry);
         return true;
     }
+    // The cell where a search last ended, both its values dead, often ends the
+    // next one too, before the sweep gets there. False when it ends the search
+    // of frame f; with one value dead f goes on with the other. A test that
+    // ends no search is wasted, so an end pays for kEndPays tests, and out of
+    // credit one node in 64 has one. Over sampling seeds, instructions:
+    // medium/18297 -15%, hard/3867 and medium/38332 level, which without the
+    // credit take 12% and 24% more. Not shipped: the last 2, 4 or 8 such cells
+    // (medium/18297 -14%, -11%, -7%); branching on the cell instead of testing
+    // it (hard/3867 seven times the instructions).
+    static constexpr int kEndPays = 5;
+    bool outlives_last_end(Frame& f, Frame& g, int& at, int& spare, const Region& rg) {
+        if (credit_ < 0 && (++untested_ & 63) != 0) return true;
+        const End e = last_end_;
+        const int i = along_ == 0 ? e.row : e.col, p = along_ == 0 ? e.col : e.row;
+        if (i < 0 || !(f.h->live[along_] & rg.lines[along_]).has(i) || !open_cells(f, i).has(p)) return true;
+        credit_ = std::max(credit_ - 1, -1);
+        copy(f, g);
+        if (settle(g, e.row, e.col, e.likely)) return true;
+        copy(f, g);
+        if (settle(g, e.row, e.col, e.likely ^ 1)) {
+            last_end_.likely ^= 1;
+            std::swap(f, g);
+            std::swap(at, spare);
+            return true;
+        }
+        credit_ = std::min(std::max(credit_, 0) + kEndPays, 1000);
+        return false;
+    }
+
     // The two searches below a node, in frames `full` and `empty`.
     bool branch(int full, int empty, int free, const Region& rg, u128& total) {
         for (int i = 0; i < 2; ++i) {
@@ -1001,6 +1041,11 @@ private:
                 for (std::uint64_t m = rg.lines[s].w[b]; m != 0; m &= m - 1) sum = _mm_add_epi64(sum, f.line[s][64 * b + __builtin_ctzll(m)].con);
         return sum;
     }
+
+    struct End { int row, col; std::int8_t likely; };  // likely: the value that lived last
+    End last_end_{-1, -1, FULL};
+    int credit_ = 0;
+    unsigned untested_ = 0;
 
     struct Mark { StateTable::Key key; std::uint64_t nodes; };
 
