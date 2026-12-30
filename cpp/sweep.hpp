@@ -474,16 +474,20 @@ private:
             std::memcpy(cells + p, &b, 8);
         }
     }
-    // Works out an entry's language hash.
-    __attribute__((noinline)) void finish(int s, int i, const std::uint64_t* k, SweepLine& e) const {
+    // Works out an entry's language hash. cells: the line's cells with the
+    // entry's settled, when the caller has them.
+    __attribute__((noinline)) void finish(int s, int i, const std::uint64_t* k, SweepLine& e, const std::int8_t* cells = nullptr) const {
         if (e.contradiction()) return;
         const std::size_t n = static_cast<std::size_t>(n_[1 - s]);
         std::uint64_t closed[KW], unknown = 0;
         for (int w = 0; w < KW; ++w) unknown |= (closed[w] = k[w] ^ e.delta[w]) & kUnknownBits;
         e.lang = _mm_setzero_si128();
         if (unknown == 0) return;
-        std::int8_t cells[kMaxFastCells + 8];
-        unpack(closed, n, cells);
+        std::int8_t unpacked[kMaxFastCells + 8];
+        if (cells == nullptr) {
+            unpack(closed, n, unpacked);
+            cells = unpacked;
+        }
         e.lang = residual_key_miss<KW>(*(*specs_[s])[static_cast<std::size_t>(i)], cells, 1, n, closed);
     }
     template <bool LANG>
@@ -494,7 +498,7 @@ private:
         e.key = h;
         e.lang = _mm_set1_epi8(-1);
         std::int8_t cells[kMaxFastCells + 8];
-        bool fits;
+        bool fits, have_cells = false;
         if (n <= BlockSpec::kMaxCells && spec.blocks.usable) {
             std::uint64_t unknown = 0, known_full = 0, full, empty;
             for (int w = 0; w < std::min(KW, 2); ++w) {
@@ -513,11 +517,15 @@ private:
             unpack(k, static_cast<std::size_t>(n), cells);
             solve_line_batch(cells, 1, static_cast<std::size_t>(n), k, spec, res_, unknown != 0, &g_line_memo[static_cast<std::size_t>(s == 0 ? i : n_[0] + i)]);
             fits = res_.total != 0;
-            for (const int enc : res_.deductions)
-                e.delta[deduce_pos(enc) >> 5] ^= static_cast<std::uint64_t>(UNKNOWN ^ deduce_val(enc)) << (2 * (deduce_pos(enc) & 31));
+            for (const int enc : res_.deductions) {
+                const int p = deduce_pos(enc);
+                e.delta[p >> 5] ^= static_cast<std::uint64_t>(UNKNOWN ^ deduce_val(enc)) << (2 * (p & 31));
+                cells[p] = deduce_val(enc);
+            }
+            have_cells = true;
         }
         if (!fits) e.delta[0] = SweepLine::kContradiction;
-        else if (LANG) finish(s, i, k, e);
+        else if (LANG) finish(s, i, k, e, have_cells ? cells : nullptr);
         return table_.insert(e);
     }
 
