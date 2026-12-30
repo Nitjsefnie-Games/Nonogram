@@ -22,6 +22,7 @@ import os
 import re
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))      # cpp/
 NONO = os.path.join(os.path.dirname(ROOT), "nonograms")
@@ -70,25 +71,28 @@ def puzzles(exclude):
     return out
 
 
-def run(binary, out_path, exclude, timeout, extra_env):
+def run(binary, out_path, exclude, timeout, extra_env, jobs):
     env = dict(os.environ)
     env["NONOGRAM_DEBUG_CACHE_STATS"] = "1"
+    env["NONOGRAM_STATE_CACHE_YIELD"] = "0"
     env.update(extra_env)
     items = puzzles(exclude)
     print(f"{len(items)} puzzles, binary {binary}, env {extra_env}")
     t0 = time.time()
     rows = []
     mismatches = 0
-    with open(out_path, "w") as fo:
-        for i, (cat, name, path) in enumerate(items, 1):
-            try:
-                r = subprocess.run([binary, path], capture_output=True, text=True,
-                                   timeout=timeout, env=env)
-                n, strat, nodes, probes = parse(r.stdout, r.stderr)
-                status = "ok"
-            except subprocess.TimeoutExpired:
-                n = strat = nodes = probes = None
-                status = "timeout"
+
+    def solve(item):
+        try:
+            r = subprocess.run([binary, item[2]], capture_output=True, text=True,
+                               timeout=timeout, env=env, check=False)
+            return "ok", *parse(r.stdout, r.stderr)
+        except subprocess.TimeoutExpired:
+            return "timeout", None, None, None, None
+
+    with open(out_path, "w") as fo, ThreadPoolExecutor(jobs) as pool:
+        for i, ((cat, name, path), res) in enumerate(zip(items, pool.map(solve, items)), 1):
+            status, n, strat, nodes, probes = res
             gn, gs = golden(path)
             ok = status == "ok" and (gn is None or gn == n) and (gs is None or gs == strat)
             if not ok:
@@ -139,6 +143,7 @@ def main():
     ap.add_argument("--include-all", action="store_true", help="run every category, the defaults included")
     ap.add_argument("--env", action="append", default=[], metavar="K=V", help="extra solver environment variable, by its NONOGRAM_-prefixed name")
     ap.add_argument("--compare", nargs=2, metavar=("A", "B"))
+    ap.add_argument("--jobs", type=int, default=1, help="puzzles solved at a time (the counts do not depend on it)")
     ap.add_argument("--top", type=int, default=15)
     args = ap.parse_args()
     if args.compare:
@@ -150,7 +155,7 @@ def main():
     exclude = tuple(c for c in args.exclude.split(",") if c)
     if not args.include_all:
         exclude = DEFAULT_EXCLUDE + exclude
-    run(args.binary, args.out, exclude, args.timeout, extra)
+    run(args.binary, args.out, exclude, args.timeout, extra, args.jobs)
 
 
 if __name__ == "__main__":
