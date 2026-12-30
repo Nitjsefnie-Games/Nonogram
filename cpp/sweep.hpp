@@ -41,6 +41,7 @@ public:
         alloc(kMinSlots);
     }
     void prefetch(__m128i key) const { __builtin_prefetch(&slots_[index(key)]); }
+    void prefetch_second(__m128i key) const { __builtin_prefetch(&slots_[index(key) ^ 1]); }
     Line* find(__m128i key) {
         Line &first = slots_[index(key)], &second = slots_[index(key) ^ 1];
         if (__builtin_expect(same(first.key, key), 1)) return &first;
@@ -554,6 +555,9 @@ private:
     }
 
     // --- Sweeps ---
+    // Not shipped: several searches of one sweep in turn on stacks of their
+    // own, each handing over once it has asked for memory (hard/3867: 2 of
+    // them +11% cycles, 3 +20%, with twice the cache misses).
     static std::size_t round(std::size_t n) { return (n + 63) & ~std::size_t{63}; }
     Frame frame(int d) const { return frame_at(mem_.get() + static_cast<std::size_t>(d) * frame_bytes_); }
     Frame frame_at(unsigned char* p) const {
@@ -748,6 +752,7 @@ private:
             for (std::uint64_t d = dirty.w[b]; d != 0; d &= d - 1) {
                 const int i = 64 * b + __builtin_ctzll(d);
                 table_.prefetch(own[i].hash);
+                table_.prefetch_second(own[i].hash);
                 x.at[m++] = i;
             }
         }
