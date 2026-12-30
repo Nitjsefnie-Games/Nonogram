@@ -283,6 +283,8 @@ private:
         Set dirty[2];
         dirty[0].add(row);
         dirty[1].add(col);
+        // The row's own cells leave this column as it is.
+        table_.prefetch(hash(1, col, f.s[1].k + col * KW));
         do {
             if (dirty[0].any()) {
                 const Set d = dirty[0];

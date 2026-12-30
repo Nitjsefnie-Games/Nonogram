@@ -1268,42 +1268,31 @@ public:
         return Key{a, b};
     }
 
-    // Two candidate windows, one per key word; an entry lives in whichever
-    // was emptier when it was inserted. A window's slots are contiguous, so
-    // a lookup touches at most two runs of four cache lines.
-    // The occupied slots of a window are always a prefix of it (an insert
-    // takes the first free slot; an eviction happens only in a full
-    // window), so a scan stops at the first empty slot.
+    // A key's slots are the window of kWindow its first word names, from the
+    // cache line that word names on and around, then the second word's window
+    // likewise. An entry takes the first free one, and an eviction happens only
+    // with both full, so a scan stops at the first empty slot: nearly always
+    // in the first cache line.
+    std::size_t slot_of(std::uint64_t h, int p) const {
+        const std::size_t i = static_cast<std::size_t>(h) & mask_ & ~std::size_t{1};
+        return (i & ~static_cast<std::size_t>(kWindow - 1)) | ((i + static_cast<std::size_t>(p)) & (kWindow - 1));
+    }
     // work_lg, when given, receives the hit entry's work byte (log2 of the
     // branch nodes its subtree cost when it was stored).
     const u128* find(Key k, int* work_lg = nullptr) const {
-        const std::size_t ia = bucket(k.a);
-        const std::size_t ib = bucket(k.b);
-        for (int p = 0; p < kWindow; ++p) {
-            const Slot& s = slots_[ia + static_cast<std::size_t>(p)];
-            if (s.a == k.a && (s.b & ~kWorkMask) == k.b) { if (work_lg) *work_lg = static_cast<int>(s.b >> 56); return &s.count; }
-            if (s.a == 0 && s.b == 0) break;
-        }
-        for (int p = 0; p < kWindow; ++p) {
-            const Slot& s = slots_[ib + static_cast<std::size_t>(p)];
-            if (s.a == k.a && (s.b & ~kWorkMask) == k.b) { if (work_lg) *work_lg = static_cast<int>(s.b >> 56); return &s.count; }
-            if (s.a == 0 && s.b == 0) break;
+        for (const std::uint64_t h : {k.a, k.b}) {
+            for (int p = 0; p < kWindow; ++p) {
+                const Slot& s = slots_[slot_of(h, p)];
+                if (s.a == k.a && (s.b & ~kWorkMask) == k.b) {
+                    if (work_lg) *work_lg = static_cast<int>(s.b >> 56);
+                    return &s.count;
+                }
+                if (s.a == 0 && s.b == 0) return nullptr;
+            }
         }
         return nullptr;
     }
-    void prefetch(Key k) const {
-        // Both lines a window's occupied prefix usually spans (two slots
-        // per line; the prefix averages 1.6 entries at half load).
-        __builtin_prefetch(&slots_[bucket(k.a)]);
-        __builtin_prefetch(&slots_[bucket(k.a) + 2]);
-        __builtin_prefetch(&slots_[bucket(k.b)]);
-        __builtin_prefetch(&slots_[bucket(k.b) + 2]);
-    }
-    // Windows are aligned, non-overlapping buckets of kWindow slots, so the
-    // occupied-prefix property holds for each.
-    std::size_t bucket(std::uint64_t h) const {
-        return static_cast<std::size_t>(h) & mask_ & ~static_cast<std::size_t>(kWindow - 1);
-    }
+    void prefetch(Key k) const { __builtin_prefetch(&slots_[slot_of(k.a, 0)]); }
 
     // Returns true when an occupied slot was overwritten.
     bool insert(Key k, u128 count, std::uint64_t work_nodes) {
@@ -1349,43 +1338,23 @@ private:
 
     // b carries the work byte. Returns true when an occupied slot was overwritten.
     bool place(std::uint64_t a, std::uint64_t b, u128 count) {
-        const Key k{a, b & ~kWorkMask};
-        const std::size_t base[2] = {bucket(k.a), bucket(k.b)};
-        // The emptier window takes the entry; on a tie the first. The
-        // occupied slots are a prefix, so the first empty one ends the scan.
-        std::size_t free_at[2];
-        int free_n[2] = {0, 0};
-        for (int w = 0; w < 2; ++w) {
-            for (int p = 0; p < kWindow; ++p) {
-                const std::size_t j = base[w] + static_cast<std::size_t>(p);
-                const Slot& s = slots_[j];
-                if (s.a == 0 && s.b == 0) {
-                    free_at[w] = j;
-                    free_n[w] = kWindow - p;
-                    break;
-                }
-            }
-        }
-        if (free_n[0] + free_n[1] > 0) {
-            const int w = (free_n[1] > free_n[0]) ? 1 : 0;
-            Slot& s = slots_[free_at[w]];
-            s.a = k.a; s.b = b; s.count = count;
-            ++count_;
-            return false;
-        }
-        // Both windows full: evict the entry with the least work. Ranked
-        // only here, not on every slot of every insert.
-        std::size_t victim = base[0];
+        std::size_t victim = 0;
         std::uint64_t victim_work = ~0ULL;
-        for (int w = 0; w < 2; ++w) {
+        for (const std::uint64_t h : {a, b & ~kWorkMask}) {
             for (int p = 0; p < kWindow; ++p) {
-                const std::size_t j = base[w] + static_cast<std::size_t>(p);
-                const std::uint64_t wk = slots_[j].b >> 56;
-                if (wk < victim_work) { victim_work = wk; victim = j; }
+                const std::size_t i = slot_of(h, p);
+                Slot& s = slots_[i];
+                if (s.a == 0 && s.b == 0) {
+                    s.a = a; s.b = b; s.count = count;
+                    ++count_;
+                    return false;
+                }
+                if (s.b >> 56 < victim_work) { victim_work = s.b >> 56; victim = i; }
             }
         }
+        // Both windows full: the entry with the least work goes.
         Slot& s = slots_[victim];
-        s.a = k.a; s.b = b; s.count = count;
+        s.a = a; s.b = b; s.count = count;
         return true;
     }
 
