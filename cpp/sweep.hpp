@@ -437,8 +437,16 @@ private:
     // contents of a line then collide with probability 2^-113 at most, and
     // contents of up to two words not at all.
     __m128i hash(int s, int i, const std::uint64_t* k) const {
-        return hash(tag_[s][i], KW == 1 ? _mm_cvtsi64_si128(static_cast<long long>(k[0])) : load128(k),
-                    KW <= 2 ? _mm_setzero_si128() : KW == 3 ? _mm_cvtsi64_si128(static_cast<long long>(k[2])) : load128(k + 2));
+        return hash(tag_[s][i], KW == 1 ? _mm_cvtsi64_si128(static_cast<long long>(k[0])) : KW == 2 ? load128(k) : two_words(k),
+                    KW <= 2 ? _mm_setzero_si128() : KW == 3 ? _mm_cvtsi64_si128(static_cast<long long>(k[2])) : two_words(k + 2));
+    }
+    // Two loads: a word settled just before is still in the store buffer, and
+    // a 16-byte load across it would wait until it has left (hard/3867 -5.5%
+    // cycles; on two-word lines +2.3% instructions and no gain).
+    static __m128i two_words(const std::uint64_t* k) {
+        std::uint64_t lo = k[0];
+        asm("" : "+r"(lo));  // or the compiler makes one load of them
+        return _mm_insert_epi64(_mm_cvtsi64_si128(static_cast<long long>(lo)), static_cast<long long>(k[1]), 1);
     }
     static __m128i hash(__m128i t, __m128i k01, __m128i k23) {
         __m128i x = _mm_xor_si128(k01, t);
