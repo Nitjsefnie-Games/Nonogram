@@ -202,27 +202,26 @@ constexpr std::size_t kHugePage = 2u << 20;
 struct SlotBuf {
     unsigned char* p = nullptr;
     std::size_t bytes = 0;
-    bool mapped = false;
     SlotBuf() = default;
     SlotBuf(const SlotBuf&) = delete;
     SlotBuf& operator=(const SlotBuf&) = delete;
     ~SlotBuf() { release(); }
     void release() {
         if (p != nullptr) {
-            if (mapped) munmap(p, bytes); else std::free(p);
+            munmap(p, bytes);
         }
         p = nullptr;
         bytes = 0;
-        mapped = false;
     }
     void allocate(std::size_t n) {
         release();
         if (n < kHugePage) {
             // A 2 MB alignment on a small table faults in a whole zeroed
             // hugepage, ~0.3 ms of startup on puzzles that solve in 0.1 ms.
-            void* mem = nullptr;
-            if (posix_memalign(&mem, 64, n) != 0) throw std::bad_alloc();
-            std::memset(mem, 0, n);
+            // Mapped pages are zero without being touched: a small puzzle
+            // uses few of the 64 its two tables start with.
+            void* mem = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mem == MAP_FAILED) throw std::bad_alloc();
             p = static_cast<unsigned char*>(mem);
             bytes = n;
             return;
@@ -237,11 +236,10 @@ struct SlotBuf {
         if (end < lo + len + kHugePage) munmap(reinterpret_cast<void*>(end), lo + len + kHugePage - end);
         p = reinterpret_cast<unsigned char*>(start);
         bytes = len;
-        mapped = true;
         madvise(p, len, MADV_HUGEPAGE);        // advisory; failure is harmless
         madvise(p, len, MADV_POPULATE_WRITE);  // prefault; on failure pages fault in on first touch
     }
-    void swap(SlotBuf& o) { std::swap(p, o.p); std::swap(bytes, o.bytes); std::swap(mapped, o.mapped); }
+    void swap(SlotBuf& o) { std::swap(p, o.p); std::swap(bytes, o.bytes); }
 };
 
 // NONOGRAM_DEBUG_CACHE_STATS=1: count line-cache lookups / misses and histogram
