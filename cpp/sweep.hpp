@@ -75,8 +75,10 @@ public:
     // stopped (as solve_backtrack).
     virtual bool run() = 0;
 
-    // Takes the picture as the board to probe on, and forgets the bounds.
-    virtual void load_probes(const Picture& pic) = 0;
+    // Takes the picture as the board to probe on, at a node of this branch
+    // depth, and forgets the bounds. `grown`: the node's last board with more
+    // cells settled.
+    virtual void load_probes(const Picture& pic, int depth, bool grown) = 0;
     // The known cells once (row, col) is settled FULL and EMPTY with all that
     // follows, -1 for a contradiction. The probe of a value that an earlier
     // probe since load_probes settled, itself filling fewer cells than the
@@ -127,10 +129,10 @@ public:
 
     void load(const Picture& pic) override {
         const std::size_t depth = static_cast<std::size_t>(pic.unknown_count) + 3;
-        if (depth > depth_) {
+        if (depth > frames_) {
             mem_.reset(static_cast<unsigned char*>(std::aligned_alloc(64, depth * frame_bytes_)));
             if (!mem_) throw std::bad_alloc();
-            depth_ = depth;
+            frames_ = depth;
         }
         const Frame f = frame(0);
         std::memcpy(f.s[0].k, pic.row_keys.data(), static_cast<std::size_t>(n_[0]) * KW * 8);
@@ -166,12 +168,18 @@ public:
         return node(1, root_);
     }
 
-    void load_probes(const Picture& pic) override {
-        std::memcpy(board_[0], pic.row_keys.data(), static_cast<std::size_t>(n_[0]) * KW * 8);
-        std::memcpy(board_[1], pic.col_keys.data(), static_cast<std::size_t>(n_[1]) * KW * 8);
-        std::memset(noted_, 0, sizeof noted_);
+    void load_probes(const Picture& pic, int depth, bool grown) override {
+        if (fixpoints_.empty()) init_probes();
+        for (int s = 0; s < 2; ++s) {
+            const std::uint64_t* k = (s == 0 ? pic.row_keys : pic.col_keys).data();
+            for (int i = 0; i < n_[s]; ++i)
+                for (int w = 0; w < KW; ++w) board_.k[s][w][i] = *k++ ^ blank_.k[s][w][i];
+        }
+        for (int w = 0; w < KW; ++w) std::fill_n(noted_[w], n_[0], 0);
         known_ = n_[0] * n_[1] - pic.unknown_count;
         opened_row_ = -1;
+        depth_ = depth;
+        if (!grown) node_at_[static_cast<std::size_t>(depth)] = ++last_node_;
     }
 
     Fills probe(int row, int col, int next_row, int next_col, int best) override {
@@ -181,97 +189,229 @@ public:
         open(next_row, next_col, opened_);
         opened_row_ = next_row;
         opened_col_ = next_col;
-        const std::uint64_t noted = noted_[row * KW + (col >> 5)] >> (2 * (col & 31));
+        const std::uint64_t noted = noted_[col >> 5][row] >> (2 * (col & 31));
         Fills f{known_, known_};
         if (noted & 1) g_stat_probe_skips += g_debug_stats;
-        else f.full = probe_value(row, col, FULL, h[0], h[1], best);
+        else f.full = probe_value(row, col, FULL, h, best);
         if (noted & 2) g_stat_probe_skips += g_debug_stats;
-        else f.empty = probe_value(row, col, EMPTY, h[2], h[3], best);
+        else f.empty = probe_value(row, col, EMPTY, h + 2, best);
         return f;
     }
 
 private:
+    // --- Probes ---
+    // A board as cell masks: per side and key word, one word per line with two
+    // bits per cell, 0 unknown, 2 EMPTY, 3 FULL (a key xor the key of the
+    // line's blank). The union of two boards is an or, and word by word all
+    // lines of a side sit side by side for it.
+    static constexpr int kLines = 32 * KW;
+    struct alignas(64) Board { std::uint64_t k[2][KW][kLines]; };
+    // Where the last long probe of a cell to a value ended, at which node. What
+    // a value implies on a board it implies on every board that only grew from
+    // it, so a probe at that node or below starts from there, and one that
+    // settles the cell to the value takes all of it at once.
+    struct Fixpoint { std::uint64_t node = 0; int depth = 0, fill = 0; };
+    static constexpr int kLongProbe = 8;  // lookups from which a probe is kept
+
+    __attribute__((noinline)) void init_probes() {
+        const std::size_t cells = static_cast<std::size_t>(n_[0]) * static_cast<std::size_t>(n_[1]);
+        fixpoints_.resize(2 * cells);
+        node_at_.assign(cells + 2, 0);
+        fixpoint_words_ = static_cast<std::size_t>(KW * (span(0) + span(1)));
+        kept_.reset(static_cast<std::uint64_t*>(std::aligned_alloc(64, 2 * cells * fixpoint_words_ * 8)));
+        if (!kept_) throw std::bad_alloc();
+        for (int s = 0; s < 2; ++s)
+            for (int i = 0; i < n_[s]; ++i)
+                for (int p = 0; p < n_[1 - s]; ++p) blank_.k[s][p >> 5][i] |= 2ULL << (2 * (p & 31));
+    }
+    int span(int s) const { return (n_[s] + 7) & ~7; }
+    std::size_t fixpoint(int row, int col, int val) const {
+        return 2 * (static_cast<std::size_t>(row) * static_cast<std::size_t>(n_[1]) + static_cast<std::size_t>(col)) + static_cast<std::size_t>(val);
+    }
+    bool holds(const Fixpoint& f) const { return f.depth <= depth_ && f.node != 0 && node_at_[static_cast<std::size_t>(f.depth)] == f.node; }
+
+    static std::uint64_t mask(int p, int val) { return (2ULL | static_cast<std::uint64_t>(val)) << (2 * (p & 31)); }
+    void key(const Board& b, int s, int i, std::uint64_t* k) const {
+        for (int w = 0; w < KW; ++w) k[w] = b.k[s][w][i] ^ blank_.k[s][w][i];
+    }
+    // The hash of the line's key, with the cells of `more` settled as well in word mw.
+    __m128i hash(const Board& b, int s, int i, int mw = 0, std::uint64_t more = 0) const {
+        auto word = [&](int w) { return static_cast<long long>(b.k[s][w][i] ^ blank_.k[s][w][i] ^ (w == mw ? more : 0)); };
+        return hash(tag_[s][i], KW == 1 ? _mm_cvtsi64_si128(word(0)) : _mm_set_epi64x(word(KW == 1 ? 0 : 1), word(0)),
+                    KW <= 2 ? _mm_setzero_si128() : KW == 3 ? _mm_cvtsi64_si128(word(KW - 1)) : _mm_set_epi64x(word(KW - 1), word(KW <= 2 ? 0 : 2)));
+    }
     // The hashes of the cell's row and column with the cell FULL, then EMPTY.
     void open(int row, int col, __m128i* h) const {
-        for (int e = 0; e < 2; ++e) {
-            const std::uint64_t x = static_cast<std::uint64_t>(UNKNOWN ^ (e == 0 ? FULL : EMPTY));
-            for (int s = 0; s < 2; ++s) {
-                const int i = s == 0 ? row : col, p = s == 0 ? col : row;
-                std::uint64_t k[KW];
-                for (int w = 0; w < KW; ++w) k[w] = board_[s][i * KW + w];
-                k[p >> 5] ^= x << (2 * (p & 31));
-                h[2 * e + s] = hash(s, i, k);
-                table_.prefetch(h[2 * e + s]);
-            }
+        for (int val = FULL; val >= EMPTY; --val) {
+            *h = hash(board_, 0, row, col >> 5, mask(col, val));
+            table_.prefetch(*h++);
+            *h = hash(board_, 1, col, row >> 5, mask(row, val));
+            table_.prefetch(*h++);
         }
     }
 
-    int probe_value(int row, int col, std::int8_t val, __m128i hr, __m128i hc, int best) {
+    int probe_value(int row, int col, int val, const __m128i* h, int best) {
         if (g_debug_stats) ++g_stat_probes;
-        const std::uint64_t x = static_cast<std::uint64_t>(UNKNOWN ^ val);
-        std::uint64_t kr[KW], kc[KW], dr[KW];
-        for (int w = 0; w < KW; ++w) { kr[w] = board_[0][row * KW + w]; kc[w] = board_[1][col * KW + w]; }
-        kr[col >> 5] ^= x << (2 * (col & 31));
-        kc[row >> 5] ^= x << (2 * (row & 31));
-        const SweepLine& er = *lookup<false>(0, row, kr, hr);
-        if (er.contradiction()) return -1;
-        std::uint64_t any = 0;
-        for (int w = 0; w < KW; ++w) any |= dr[w] = er.delta[w];  // the next lookup may move the table
-        const SweepLine& ec = *lookup<false>(1, col, kc, hc);
-        if (ec.contradiction()) return -1;
-        for (int w = 0; w < KW; ++w) any |= ec.delta[w];
-        if (any == 0) return known_ + 1;
-
-        for (int s = 0; s < 2; ++s) copy_lines(board_[s], probed_[s], 0, static_cast<std::size_t>(n_[s]) * KW * 8);
-        for (int w = 0; w < KW; ++w) { probed_[0][row * KW + w] = kr[w]; probed_[1][col * KW + w] = kc[w]; }
+        const std::size_t self = fixpoint(row, col, val);
         Set dirty[2];
-        int filled = known_ + 1 + cells_in(dr) + cells_in(ec.delta);
-        apply(probed_[0], probed_[1], row, dr, dirty[1]);
-        apply(probed_[1], probed_[0], col, ec.delta, dirty[0]);
+        if (holds(fixpoints_[self])) {
+            if (!unite(board_, self, dirty)) return -1;
+        } else {
+            std::uint64_t forced[2][KW], any = 0;
+            for (int s = 0; s < 2; ++s) {
+                const int i = s == 0 ? row : col, p = s == 0 ? col : row;
+                const SweepLine* e = table_.find(h[s]);
+                if (__builtin_expect(e == nullptr, 0)) {
+                    std::uint64_t k[KW];
+                    key(board_, s, i, k);
+                    k[p >> 5] ^= mask(p, val);
+                    e = miss<false>(s, i, k, h[s]);
+                }
+                if (e->contradiction()) return -1;
+                for (int w = 0; w < KW; ++w) any |= forced[s][w] = e->delta[w];
+            }
+            if (any == 0) return known_ + 1;
+            for (int s = 0; s < 2; ++s)
+                for (int w = 0; w < KW; ++w)
+                    for (int i = 0; i < span(s); ++i) probed_.k[s][w][i] = board_.k[s][w][i];
+            probed_.k[0][col >> 5][row] |= mask(col, val);
+            probed_.k[1][row >> 5][col] |= mask(row, val);
+            apply(0, row, forced[0], dirty[1]);
+            apply(1, col, forced[1], dirty[0]);
+            // The longest probe known of the cells settled so far.
+            const Fixpoint* most = nullptr;
+            for (int s = 0; s < 2; ++s) {
+                for (int w = 0; w < KW; ++w) {
+                    for (std::uint64_t m = forced[s][w] & kUnknownBits; m != 0; m &= m - 1) {
+                        const int b = __builtin_ctzll(m), p = 32 * w + (b >> 1), v = static_cast<int>(forced[s][w] >> (b - 1)) & 1;
+                        const Fixpoint& f = fixpoints_[s == 0 ? fixpoint(row, p, v) : fixpoint(p, col, v)];
+                        if (holds(f) && (most == nullptr || f.fill > most->fill)) most = &f;
+                    }
+                }
+            }
+            if (most != nullptr && !unite(probed_, static_cast<std::size_t>(most - fixpoints_.data()), dirty)) return -1;
+        }
+        int lookups = 0;
         for (int s = 0; dirty[0].any() || dirty[1].any(); s ^= 1) {
             const Set d = dirty[s];
             dirty[s] = Set{};
-            if (!drain_probe(s, d, dirty[1 - s], filled)) return -1;
+            if (!drain_probe(s, d, dirty[1 - s], lookups)) return -1;
         }
+        int filled = 0;
+        for (int w = 0; w < KW; ++w)
+            for (int i = 0; i < span(0); ++i) filled += __builtin_popcountll(probed_.k[0][w][i] & kUnknownBits);
         if (filled < best) {
-            // An EMPTY cell's digit went by xor 2, a FULL one's by xor 3.
-            const int words = n_[0] * KW;
-            for (int w = 0; w < words; ++w) {
-                const std::uint64_t d = probed_[0][w] ^ board_[0][w];
-                noted_[w] |= d & ~((d & (kUnknownBits >> 1)) << 1);
+            for (int w = 0; w < KW; ++w) {
+                for (int i = 0; i < span(0); ++i) {
+                    const std::uint64_t d = probed_.k[0][w][i];
+                    noted_[w][i] |= d & ~((d & ~kUnknownBits) << 1);
+                }
             }
+        }
+        if (lookups >= kLongProbe) {
+            fixpoints_[self] = Fixpoint{node_at_[static_cast<std::size_t>(depth_)], depth_, filled};
+            std::uint64_t* to = kept_.get() + self * fixpoint_words_;
+            for (int s = 0; s < 2; ++s)
+                for (int w = 0; w < KW; ++w, to += span(s))
+                    for (int i = 0; i < span(s); ++i) to[i] = probed_.k[s][w][i];
         }
         return filled;
     }
-    static int cells_in(const std::uint64_t* delta) {
-        int n = 0;
-        for (int w = 0; w < KW; ++w) n += __builtin_popcountll(delta[w] & kUnknownBits);
-        return n;
+
+    // probed_ becomes `from` and the kept fixpoint together. A line is closed
+    // in the fixpoint, and in `from` unless it is dirty there: it is dirty now
+    // when it equals neither. False when they contradict each other.
+    bool unite(const Board& from, std::size_t kept, Set* dirty) {
+        const std::uint64_t* f = kept_.get() + kept * fixpoint_words_;
+        std::uint64_t clash = 0;
+        for (int s = 0; s < 2; ++s) {
+            const int n = span(s);
+            Set d;
+            for (int i = 0; i < n; i += 8) {
+                unsigned beyond_f, beyond_from;  // lines with cells the other lacks
+#ifdef __AVX512F__
+                __m512i bf = _mm512_setzero_si512(), bg = bf, c = bf;
+                for (int w = 0; w < KW; ++w) {
+                    const __m512i a = _mm512_load_si512(f + w * n + i), b = _mm512_load_si512(from.k[s][w] + i);
+                    const __m512i u = _mm512_or_si512(a, b);
+                    _mm512_store_si512(probed_.k[s][w] + i, u);
+                    bf = _mm512_or_si512(bf, _mm512_xor_si512(u, a));
+                    bg = _mm512_or_si512(bg, _mm512_xor_si512(u, b));
+                    c = _mm512_or_si512(c, _mm512_and_si512(_mm512_and_si512(a, b), _mm512_slli_epi64(_mm512_xor_si512(a, b), 1)));
+                }
+                beyond_f = _mm512_test_epi64_mask(bf, bf);
+                beyond_from = _mm512_test_epi64_mask(bg, bg);
+                clash |= _mm512_test_epi64_mask(c, _mm512_set1_epi64(static_cast<long long>(kUnknownBits)));
+#else
+                beyond_f = beyond_from = 0;
+                for (int j = 0; j < 8; ++j) {
+                    std::uint64_t bf = 0, bg = 0;
+                    for (int w = 0; w < KW; ++w) {
+                        const std::uint64_t a = f[w * n + i + j], b = from.k[s][w][i + j], u = a | b;
+                        probed_.k[s][w][i + j] = u;
+                        bf |= u ^ a;
+                        bg |= u ^ b;
+                        clash |= a & b & ((a ^ b) << 1) & kUnknownBits;
+                    }
+                    beyond_f |= static_cast<unsigned>(bf != 0) << j;
+                    beyond_from |= static_cast<unsigned>(bg != 0) << j;
+                }
+#endif
+                const int b = LW == 1 ? 0 : i >> 6;
+                d.w[b] |= static_cast<std::uint64_t>(beyond_f & (beyond_from | static_cast<unsigned>(dirty[s].w[b] >> (i & 63)))) << (i & 63);
+            }
+            dirty[s] = d;
+            f += KW * n;
+        }
+        return clash == 0;
+    }
+
+    // apply() on the probed board.
+    void apply(int s, int i, const std::uint64_t* delta, Set& cross) {
+        std::uint64_t* const other = probed_.k[1 - s][KW == 1 ? 0 : i >> 5];
+        const int shift = 2 * (i & 31);
+        for (int w = 0; w < KW; ++w) {
+            const std::uint64_t d = delta[w];
+            if (d == 0) continue;
+            probed_.k[s][w][i] |= d;
+            std::uint64_t cells = _pext_u64(d, kUnknownBits);
+            const std::uint64_t full = _pext_u64(d, ~kUnknownBits);
+            cross.w[LW == 1 ? 0 : w >> 1] |= cells << (32 * (w & 1));
+            for (; cells != 0; cells &= cells - 1) {
+                const int p = __builtin_ctzll(cells);
+                other[32 * w + p] |= (2 | ((full >> p) & 1)) << shift;
+            }
+        }
     }
 
     // drain() for a probe, which needs neither the state key nor the live lines.
-    bool drain_probe(int s, const Set& dirty, Set& cross, int& filled) {
+    bool drain_probe(int s, const Set& dirty, Set& cross, int& lookups) {
         int at[kMaxFastCells];
         __m128i hs[kMaxFastCells];
         int m = 0;
-        std::uint64_t* const own = probed_[s];
         for (int b = 0; b < LW; ++b) {
             for (std::uint64_t d = dirty.w[b]; d != 0; d &= d - 1) {
                 const int i = 64 * b + __builtin_ctzll(d);
-                hs[m] = hash(s, i, own + i * KW);
+                hs[m] = hash(probed_, s, i);
                 table_.prefetch(hs[m]);
                 at[m++] = i;
             }
         }
+        lookups += m;
         for (int j = 0; j < m; ++j) {
-            const SweepLine& e = *lookup<false>(s, at[j], own + at[j] * KW, hs[j]);
-            if (e.contradiction()) return false;
-            filled += cells_in(e.delta);
-            apply(own, probed_[1 - s], at[j], e.delta, cross);
+            const SweepLine* e = table_.find(hs[j]);
+            if (__builtin_expect(e == nullptr, 0)) {
+                std::uint64_t k[KW];
+                key(probed_, s, at[j], k);
+                e = miss<false>(s, at[j], k, hs[j]);
+            }
+            if (e->contradiction()) return false;
+            apply(s, at[j], e->delta, cross);
         }
         return true;
     }
 
+    // --- Sweeps ---
     static std::size_t round(std::size_t n) { return (n + 63) & ~std::size_t{63}; }
     Frame frame(int d) const {
         unsigned char* const p = mem_.get() + static_cast<std::size_t>(d) * frame_bytes_;
@@ -297,11 +437,14 @@ private:
     // contents of a line then collide with probability 2^-113 at most, and
     // contents of up to two words not at all.
     __m128i hash(int s, int i, const std::uint64_t* k) const {
-        const __m128i t = tag_[s][i];
-        __m128i x = _mm_xor_si128(KW == 1 ? _mm_cvtsi64_si128(static_cast<long long>(k[0])) : load128(k), t);
+        return hash(tag_[s][i], KW == 1 ? _mm_cvtsi64_si128(static_cast<long long>(k[0])) : load128(k),
+                    KW <= 2 ? _mm_setzero_si128() : KW == 3 ? _mm_cvtsi64_si128(static_cast<long long>(k[2])) : load128(k + 2));
+    }
+    static __m128i hash(__m128i t, __m128i k01, __m128i k23) {
+        __m128i x = _mm_xor_si128(k01, t);
         x = _mm_aesenc_si128(_mm_aesenc_si128(x, t), t);
         if (KW > 2) {
-            x = _mm_aesenc_si128(_mm_aesenc_si128(x, t), KW == 3 ? _mm_cvtsi64_si128(static_cast<long long>(k[2])) : load128(k + 2));
+            x = _mm_aesenc_si128(_mm_aesenc_si128(x, t), k23);
             x = _mm_aesenc_si128(_mm_aesenc_si128(x, t), t);
         }
         return x;
@@ -625,19 +768,23 @@ private:
     const std::vector<const LineSpec*>* specs_[2];
     int n_[2], lo_[2] = {}, hi_[2] = {};
     __m128i tag_[2][kMaxFastCells], seed_[2][kMaxFastCells];
-    std::size_t off_[4] = {}, frame_bytes_ = 0, depth_ = 0;
+    std::size_t off_[4] = {}, frame_bytes_ = 0, frames_ = 0;
     std::unique_ptr<unsigned char, void (*)(void*)> mem_{nullptr, std::free};
     Region root_{};
     bool large_ = false;  // past kSweepBelow
     SweepLineTable table_;
     LineSolveResult res_;
 
-    // The probes' board and the copy one is played on, by side; noted_: per
-    // cell in the row keys' layout, bit 0 FULL and bit 1 EMPTY needs no probe.
-    static constexpr int kSideWords = 32 * KW * KW;
-    alignas(64) std::uint64_t board_[2][kSideWords] = {};
-    alignas(64) std::uint64_t probed_[2][kSideWords] = {};
-    alignas(64) std::uint64_t noted_[kSideWords] = {};
+    // The board probes start from, the one a probe is played on, and per cell
+    // the values that need no probe (bit 0 FULL, bit 1 EMPTY).
+    Board blank_{}, board_{}, probed_{};
+    alignas(64) std::uint64_t noted_[KW][kLines] = {};
     __m128i opened_[4];  // open() of (opened_row_, opened_col_)
     int opened_row_ = -1, opened_col_ = -1, known_ = 0;
+    int depth_ = 0;
+    std::uint64_t last_node_ = 0;
+    std::vector<std::uint64_t> node_at_;  // by depth, on the path to this node
+    std::vector<Fixpoint> fixpoints_;     // by fixpoint()
+    std::unique_ptr<std::uint64_t[], FreeDeleter> kept_;  // their boards, fixpoint_words_ each
+    std::size_t fixpoint_words_ = 0;
 };
