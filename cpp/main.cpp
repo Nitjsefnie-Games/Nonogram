@@ -398,3 +398,12 @@ int main(int argc, char** argv) {
 
     return 0;
 }
+
+// The static crt registers the whole unwind table at startup, which walks
+// every frame entry (620 thousand instructions, over 40% of a small puzzle's
+// run). The table's sorted header (--eh-frame-hdr in the Makefile) lets the
+// unwinder find a frame without it, so both calls are wrapped to do nothing.
+extern "C" {
+__attribute__((used)) void __wrap___register_frame_info(const void*, void*) {}
+__attribute__((used)) void* __wrap___deregister_frame_info(const void*) { return nullptr; }
+}
