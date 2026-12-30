@@ -37,19 +37,25 @@ public:
         std::swap(first, second);
         return &first;
     }
-    const SweepLine* insert(const SweepLine& e) {
+    // The slot for a new key, to be solved into where it lies: a copy of an
+    // entry just written word by word waits until the words have left the
+    // store queue, behind every store before them.
+    SweepLine* insert(__m128i key) {
         if (++count_ * 4 > slots_.size() * 3 && slots_.size() < max_slots_) grow();
-        return place(e);
+        SweepLine* const e = make_room(key);
+        *e = SweepLine{};
+        e->key = key;
+        e->lang = _mm_set1_epi8(-1);
+        return e;
     }
 
 private:
     static constexpr std::size_t kMinSlots = 512, kMaxSlots = std::size_t{1} << 20;
     static bool same(__m128i a, __m128i b) { const __m128i d = _mm_xor_si128(a, b); return _mm_testz_si128(d, d); }
     std::size_t index(__m128i key) const { return static_cast<std::size_t>(_mm_cvtsi128_si64(key)) & mask_; }
-    const SweepLine* place(const SweepLine& e) {
-        const std::size_t i = index(e.key);
+    SweepLine* make_room(__m128i key) {
+        const std::size_t i = index(key);
         slots_[i ^ 1] = slots_[i];
-        slots_[i] = e;
         return &slots_[i];
     }
     void alloc(std::size_t n) {
@@ -60,7 +66,7 @@ private:
         HugeArray<SweepLine> old;
         old.swap(slots_);
         alloc(old.size() == kMinSlots ? kMinSlots * 8 : old.size() * 2);
-        for (const SweepLine& e : old) if (!_mm_testz_si128(e.key, e.key)) place(e);
+        for (const SweepLine& e : old) if (!_mm_testz_si128(e.key, e.key)) *make_room(e.key) = e;
     }
     HugeArray<SweepLine> slots_;
     std::size_t mask_ = 0, count_ = 0, max_slots_ = 0;
@@ -605,11 +611,9 @@ private:
         }
     }
     __attribute__((noinline)) const SweepLine* probe_miss(int s, int i, const std::uint64_t* k, __m128i h) {
-        SweepLine e{};
-        e.key = h;
-        e.lang = _mm_set1_epi8(-1);
-        solve<false>(s, i, k, e);
-        return probe_table_.insert(e);
+        SweepLine* const e = probe_table_.insert(h);
+        solve<false>(s, i, k, *e);
+        return e;
     }
     static void key(const LineCells<LW>& c, std::uint64_t* k) {
         for (int w = 0; w < KW; ++w)
@@ -634,21 +638,19 @@ private:
         return lang;
     }
     __attribute__((noinline)) const SweepLine* miss(int s, int i, const LineCells<LW>& c, __m128i h) {
-        SweepLine e{};
-        e.key = h;
-        e.lang = _mm_set1_epi8(-1);
         std::uint64_t k[KW];
         key(c, k);
-        solve<true>(s, i, k, e);
-        if (!e.contradiction()) {
+        SweepLine* const e = table_.insert(h);
+        solve<true>(s, i, k, *e);
+        if (!e->contradiction()) {
             std::uint64_t d[4] = {};
             for (int w = 0; w < KW; ++w) {
-                d[w / 2] |= _pext_u64(e.delta[w], kUnknownBits) << (32 * (w & 1));
-                d[2 + w / 2] |= _pext_u64(e.delta[w], ~kUnknownBits) << (32 * (w & 1));
+                d[w / 2] |= _pext_u64(e->delta[w], kUnknownBits) << (32 * (w & 1));
+                d[2 + w / 2] |= _pext_u64(e->delta[w], ~kUnknownBits) << (32 * (w & 1));
             }
-            std::copy_n(d, 4, e.delta);
+            for (int w = 0; w < 4; ++w) e->delta[w] = d[w];
         }
-        return table_.insert(e);
+        return e;
     }
 
     // The cells of a line in a frame, gathered from the lines crossing it
