@@ -42,14 +42,16 @@ const char* check(const BlockSpec& spec, const Line& l, int total) {
     static std::map<std::pair<std::uint64_t, Set>, Hash> hash_of[128];  // by the gap, the open cells and their choices
     static std::map<std::pair<std::uint64_t, Hash>, Set> choices_of[128];
     BlockSpec::Left<W> left;
-    if (spec.solve<true>(total, l.placed<W>(l.unknown), l.placed<W>(l.known_full), left) == l.fillings.empty()) return "fits";
+    BlockSpec::Later later;
+    if (spec.solve<true>(total, l.placed<W>(l.unknown), l.placed<W>(l.known_full), left, &later) == l.fillings.empty()) return "fits";
     if (l.fillings.empty()) return nullptr;
     const std::uint64_t open = l.unknown & l.full & l.empty;
     if ((left.full ^ l.placed<W>(l.unknown & l.full)).any() || (left.open ^ l.placed<W>(open)).any()) return "cells";
     if (open == 0) return nullptr;
     Set choices;
     for (const std::uint64_t x : l.fillings) choices.insert(x & open);
-    const Hash h(_mm_extract_epi64(left.language, 0), _mm_extract_epi64(left.language, 1));
+    const __m128i lang = later.language();
+    const Hash h(_mm_extract_epi64(lang, 0), _mm_extract_epi64(lang, 1));
     const std::uint64_t cells = open << 6 | static_cast<std::uint64_t>(l.split);
     return hash_of[l.gap].emplace(std::pair(cells, choices), h).first->second != h
         || choices_of[l.gap].emplace(std::pair(cells, h), choices).first->second != choices ? "hash" : nullptr;

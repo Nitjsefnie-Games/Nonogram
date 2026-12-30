@@ -1825,8 +1825,9 @@ template <int W, int KW>
 inline __m128i block_key(const BlockSpec& spec, int n, const std::uint64_t* words) {
     const LineCells<W> c = line_cells<W, KW>(words);
     BlockSpec::Left<W> left;
-    spec.solve<true>(n, c.unknown, c.full, left);
-    return with_unknowns<KW>(left.language, words);
+    BlockSpec::Later later;
+    spec.solve<true>(n, c.unknown, c.full, left, &later);
+    return with_unknowns<KW>(later.language(), words);
 }
 
 // KW: the key word count, so the loops over the words fold for the common
