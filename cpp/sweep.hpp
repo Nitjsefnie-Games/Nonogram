@@ -2,15 +2,16 @@
 // The sweep: counts a region by branching on its first unknown cell row by
 // row or column by column (see race_sweeps in search.cpp, which includes this
 // file inside its namespace). A sweep never probes and never scans for a cell,
-// so it needs only the packed line keys: each depth has its own frame of them,
-// a child starts from a copy of its parent's and nothing is ever reverted.
+// so it needs only each line's hash and the cells of the lines it goes along:
+// each depth has its own frame of them, a child starts from a copy of its
+// parent's and nothing is ever reverted.
 
-// What a sweep knows of one line content: the cells it settles, and the hash
-// of the choices left to the others (language_hash) once they are settled.
+// What is known of one line content: the cells it settles, and for a sweep the
+// hash of the choices left to the others (language_hash) once they are settled.
 struct alignas(64) SweepLine {
     __m128i key;              // hash of the line's tag and content, zero: empty slot
     __m128i lang;             // zero: no unknown cell left; all ones: contradiction; a probe has no use for it and leaves it so
-    std::uint64_t delta[4];   // xor onto the content's key words
+    std::uint64_t delta[4];   // for a probe: xor onto the content's key words; for a sweep: the cells, and those FULL
     static constexpr std::uint64_t kContradiction = 0x5555555555555555ULL;  // delta[0]: no cell settles by xor 1
     bool contradiction() const { return delta[0] == kContradiction; }
 };
@@ -92,20 +93,16 @@ public:
 template <int KW>
 class Sweeper final : public SweeperBase {
     static constexpr int LW = (KW + 1) / 2;  // 64-bit words of a set of lines
-    struct Set {
-        std::uint64_t w[LW] = {};
-        bool any() const { std::uint64_t o = 0; for (std::uint64_t x : w) o |= x; return o != 0; }
-        void add(int i) { w[LW == 1 ? 0 : i >> 6] |= 1ULL << (i & 63); }
-        bool has(int i) const { return (w[LW == 1 ? 0 : i >> 6] >> (i & 63)) & 1; }
-        int first() const { int k = 0; while (w[k] == 0) ++k; return 64 * k + __builtin_ctzll(w[k]); }
-        int last() const { int k = LW - 1; while (w[k] == 0) --k; return 64 * k + 63 - __builtin_clzll(w[k]); }
-    };
-    struct Region { Set rows, cols; __m128i base; bool whole; };  // base: what the frame's key holds beside the region
-    // Rows (0) and columns (1): the packed keys, and what each line adds to
-    // the state key.
-    struct Side { std::uint64_t* k; __m128i* con; };
+    using Set = Cells<LW>;
+    // lines: its rows and its columns. base: what the frame's key holds beside
+    // the region.
+    struct Region { Set lines[2]; __m128i base; bool whole; };
+    // con: what the line adds to the state key.
+    struct Line { __m128i hash, con; };
     struct Head { __m128i key; Set live[2]; };  // live: the lines with unknown cells
-    struct Frame { Head* h; Side s[2]; };
+    // line: the rows and the columns. open, full: the unknown and the FULL
+    // cells of the lines the sweep goes along, word w of line i at w * lines_ + i.
+    struct Frame { Head* h; Line* line[2]; std::uint64_t *open, *full; };
 
 public:
     Sweeper(SolveState& st, const std::vector<const LineSpec*>& rows, const std::vector<const LineSpec*>& cols, std::size_t budget)
@@ -120,12 +117,17 @@ public:
                 seed_[s][i] = load128(&b);
             }
         }
-        std::size_t at = round(sizeof(Head));
-        for (int s = 0; s < 2; ++s) {
-            off_[s] = at; at += round(static_cast<std::size_t>(n_[s]) * KW * 8);
-            off_[2 + s] = at; at += round(static_cast<std::size_t>(n_[s]) * 16);
+        for (int p = 0; p < kMaxFastCells; ++p) {
+            for (int v = 0; v < 2; ++v) {
+                const StateTable::Key z = line_seed(static_cast<std::uint64_t>(2 * p + v) | (1ULL << 43));
+                cell_[p][v] = load128(&z);
+            }
         }
-        frame_bytes_ = at;
+        lines_ = (std::max(n_[0], n_[1]) + 7) & ~7;
+        std::size_t at = round(sizeof(Head));
+        for (int s = 0; s < 2; ++s) { off_[s] = at; at += round(static_cast<std::size_t>(n_[s]) * sizeof(Line)); }
+        for (int s = 2; s < 4; ++s) { off_[s] = at; at += static_cast<std::size_t>(LW * lines_) * 8; }
+        frame_bytes_ = round(at);
     }
 
     void load(const Picture& pic) override {
@@ -136,21 +138,24 @@ public:
             frames_ = depth;
         }
         const Frame f = frame(0);
-        std::memcpy(f.s[0].k, pic.row_keys.data(), static_cast<std::size_t>(n_[0]) * KW * 8);
-        std::memcpy(f.s[1].k, pic.col_keys.data(), static_cast<std::size_t>(n_[1]) * KW * 8);
         f.h->key = _mm_setzero_si128();
         for (int s = 0; s < 2; ++s) {
             const std::vector<char>& in = s == 0 ? st_.region_row : st_.region_col;
             f.h->live[s] = Set{};
             lo_[s] = n_[s]; hi_[s] = 0;
             for (int i = 0; i < n_[s]; ++i) {
-                f.s[s].con[i] = _mm_setzero_si128();
+                Line& l = f.line[s][i];
+                l.hash = l.con = _mm_setzero_si128();
+                const LineCells<LW> c = root_cells_[s][i] = line_cells<LW, KW>((s == 0 ? pic.row_keys : pic.col_keys).data() + i * KW);
                 if (!in.empty() && !in[static_cast<std::size_t>(i)]) continue;
-                const std::uint64_t* const k = f.s[s].k + i * KW;
-                const SweepLine& e = *lookup(s, i, k, hash(s, i, k));
-                if (_mm_testz_si128(e.lang, e.lang)) continue;
-                f.s[s].con[i] = contribution(s, i, e.lang);
-                f.h->key = _mm_add_epi64(f.h->key, f.s[s].con[i]);
+                l.hash = tag_[s][i];
+                for (int p = 0; p < n_[1 - s]; ++p)
+                    if (!c.unknown.has(p)) l.hash = _mm_xor_si128(l.hash, cell_[p][c.full.has(p)]);
+                const SweepLine* e = table_.find(l.hash);
+                if (e == nullptr) e = miss(s, i, c, l.hash);
+                if (_mm_testz_si128(e->lang, e->lang)) continue;
+                l.con = contribution(s, i, e->lang);
+                f.h->key = _mm_add_epi64(f.h->key, l.con);
                 f.h->live[s].add(i);
                 lo_[s] = std::min(lo_[s], i); hi_[s] = i + 1;
             }
@@ -158,14 +163,22 @@ public:
         // solve_real counts a solution when the whole picture is solved.
         int unknown = 0;
         for (int i = 0; i < n_[0]; ++i)
-            if (f.h->live[0].has(i)) for (int w = 0; w < KW; ++w) unknown += __builtin_popcountll(f.s[0].k[i * KW + w] & kUnknownBits);
+            if (f.h->live[0].has(i)) unknown += root_cells_[0][i].unknown.count();
         large_ = unknown > g_sweep_below;
         marks_.clear();
-        root_ = Region{f.h->live[0], f.h->live[1], _mm_setzero_si128(), unknown == pic.unknown_count};
+        root_ = Region{{f.h->live[0], f.h->live[1]}, _mm_setzero_si128(), unknown == pic.unknown_count};
     }
 
     bool run() override {
-        copy(frame(0), frame(1));
+        along_ = st_.sweep_dir >> 1;
+        const Frame f = frame(0);
+        for (int i = 0; i < n_[along_]; ++i) {
+            for (int w = 0; w < LW; ++w) {
+                f.open[w * lines_ + i] = root_cells_[along_][i].unknown.w[w];
+                f.full[w * lines_ + i] = root_cells_[along_][i].full.w[w];
+            }
+        }
+        copy(f, frame(1));
         return node(1, 2, 3, root_);
     }
 
@@ -266,7 +279,7 @@ private:
                     std::uint64_t k[KW];
                     key(board_, s, i, k);
                     k[p >> 5] ^= mask(p, val);
-                    e = miss<false>(s, i, k, h[s]);
+                    e = probe_miss(s, i, k, h[s]);
                 }
                 if (e->contradiction()) return -1;
                 for (int w = 0; w < KW; ++w) any |= forced[s][w] = e->delta[w];
@@ -404,7 +417,7 @@ private:
             if (__builtin_expect(e == nullptr, 0)) {
                 std::uint64_t k[KW];
                 key(probed_, s, at[j], k);
-                e = miss<false>(s, at[j], k, hs[j]);
+                e = probe_miss(s, at[j], k, hs[j]);
             }
             if (e->contradiction()) return false;
             apply(s, at[j], e->delta, cross);
@@ -416,39 +429,31 @@ private:
     static std::size_t round(std::size_t n) { return (n + 63) & ~std::size_t{63}; }
     Frame frame(int d) const {
         unsigned char* const p = mem_.get() + static_cast<std::size_t>(d) * frame_bytes_;
-        return Frame{reinterpret_cast<Head*>(p), {{reinterpret_cast<std::uint64_t*>(p + off_[0]), reinterpret_cast<__m128i*>(p + off_[2])},
-                                                  {reinterpret_cast<std::uint64_t*>(p + off_[1]), reinterpret_cast<__m128i*>(p + off_[3])}}};
+        return Frame{reinterpret_cast<Head*>(p), {reinterpret_cast<Line*>(p + off_[0]), reinterpret_cast<Line*>(p + off_[1])},
+                     reinterpret_cast<std::uint64_t*>(p + off_[2]), reinterpret_cast<std::uint64_t*>(p + off_[3])};
     }
-    static void copy_lines(const void* from, void* to, std::size_t lo, std::size_t hi) {
-        const char* const a = static_cast<const char*>(from);
-        char* const b = static_cast<char*>(to);
-        for (std::size_t i = lo & ~std::size_t{63}; i < hi; i += 64) std::memcpy(b + i, a + i, 64);
+    template <class T>
+    static void copy_lines(const T* from, T* to, int lo, int hi) {
+        const char* const a = reinterpret_cast<const char*>(from);
+        char* const b = reinterpret_cast<char*>(to);
+        const std::size_t end = static_cast<std::size_t>(hi) * sizeof(T);
+        for (std::size_t i = (static_cast<std::size_t>(lo) * sizeof(T)) & ~std::size_t{63}; i < end; i += 64) std::memcpy(b + i, a + i, 64);
     }
     // Only the root's span of lines is ever read.
     void copy(const Frame& a, const Frame& b) const {
         *b.h = *a.h;
-        for (int s = 0; s < 2; ++s) {
-            const std::size_t lo = static_cast<std::size_t>(lo_[s]), hi = static_cast<std::size_t>(hi_[s]);
-            copy_lines(a.s[s].k, b.s[s].k, lo * KW * 8, hi * KW * 8);
-            copy_lines(a.s[s].con, b.s[s].con, lo * 16, hi * 16);
+        for (int s = 0; s < 2; ++s) copy_lines(a.line[s], b.line[s], lo_[s], hi_[s]);
+        for (int w = 0; w < LW; ++w) {
+            copy_lines(a.open + w * lines_, b.open + w * lines_, lo_[along_], hi_[along_]);
+            copy_lines(a.full + w * lines_, b.full + w * lines_, lo_[along_], hi_[along_]);
         }
     }
 
-    // Four AES rounds between the first and the second pair of words: two
-    // contents of a line then collide with probability 2^-113 at most, and
-    // contents of up to two words not at all.
-    __m128i hash(int s, int i, const std::uint64_t* k) const {
-        return hash(tag_[s][i], KW == 1 ? _mm_cvtsi64_si128(static_cast<long long>(k[0])) : KW == 2 ? load128(k) : two_words(k),
-                    KW <= 2 ? _mm_setzero_si128() : KW == 3 ? _mm_cvtsi64_si128(static_cast<long long>(k[2])) : two_words(k + 2));
-    }
-    // Two loads: a word settled just before is still in the store buffer, and
-    // a 16-byte load across it would wait until it has left (hard/3867 -5.5%
-    // cycles; on two-word lines +2.3% instructions and no gain).
-    static __m128i two_words(const std::uint64_t* k) {
-        std::uint64_t lo = k[0];
-        asm("" : "+r"(lo));  // or the compiler makes one load of them
-        return _mm_insert_epi64(_mm_cvtsi64_si128(static_cast<long long>(lo)), static_cast<long long>(k[1]), 1);
-    }
+    // Of a probe's line. Four AES rounds between the first and the second pair
+    // of words: two contents then collide with probability 2^-113 at most, and
+    // contents of up to two words not at all. A sweep's line has its tag xor a
+    // random value for each known cell instead, kept up cell by cell: two
+    // contents collide with probability 2^-128.
     static __m128i hash(__m128i t, __m128i k01, __m128i k23) {
         __m128i x = _mm_xor_si128(k01, t);
         x = _mm_aesenc_si128(_mm_aesenc_si128(x, t), t);
@@ -462,16 +467,14 @@ private:
         return line_share(seed_[s][i], lang);
     }
 
-    const SweepLine* lookup(int s, int i, const std::uint64_t* k, __m128i h) {
-        const SweepLine* e = table_.find(h);
-        return __builtin_expect(e != nullptr, 1) ? e : miss<true>(s, i, k, h);
-    }
     static void unpack(const std::uint64_t* k, std::size_t n, std::int8_t* cells) {
         for (std::size_t p = 0; p < n; p += 8) {
             const std::uint64_t b = _pdep_u64(k[p >> 5] >> (2 * (p & 31)), 0x0303030303030303ULL);
             std::memcpy(cells + p, &b, 8);
         }
     }
+    // Solves line i of side s with key words k into e.delta and, for a
+    // sweep, its language hash.
     template <bool SWEEP, int W>
     static void solve_blocks(const BlockSpec& spec, int n, const std::uint64_t* k, SweepLine& e) {
         const LineCells<W> c = line_cells<W, KW>(k);
@@ -491,89 +494,136 @@ private:
         }
         if (SWEEP) e.lang = left.open.any() ? with_unknowns<KW>(left.language, closed) : _mm_setzero_si128();
     }
-    // SWEEP: for the sweeps' table, with the language hash; else for the probes'.
     template <bool SWEEP>
-    __attribute__((noinline)) const SweepLine* miss(int s, int i, const std::uint64_t* k, __m128i h) {
+    void solve(int s, int i, const std::uint64_t* k, SweepLine& e) {
         const int n = n_[1 - s];
         const LineSpec& spec = *(*specs_[s])[static_cast<std::size_t>(i)];
-        SweepLine e{};
-        e.key = h;
-        e.lang = _mm_set1_epi8(-1);
         if (spec.blocks.takes(n)) {
             if (BlockSpec::words(n) == 1) solve_blocks<SWEEP, 1>(spec.blocks, n, k, e);
             else solve_blocks<SWEEP, 2>(spec.blocks, n, k, e);
-        } else {
-            std::int8_t cells[kMaxFastCells + 8];
-            std::uint64_t unknown = 0;
-            for (int w = 0; w < KW; ++w) unknown |= k[w] & kUnknownBits;
-            unpack(k, static_cast<std::size_t>(n), cells);
-            solve_line_batch(cells, 1, static_cast<std::size_t>(n), k, spec, res_, unknown != 0, &g_line_memo[static_cast<std::size_t>(s == 0 ? i : n_[0] + i)]);
-            for (const int enc : res_.deductions) {
-                const int p = deduce_pos(enc);
-                e.delta[p >> 5] ^= static_cast<std::uint64_t>(UNKNOWN ^ deduce_val(enc)) << (2 * (p & 31));
-                cells[p] = deduce_val(enc);
-            }
-            if (res_.total == 0) {
-                e.delta[0] = SweepLine::kContradiction;
-            } else if (SWEEP) {
-                std::uint64_t closed[KW];
-                unknown = 0;
-                for (int w = 0; w < KW; ++w) unknown |= (closed[w] = k[w] ^ e.delta[w]) & kUnknownBits;
-                e.lang = unknown == 0 ? _mm_setzero_si128() : residual_key_miss<KW>(spec, cells, 1, static_cast<std::size_t>(n), closed);
-            }
+            return;
         }
-        return (SWEEP ? table_ : probe_table_).insert(e);
+        std::int8_t cells[kMaxFastCells + 8];
+        std::uint64_t unknown = 0;
+        for (int w = 0; w < KW; ++w) unknown |= k[w] & kUnknownBits;
+        unpack(k, static_cast<std::size_t>(n), cells);
+        solve_line_batch(cells, 1, static_cast<std::size_t>(n), k, spec, res_, unknown != 0, &g_line_memo[static_cast<std::size_t>(s == 0 ? i : n_[0] + i)]);
+        for (const int enc : res_.deductions) {
+            const int p = deduce_pos(enc);
+            e.delta[p >> 5] ^= static_cast<std::uint64_t>(UNKNOWN ^ deduce_val(enc)) << (2 * (p & 31));
+            cells[p] = deduce_val(enc);
+        }
+        if (res_.total == 0) {
+            e.delta[0] = SweepLine::kContradiction;
+        } else if (SWEEP) {
+            std::uint64_t closed[KW];
+            unknown = 0;
+            for (int w = 0; w < KW; ++w) unknown |= (closed[w] = k[w] ^ e.delta[w]) & kUnknownBits;
+            e.lang = unknown == 0 ? _mm_setzero_si128() : residual_key_miss<KW>(spec, cells, 1, static_cast<std::size_t>(n), closed);
+        }
+    }
+    __attribute__((noinline)) const SweepLine* probe_miss(int s, int i, const std::uint64_t* k, __m128i h) {
+        SweepLine e{};
+        e.key = h;
+        e.lang = _mm_set1_epi8(-1);
+        solve<false>(s, i, k, e);
+        return probe_table_.insert(e);
+    }
+    __attribute__((noinline)) const SweepLine* miss(int s, int i, const LineCells<LW>& c, __m128i h) {
+        SweepLine e{};
+        e.key = h;
+        e.lang = _mm_set1_epi8(-1);
+        std::uint64_t k[KW];
+        for (int w = 0; w < KW; ++w)
+            k[w] = _pdep_u64(c.unknown.w[w / 2] >> (32 * (w & 1)), kUnknownBits) | _pdep_u64(c.full.w[w / 2] >> (32 * (w & 1)), ~kUnknownBits);
+        solve<true>(s, i, k, e);
+        if (!e.contradiction()) {
+            std::uint64_t d[4] = {};
+            for (int w = 0; w < KW; ++w) {
+                d[w / 2] |= _pext_u64(e.delta[w], kUnknownBits) << (32 * (w & 1));
+                d[2 + w / 2] |= _pext_u64(e.delta[w], ~kUnknownBits) << (32 * (w & 1));
+            }
+            std::copy_n(d, 4, e.delta);
+        }
+        return table_.insert(e);
     }
 
-    // Settles what line i of one side forces: delta onto its own key, the
-    // cells onto the keys of the lines crossing it, which are flagged.
-    static void apply(std::uint64_t* own, std::uint64_t* other, int i, const std::uint64_t* delta, Set& cross) {
-        const int cw = KW == 1 ? 0 : i >> 5;
-        const int shift = 2 * (i & 31);
-        for (int w = 0; w < KW; ++w) {
-            const std::uint64_t d = delta[w];
-            if (d == 0) continue;
-            own[i * KW + w] ^= d;
-            std::uint64_t cells = _pext_u64(d, kUnknownBits);
-            std::uint64_t full = _pext_u64(d, kUnknownBits >> 1);
-            cross.w[LW == 1 ? 0 : w >> 1] |= cells << (32 * (w & 1));
-            do {
-                const int p = __builtin_ctzll(cells);
-                cells &= cells - 1;
-                other[(32 * w + p) * KW + cw] ^= (2 | ((full >> p) & 1)) << shift;
-            } while (cells != 0);
+    // The cells of a line in a frame, gathered from the lines crossing it
+    // unless the sweep goes along it.
+    LineCells<LW> cells(const Frame& f, int s, int i) const {
+        LineCells<LW> c;
+        if (s == along_) {
+            for (int w = 0; w < LW; ++w) {
+                c.unknown.w[w] = f.open[w * lines_ + i];
+                c.full.w[w] = f.full[w * lines_ + i];
+            }
+            return c;
         }
+        const std::uint64_t* const open = f.open + (LW == 1 ? 0 : i >> 6) * lines_;
+        const std::uint64_t* const full = f.full + (LW == 1 ? 0 : i >> 6) * lines_;
+        // The lines beside the root's span are solved, and in no frame but the root's.
+        const Set span = Set::below(hi_[along_]).minus(Set::below(lo_[along_]));
+        c.full = root_cells_[s][i].full.minus(span);
+        for (int p = lo_[along_]; p < hi_[along_]; ++p) {
+            c.unknown.w[LW == 1 ? 0 : p >> 6] |= ((open[p] >> (i & 63)) & 1) << (p & 63);
+            c.full.w[LW == 1 ? 0 : p >> 6] |= ((full[p] >> (i & 63)) & 1) << (p & 63);
+        }
+        return c;
     }
 
     // Looks up every line of side s in `dirty`, settles what they force and
-    // flags the lines crossing it. False on a contradiction.
+    // flags the lines crossing it. False on a contradiction. ALONG: the sweep
+    // goes along the lines of side s.
+    template <bool ALONG>
     bool drain(const Frame& f, int s, const Set& dirty, Set& cross) {
         int at[kMaxFastCells];
-        __m128i hs[kMaxFastCells];
         int m = 0;
-        std::uint64_t* const own = f.s[s].k;
-        std::uint64_t* const other = f.s[1 - s].k;
+        Line* const own = f.line[s];
+        Line* const other = f.line[1 - s];
         for (int b = 0; b < LW; ++b) {
             for (std::uint64_t d = dirty.w[b]; d != 0; d &= d - 1) {
                 const int i = 64 * b + __builtin_ctzll(d);
-                const __m128i h = hash(s, i, own + i * KW);
-                table_.prefetch(h);
-                at[m] = i;
-                hs[m++] = h;
+                table_.prefetch(own[i].hash);
+                at[m++] = i;
             }
         }
         __m128i key = f.h->key;
         for (int j = 0; j < m; ++j) {
             const int i = at[j];
-            const SweepLine& e = *lookup(s, i, own + i * KW, hs[j]);
-            const __m128i lang = e.lang;
+            Line& l = own[i];
+            const SweepLine* e = table_.find(l.hash);
+            if (__builtin_expect(e == nullptr, 0)) e = miss(s, i, cells(f, s, i), l.hash);
+            const __m128i lang = e->lang;
             if (_mm_test_all_ones(lang)) return false;
             const std::uint64_t alive = !_mm_testz_si128(lang, lang);
             const __m128i c = _mm_and_si128(contribution(s, i, lang), _mm_set1_epi64x(-static_cast<long long>(alive)));
-            key = _mm_add_epi64(key, _mm_sub_epi64(c, f.s[s].con[i]));
-            f.s[s].con[i] = c;
+            key = _mm_add_epi64(key, _mm_sub_epi64(c, l.con));
+            l.con = c;
             f.h->live[s].w[LW == 1 ? 0 : i >> 6] &= ~((alive ^ 1) << (i & 63));
-            apply(own, other, i, e.delta, cross);
+            const int iw = LW == 1 ? 0 : i >> 6, ib = i & 63;
+            __m128i h = l.hash;
+            for (int w = 0; w < LW; ++w) {
+                std::uint64_t cells = e->delta[w];
+                if (cells == 0) continue;
+                const std::uint64_t full = e->delta[2 + w];
+                cross.w[w] |= cells;
+                if (ALONG) {
+                    f.open[w * lines_ + i] ^= cells;
+                    f.full[w * lines_ + i] |= full;
+                }
+                do {
+                    const int b = __builtin_ctzll(cells), p = 64 * w + b;
+                    cells &= cells - 1;
+                    const std::uint64_t v = (full >> b) & 1;
+                    h = _mm_xor_si128(h, cell_[p][v]);
+                    other[p].hash = _mm_xor_si128(other[p].hash, cell_[i][v]);
+                    if (!ALONG) {
+                        f.open[iw * lines_ + p] ^= 1ULL << ib;
+                        f.full[iw * lines_ + p] |= v << ib;
+                    }
+                } while (cells != 0);
+            }
+            l.hash = h;
         }
         f.h->key = key;
         return true;
@@ -581,62 +631,69 @@ private:
 
     // Settles the cell and all that follows from it. False on a contradiction.
     bool settle(const Frame& f, int row, int col, std::int8_t val) {
-        const std::uint64_t x = static_cast<std::uint64_t>(UNKNOWN ^ val);
-        f.s[0].k[row * KW + (col >> 5)] ^= x << (2 * (col & 31));
-        f.s[1].k[col * KW + (row >> 5)] ^= x << (2 * (row & 31));
+        Line &r = f.line[0][row], &c = f.line[1][col];
+        r.hash = _mm_xor_si128(r.hash, cell_[col][val]);
+        c.hash = _mm_xor_si128(c.hash, cell_[row][val]);
+        const int i = along_ == 0 ? row : col, p = along_ == 0 ? col : row, w = LW == 1 ? 0 : p >> 6;
+        f.open[w * lines_ + i] ^= 1ULL << (p & 63);
+        f.full[w * lines_ + i] |= static_cast<std::uint64_t>(val) << (p & 63);
         Set dirty[2];
         dirty[0].add(row);
         dirty[1].add(col);
         // The row's own cells leave this column as it is.
-        table_.prefetch(hash(1, col, f.s[1].k + col * KW));
+        table_.prefetch(c.hash);
+        return along_ == 0 ? close<0>(f, dirty) : close<1>(f, dirty);
+    }
+    template <int ALONG>
+    bool close(const Frame& f, Set* dirty) {
         do {
             if (dirty[0].any()) {
                 const Set d = dirty[0];
                 dirty[0] = Set{};
-                if (!drain(f, 0, d, dirty[1])) return false;
+                if (!drain<ALONG == 0>(f, 0, d, dirty[1])) return false;
             }
             if (dirty[1].any()) {
                 const Set d = dirty[1];
                 dirty[1] = Set{};
-                if (!drain(f, 1, d, dirty[0])) return false;
+                if (!drain<ALONG == 1>(f, 1, d, dirty[0])) return false;
             }
         } while (dirty[0].any());
         return true;
     }
 
-    // Splits `left` off its first independent region: the rows joined to its
-    // first row by unknown cells, and their columns.
-    static Region component(const std::uint64_t* rk, Set& left) {
+    Set open_cells(const Frame& f, int i) const {
+        Set c;
+        for (int w = 0; w < LW; ++w) c.w[w] = f.open[w * lines_ + i];
+        return c;
+    }
+
+    // Splits off `left`, lines the sweep goes along, their first independent
+    // region: those joined to the first of them by unknown cells, and the
+    // lines crossing them there.
+    Region component(const Frame& f, Set& left) const {
         Region c{};
-        std::uint64_t cols[KW];
-        const int r0 = left.first();
-        left.w[LW == 1 ? 0 : r0 >> 6] &= ~(1ULL << (r0 & 63));
-        c.rows.add(r0);
-        for (int w = 0; w < KW; ++w) cols[w] = rk[r0 * KW + w] & kUnknownBits;
+        Set &own = c.lines[along_], &cross = c.lines[1 - along_];
+        const int first = left.first();
+        own.add(first);
+        left = left ^ own;
+        cross = open_cells(f, first);
         for (bool grew = true; grew;) {
             grew = false;
             for (int b = 0; b < LW; ++b) {
                 for (std::uint64_t m = left.w[b]; m != 0; m &= m - 1) {
-                    const int r = 64 * b + __builtin_ctzll(m);
-                    std::uint64_t joined = 0;
-                    for (int w = 0; w < KW; ++w) joined |= rk[r * KW + w] & cols[w];
-                    if (joined == 0) continue;
-                    for (int w = 0; w < KW; ++w) cols[w] |= rk[r * KW + w] & kUnknownBits;
-                    left.w[b] &= ~(1ULL << (r & 63));
-                    c.rows.add(r);
+                    const int i = 64 * b + __builtin_ctzll(m);
+                    const Set open = open_cells(f, i);
+                    if (!(open & cross).any()) continue;
+                    cross = cross | open;
+                    left.w[b] &= ~(1ULL << (i & 63));
+                    own.add(i);
                     grew = true;
                 }
             }
         }
-        for (int w = 0; w < KW; ++w) c.cols.w[LW == 1 ? 0 : w >> 1] |= _pext_u64(cols[w], kUnknownBits) << (32 * (w & 1));
         return c;
     }
 
-    static Set within(const Set& a, const Set& b) {
-        Set c;
-        for (int i = 0; i < LW; ++i) c.w[i] = a.w[i] & b.w[i];
-        return c;
-    }
     // A subtree done at branch depth `depth`.
     static void explored(int depth) { g_explored_mass += g_half_pow[static_cast<std::size_t>(depth)] * g_mass_scale; }
 
@@ -649,7 +706,7 @@ private:
     // medium/18297 takes 6% more cycles.
     bool node(int at, int spare, int free, const Region& rg) {
         Frame f = frame(at), g = frame(spare);
-        Set left = within(f.h->live[0], rg.rows);
+        Set left = f.h->live[along_] & rg.lines[along_];
         if (!left.any()) {
             if (rg.whole) st_.solution_found();
             st_.result = 1;
@@ -661,7 +718,7 @@ private:
         const std::size_t path_at_entry = st_.path_len, marks_at_entry = marks_.size();
         const bool latched = st_.skip_probing;
         Set rest = left;
-        const Region first = component(f.s[0].k, rest);
+        const Region first = component(f, rest);
         ++st_.state_lookups;
         if (const u128* hit = st_.state_cache.find(key)) {
             ++st_.state_hits;
@@ -682,16 +739,8 @@ private:
                     st_.race_abort = true;
                     return false;
                 }
-                int row, col;
-                const int dir = st_.sweep_dir;
-                if (dir < 2) {
-                    row = dir == 0 ? left.first() : left.last();
-                    col = first_unknown(f.s[0].k + row * KW);
-                } else {
-                    const Set cols = within(f.h->live[1], rg.cols);
-                    col = dir == 2 ? cols.first() : cols.last();
-                    row = first_unknown(f.s[1].k + col * KW);
-                }
+                const int line = st_.sweep_dir & 1 ? left.last() : left.first(), cell = open_cells(f, line).first();
+                const int row = along_ == 0 ? line : cell, col = along_ == 0 ? cell : line;
                 if (g_debug_stats) ++g_stat_nodes;
                 if ((++st_.branch_nodes & 0xFFFF) == 0 && g_progress_interval > 0.0) maybe_print_progress();
                 // Both values are settled before either is searched, the second
@@ -717,7 +766,7 @@ private:
                     std::swap(f, g);
                     std::swap(at, spare);
                 }
-                left = within(f.h->live[0], rg.rows);
+                left = f.h->live[along_] & rg.lines[along_];
                 if (!left.any()) {
                     if (rg.whole) st_.solution_found();
                     explored(st_.branch_depth);
@@ -777,7 +826,7 @@ private:
         const Frame f = frame(at);
         ++st_.regions_split;
         std::vector<Region> parts{first};
-        while (rest.any()) parts.push_back(component(f.s[0].k, rest));
+        while (rest.any()) parts.push_back(component(f, rest));
         const double mass = g_explored_mass, scale = g_mass_scale;
         g_mass_scale = scale / static_cast<double>(parts.size());
         total = 1;
@@ -803,18 +852,12 @@ private:
     }
     void prefetch_state(const Frame& f, const Region& rg) const { st_.state_cache.prefetch(state_key(f, rg)); }
 
-    static int first_unknown(const std::uint64_t* k) {
-        int w = 0;
-        while ((k[w] & kUnknownBits) == 0) ++w;
-        return 32 * w + (__builtin_ctzll(k[w] & kUnknownBits) >> 1);
-    }
-
     // What a region's lines add to the key.
     static __m128i region_key(const Frame& f, const Region& rg) {
         __m128i sum = _mm_setzero_si128();
         for (int s = 0; s < 2; ++s)
             for (int b = 0; b < LW; ++b)
-                for (std::uint64_t m = (s == 0 ? rg.rows : rg.cols).w[b]; m != 0; m &= m - 1) sum = _mm_add_epi64(sum, f.s[s].con[64 * b + __builtin_ctzll(m)]);
+                for (std::uint64_t m = rg.lines[s].w[b]; m != 0; m &= m - 1) sum = _mm_add_epi64(sum, f.line[s][64 * b + __builtin_ctzll(m)].con);
         return sum;
     }
 
@@ -825,6 +868,9 @@ private:
     const std::vector<const LineSpec*>* specs_[2];
     int n_[2], lo_[2] = {}, hi_[2] = {};
     __m128i tag_[2][kMaxFastCells], seed_[2][kMaxFastCells];
+    alignas(64) __m128i cell_[kMaxFastCells][2];  // by position and value
+    int lines_ = 0, along_ = 0;  // along_: the sweep goes along rows (0) or columns (1)
+    LineCells<LW> root_cells_[2][kMaxFastCells];
     std::size_t off_[4] = {}, frame_bytes_ = 0, frames_ = 0;
     std::unique_ptr<unsigned char, void (*)(void*)> mem_{nullptr, std::free};
     Region root_{};
