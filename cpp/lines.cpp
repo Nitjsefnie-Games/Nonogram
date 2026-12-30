@@ -86,6 +86,7 @@ inline std::uint64_t unknown_bits32(std::uint64_t word) {
 
 LineSpec make_line_spec(const std::vector<int>& clue) {
     LineSpec spec;
+    spec.blocks = BlockSpec(clue);
     spec.states.push_back(EMPTY);
     for (int nr : clue) {
         for (int i = 0; i < nr; ++i) {
