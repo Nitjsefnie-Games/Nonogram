@@ -756,6 +756,9 @@ private:
     }
     // Settles what the lines asked for force and flags the lines crossing it.
     // False on a contradiction. ALONG: the sweep goes along the lines of side s.
+    // Not shipped, cycles level: taking first the lines with two or more new
+    // cells, as one with a single new cell never contradicts (medium/18297 -7%
+    // lookups), or first those in their key's first slot.
     template <bool ALONG>
     __attribute__((always_inline)) bool answer(Settle& x) {
         const Frame f = x.f;
@@ -898,6 +901,8 @@ private:
         return c;
     }
 
+    // The first line, then its first open cell. Not shipped: first the cells of
+    // the line that last had a dead value (lookups: medium/18297 +7%, hard/3867 level).
     static int first_line(int dir, const Set& lines) { return dir & 1 ? lines.last() : lines.first(); }
 
     // Splits off `left`, lines the sweep goes along, their first independent
