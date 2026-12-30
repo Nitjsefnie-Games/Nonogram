@@ -332,6 +332,14 @@ constexpr int kSmallNoProbe = 47;
 // line, 1.1x (easy_large/12534) to 2.3x (medium/38332) the nodes.
 constexpr int kSweepBelow = 250;
 constexpr int kSweepRace = 2000;
+// A search's regions are much alike, and an estimate is often off by twice:
+// the direction that won the last estimated race sweeps the next region too
+// unless another is thought to take less than 1 / kSweepLoyal of its nodes.
+// Instructions over 8 to 10 sampling seeds: hard/3867 20.2G to 18.6G,
+// hard/23210 3.2G to 2.6G, easy_large/7382 3.2G to 3.0G, nine others level.
+// Not shipped: 4 (easy_large/7382 6% more than at 2); dividing its estimate
+// (hard/3867 22.8G); weighting all four by their past estimates (20.1G).
+constexpr double kSweepLoyal = 2.0;
 constexpr double kSweepSlack = 3.0;
 constexpr double kSweepDoubt = 1.5;  // 1: hard/23210 takes 1.4 times the instructions
 constexpr double kSweepHopeless = 8.0;  // an estimate stops at this many times the least so far
@@ -1466,6 +1474,7 @@ struct SolveState {
     int sweep_dir = -1;
     std::shared_ptr<SweeperBase> sweeper;  // made at the first sweep, on lines the state cache takes
     int sweep_pref = 0;             // the direction that won last
+    int sweep_won = -1;             // the direction that won the last race that took estimates
     std::uint64_t race_limit = ~0ULL;  // branch_nodes past which a sweep on trial gives up
     bool race_abort = false;
     bool on_trial = false;           // in the sweep of a region past kSweepBelow
@@ -2788,6 +2797,7 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
     // ends there: the sweep is finished, stopped or not wanted any more.
     bool result = true;
     double gain = 0;  // the share of the region it explored
+    bool estimated = false;
     const auto ends = [&](int dir, double budget) {
         const std::uint64_t left = stop_at - std::min(stop_at, state.branch_nodes);
         state.race_limit = budget < static_cast<double>(left) ? state.branch_nodes + static_cast<std::uint64_t>(budget) : stop_at;
@@ -2797,6 +2807,7 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
         state.race_limit = ~0ULL;
         if (done) {
             state.sweep_pref = dir;
+            if (estimated) state.sweep_won = dir;
             state.trials_won += trial;
             return true;
         }
@@ -2835,6 +2846,7 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
     double cost[4];  // the nodes each direction is thought to take
     if (!over) {
         ++g_stat_race_ran;
+        estimated = true;
         double least = trial ? static_cast<double>(stop_at - std::min(stop_at, state.branch_nodes)) / kSweepHopeless : HUGE_VAL;
         for (int i = 0; i < 4 && !over; ++i) {
             const int dir = state.sweep_pref ^ i;
@@ -2847,9 +2859,12 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
             least = std::min(least, cost[dir]);
         }
     }
+    const auto too_long = [&](int dir) { return trial && static_cast<double>(state.branch_nodes) + cost[dir] > static_cast<double>(stop_at); };
+    const int won = state.sweep_won;
     while (!over) {
-        const int dir = static_cast<int>(std::min_element(cost, cost + 4) - cost);
-        if (trial && static_cast<double>(state.branch_nodes) + cost[dir] > static_cast<double>(stop_at)) {
+        int dir = static_cast<int>(std::min_element(cost, cost + 4) - cost);
+        if (won >= 0 && cost[won] < kSweepLoyal * cost[dir] && !too_long(won)) dir = won;
+        if (too_long(dir)) {
             given_up = true;
             break;
         }

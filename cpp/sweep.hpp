@@ -186,7 +186,7 @@ public:
     // meets). A state that the table holds costs its node only.
     double estimate(int dir, double enough) override {
         start(dir);
-        salt_ = st_.branch_nodes * 0xD6E8FEB86659FD93ULL;
+        salt_ = static_cast<std::uint64_t>(_mm_cvtsi128_si64(frame(0).h->key)) * 0xD6E8FEB86659FD93ULL;
         const auto put = [&](unsigned char* m, const Region& rg, double weight, int parent) {
             const Frame f = frame_at(m);
             Set left = f.h->live[along_] & rg.lines[along_];
