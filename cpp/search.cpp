@@ -28,6 +28,7 @@
 #include <functional>
 #include <list>
 #include <map>
+#include <memory>
 #include <new>
 #include <random>
 #include <string>
@@ -962,10 +963,8 @@ std::vector<std::uint64_t> g_line_memo_arena;
 // of shifting, so its loop holds no shift count.
 std::vector<std::uint64_t> g_cross_xor;
 
-void init_digit_masks();  // the state-key builder's digit-mask table, below
 // Each line's tag (its spec id, columns flagged) and the tag's hash multiply.
 void set_line_tags(const std::vector<const LineSpec*>& mapped_rows, const std::vector<const LineSpec*>& mapped_cols) {
-    init_digit_masks();
     g_row_tag.resize(mapped_rows.size());
     for (std::size_t i = 0; i < mapped_rows.size(); ++i)
         g_row_tag[i] = FastLineCache::tag_mul(static_cast<std::uint16_t>(mapped_rows[i]->id * 2));
@@ -1375,31 +1374,6 @@ inline StateTable::Key line_seed(std::uint64_t tag) {
                            wy::mix(0x13198A2E03707344ULL ^ tag, 0x8EBC6AF09C88C6E3ULL)};
 }
 
-// What residual_key last computed for a line, so the next computation
-// resumes the sweeps instead of restarting them: descending the tree,
-// the known prefix and suffix only grow, so the previous state sets are
-// the prefixes of the new sweeps whenever the cells they covered are
-// unchanged (checked on the packed key words). A revert shrinks them and
-// the sweeps restart from the ends.
-// Measured and not shipped (2026-09-25, 150k nodes): resuming a restart
-// from the line solver's own sweep memo where its key agrees on the
-// prefix or suffix removed 18% of the swept cells on hard/30532 but the
-// two checks per call cost the same (+0.04%; easy_medium/12130 +0.8%);
-// carrying this memo on the key undo trail so the sibling resumes from
-// the parent's state removed every restart (467k -> 92 full forward
-// sweeps on 30532, cells swept -21%; hard/3867 -72%) but the 112-byte
-// copy per entry cost what the restarts did (30532 +0.05%, 3867 -0.4%,
-// 12130 +2.0%), and keeping the memo in the trail entry itself (no copy,
-// the line's current memo an index) cost more still (30532 +0.8%): the
-// builder's frame and the resume's copies outweigh sweeps that average
-// two to fifteen cells per call.
-struct ResidualMemo {
-    std::uint32_t fu = 0, lu = 0;  // prefix length; one past the last unknown
-    std::uint64_t key[kMaxFastCells / 32] = {};
-    std::uint64_t fwd[4] = {}, bwd[4] = {};
-    bool valid = false;
-};
-
 // ---------------------------------------------------------------------------
 // SolveState — mirrors picture.py SolveState (without print_state).
 // ---------------------------------------------------------------------------
@@ -1471,7 +1445,6 @@ struct SolveState {
     // every branch node.
     std::vector<StateTable::Key> row_hash, col_hash;
     std::vector<StateTable::Key> row_seed, col_seed;  // line_seed per row / column
-    std::vector<ResidualMemo> row_memo, col_memo;     // residual_key's resume state per line
     StateTable::Key grid_key{0, 0};
     // The current region's key: the grid key restricted to the region's
     // rows and to the columns that had unknowns in them at the split
@@ -1677,35 +1650,9 @@ inline const std::int8_t* line_cells(int index, bool is_col, const Picture& pic,
 // keyed on the two state sets and the digits between them, it still was
 // when the filled cells lay between unknown ones (hard/30532: 53,601 branch
 // nodes against 89.5 million, 0.9 s against 183 s).
-// Mask of the digits of cells >= p in key word w, for p in [0, kMaxFastCells]
-// (the digits of cells < p are its complement): a table, one row of
-// kMaxFastCells / 32 words per p, so that a mask is a load rather than the
-// two bounds tests and a shift per word that the builder ran for the memo's
-// prefix and suffix and for the middle's two ends (hard/30532: 43 million
-// instructions of the two-word middle mask alone, 1.4%; the branches on
-// fu and lu against each word's bounds went both ways).
-constexpr int kDigitWords = kMaxFastCells / 32;
-alignas(64) std::uint64_t g_digits_from[(kMaxFastCells + 1) * kDigitWords];
-void init_digit_masks() {
-    for (int p = 0; p <= kMaxFastCells; ++p) {
-        for (int w = 0; w < kDigitWords; ++w) {
-            const int lo = 32 * w;
-            std::uint64_t m;
-            if (p <= lo) m = ~0ULL;
-            else if (p >= lo + 32) m = 0;
-            else m = ~0ULL << (2 * (p - lo));
-            g_digits_from[static_cast<std::size_t>(p) * kDigitWords + w] = m;
-        }
-    }
-}
-inline const std::uint64_t* digits_from(std::size_t p) { return g_digits_from + p * kDigitWords; }
-
-// fwd holds the forward state set after cells [0, fwd_from) on entry and
-// after [0, fu) on exit; bwd the backward set before cells [bwd_from, n)
-// on entry and before [lu, n) on exit. Cell i is cells[i * stride]: a
-// column is read in place (stride W) rather than gathered, since the
-// resumed sweeps touch a few cells of it while the gather copied every
-// cell (hard/3867: 154 million instructions in line_cells, 2.6%).
+// The forward state set after the known cells [0, fu) and the backward set
+// before the known cells [lu, n). Cell i is cells[i * stride]: a column is
+// read in place (stride W).
 // Pinned inline: the three instantiations are called from one place each
 // (the width dispatch in residual_key), and the compiler's own choice flips
 // with unrelated edits -- one build had residual_sweeps<1> out of line, at
@@ -1714,7 +1661,7 @@ template <int NW>
 __attribute__((always_inline))
 inline void residual_sweeps(const LineSpec& spec, const std::int8_t* cells, std::size_t stride, std::size_t n,
                             std::size_t fu, std::size_t lu,
-                            std::uint64_t* fwd, std::uint64_t* bwd, std::size_t fwd_from, std::size_t bwd_from) {
+                            std::uint64_t* fwd, std::uint64_t* bwd) {
     // Per-cell-value mask tables, as in the line solver: the sweeps are
     // then branch-free on the (data-dependent) cell values.
     //   forward:  next = (cur & stay[v]) | ((cur << 1) & step[v])
@@ -1736,8 +1683,8 @@ inline void residual_sweeps(const LineSpec& spec, const std::int8_t* cells, std:
         const std::uint64_t* p0 = spec.pair[0];
         const std::uint64_t* p1 = spec.pair[1];
         const std::uint64_t* p2 = spec.pair[2];
-        std::uint64_t c = fwd_from == 0 ? 1 : fwd[0];
-        std::size_t i = fwd_from;
+        std::uint64_t c = 1;
+        std::size_t i = 0;
         for (; i + 2 <= fu; i += 2) {
             const unsigned ix = 2u * static_cast<unsigned>(cells[i * stride]) + static_cast<unsigned>(cells[(i + 1) * stride]);
             c = (c & p0[ix]) | ((c << 1) & p1[ix]) | ((c << 2) & p2[ix]);
@@ -1747,14 +1694,9 @@ inline void residual_sweeps(const LineSpec& spec, const std::int8_t* cells, std:
             c = (c & stay[v][0]) | ((c << 1) & step[v][0]);
         }
         fwd[0] = c;
-        std::uint64_t b;
-        if (bwd_from == n) {
-            b = 1ULL << (spec.len_states - 1);
-            if (spec.len_states >= 2) b |= 1ULL << (spec.len_states - 2);
-        } else {
-            b = bwd[0];
-        }
-        std::size_t j = bwd_from;
+        std::uint64_t b = 1ULL << (spec.len_states - 1);
+        if (spec.len_states >= 2) b |= 1ULL << (spec.len_states - 2);
+        std::size_t j = n;
         for (; j >= lu + 2; j -= 2) {
             const unsigned ix = 2u * static_cast<unsigned>(cells[(j - 2) * stride]) + static_cast<unsigned>(cells[(j - 1) * stride]);
             b = (b & p0[ix]) | ((b & p1[ix]) >> 1) | ((b & p2[ix]) >> 2);
@@ -1766,11 +1708,9 @@ inline void residual_sweeps(const LineSpec& spec, const std::int8_t* cells, std:
         bwd[0] = b;
         return;
     }
-    if (fwd_from == 0) {
-        for (int w = 0; w < NW; ++w) fwd[w] = 0;
-        fwd[0] = 1;
-    }
-    for (std::size_t i = fwd_from; i < fu; ++i) {
+    for (int w = 0; w < NW; ++w) fwd[w] = 0;
+    fwd[0] = 1;
+    for (std::size_t i = 0; i < fu; ++i) {
         const int v = cells[i * stride];
         std::uint64_t carry = 0;
         for (int w = 0; w < NW; ++w) {
@@ -1780,12 +1720,10 @@ inline void residual_sweeps(const LineSpec& spec, const std::int8_t* cells, std:
             fwd[w] = (cur & stay[v][w]) | (sh & step[v][w]);
         }
     }
-    if (bwd_from == n) {
-        for (int w = 0; w < NW; ++w) bwd[w] = 0;
-        bwd[(spec.len_states - 1) / 64] |= 1ULL << ((spec.len_states - 1) % 64);
-        if (spec.len_states >= 2) bwd[(spec.len_states - 2) / 64] |= 1ULL << ((spec.len_states - 2) % 64);
-    }
-    for (std::size_t i = bwd_from; i > lu; ) {
+    for (int w = 0; w < NW; ++w) bwd[w] = 0;
+    bwd[(spec.len_states - 1) / 64] |= 1ULL << ((spec.len_states - 1) % 64);
+    if (spec.len_states >= 2) bwd[(spec.len_states - 2) / 64] |= 1ULL << ((spec.len_states - 2) % 64);
+    for (std::size_t i = n; i > lu; ) {
         const int v = cells[--i * stride];
         std::uint64_t carry = 0;
         for (int w = NW - 1; w >= 0; --w) {
@@ -1869,8 +1807,8 @@ inline __m128i language_hash(const LineSpec& spec, const std::int8_t* cells, std
 // the compiler picks flips with the instantiation's size.
 template <int KW>
 __attribute__((noinline))
-StateTable::Key residual_key_t(StateTable::Key seed, const LineSpec& spec, const std::int8_t* cells, std::size_t stride,
-                                      std::size_t n, const std::uint64_t* words, ResidualMemo& memo) {
+StateTable::Key residual_key_miss(StateTable::Key seed, const LineSpec& spec, const std::int8_t* cells, std::size_t stride,
+                                      std::size_t n, const std::uint64_t* words) {
     constexpr int kw = KW;
     // First and last unknown cell from the packed key.
     std::size_t fu = 0, lu = 0;
@@ -1883,32 +1821,11 @@ StateTable::Key residual_key_t(StateTable::Key seed, const LineSpec& spec, const
         if (m) { lu = 32 * static_cast<std::size_t>(w) + (63 - static_cast<std::size_t>(__builtin_clzll(m))) / 2; break; }
     }
     const std::size_t lu1 = lu + 1;
-    // Resume the sweeps from the memo where the cells it covered are unchanged.
-    std::size_t fwd_from = 0, bwd_from = n;
-    std::uint64_t* fwd = memo.fwd;
-    std::uint64_t* bwd = memo.bwd;
-    if (memo.valid) {
-        if (memo.fu <= fu) {
-            std::uint64_t diff = 0;
-            const std::uint64_t* from = digits_from(memo.fu);
-            for (int w = 0; w < kw; ++w) diff |= (words[w] ^ memo.key[w]) & ~from[w];
-            if (diff == 0) fwd_from = memo.fu;
-        }
-        if (memo.lu >= lu1) {
-            std::uint64_t diff = 0;
-            const std::uint64_t* from = digits_from(memo.lu);
-            for (int w = 0; w < kw; ++w) diff |= (words[w] ^ memo.key[w]) & from[w];
-            if (diff == 0) bwd_from = memo.lu;
-        }
-    }
+    std::uint64_t fwd[4], bwd[4];
     const int nw = static_cast<int>(spec.n_words);
-    if (nw == 1) residual_sweeps<1>(spec, cells, stride, n, fu, lu1, fwd, bwd, fwd_from, bwd_from);
-    else if (nw == 2) residual_sweeps<2>(spec, cells, stride, n, fu, lu1, fwd, bwd, fwd_from, bwd_from);
-    else residual_sweeps<3>(spec, cells, stride, n, fu, lu1, fwd, bwd, fwd_from, bwd_from);
-    memo.fu = static_cast<std::uint32_t>(fu);
-    memo.lu = static_cast<std::uint32_t>(lu1);
-    for (int w = 0; w < kw; ++w) memo.key[w] = words[w];
-    memo.valid = true;
+    if (nw == 1) residual_sweeps<1>(spec, cells, stride, n, fu, lu1, fwd, bwd);
+    else if (nw == 2) residual_sweeps<2>(spec, cells, stride, n, fu, lu1, fwd, bwd);
+    else residual_sweeps<3>(spec, cells, stride, n, fu, lu1, fwd, bwd);
     const __m128i sd = _mm_set_epi64x(static_cast<long long>(seed.b), static_cast<long long>(seed.a));
     __m128i x;
     if (nw == 1) x = language_hash<1>(spec, cells, stride, fu, lu, fwd, bwd);
@@ -1924,13 +1841,47 @@ StateTable::Key residual_key_t(StateTable::Key seed, const LineSpec& spec, const
     return StateTable::Key{static_cast<std::uint64_t>(_mm_cvtsi128_si64(x)), static_cast<std::uint64_t>(_mm_extract_epi64(x, 1))};
 }
 
+// Memo of residual_key_miss by line and content, direct-mapped: a sweep meets
+// the same line contents over and over, and building a key takes some 300
+// instructions (it was 57% of medium/38332's and 23% of hard/3867's). A slot
+// is the line's KW key words, its seed's first word (0: empty) and the key.
+// Resuming the builder's sweeps from the line's previous key was dropped with
+// it: +-0.3% once most calls stop here.
+constexpr int kKeyMemoBits = 14;
+struct FreeDeleter { void operator()(std::uint64_t* p) const { std::free(p); } };
+std::unique_ptr<std::uint64_t[], FreeDeleter> g_key_memo;
+std::uint64_t g_stat_key_memo_misses = 0;
+inline void reset_key_memo(int kw) {
+    // calloc: its pages are zero without being touched, and a small puzzle uses few.
+    g_key_memo.reset(static_cast<std::uint64_t*>(std::calloc(std::size_t{1} << kKeyMemoBits, 8 * static_cast<std::size_t>(kw + 3))));
+    if (!g_key_memo) throw std::bad_alloc();
+}
+
+template <int KW>
+inline StateTable::Key residual_key_t(StateTable::Key seed, const LineSpec& spec, const std::int8_t* cells, std::size_t stride,
+                                      std::size_t n, const std::uint64_t* words) {
+    std::uint64_t h = seed.a;
+    for (int w = 0; w < KW; ++w) h = _mm_crc32_u64(h, words[w]) ^ (h << 32);
+    std::uint64_t* const slot = g_key_memo.get() + ((h * 0x9E3779B97F4A7C15ULL) >> (64 - kKeyMemoBits)) * (KW + 3);
+    std::uint64_t diff = slot[KW] ^ seed.a;
+    for (int w = 0; w < KW; ++w) diff |= slot[w] ^ words[w];
+    if (diff == 0) return StateTable::Key{slot[KW + 1], slot[KW + 2]};
+    if (g_debug_stats) ++g_stat_key_memo_misses;
+    const StateTable::Key k = residual_key_miss<KW>(seed, spec, cells, stride, n, words);
+    for (int w = 0; w < KW; ++w) slot[w] = words[w];
+    slot[KW] = seed.a;
+    slot[KW + 1] = k.a;
+    slot[KW + 2] = k.b;
+    return k;
+}
+
 inline StateTable::Key residual_key(StateTable::Key seed, const LineSpec& spec, const std::int8_t* cells, std::size_t stride,
-                                    std::size_t n, const std::uint64_t* words, int kw, ResidualMemo& memo) {
+                                    std::size_t n, const std::uint64_t* words, int kw) {
     switch (kw) {
-        case 1: return residual_key_t<1>(seed, spec, cells, stride, n, words, memo);
-        case 2: return residual_key_t<2>(seed, spec, cells, stride, n, words, memo);
-        case 3: return residual_key_t<3>(seed, spec, cells, stride, n, words, memo);
-        default: return residual_key_t<4>(seed, spec, cells, stride, n, words, memo);
+        case 1: return residual_key_t<1>(seed, spec, cells, stride, n, words);
+        case 2: return residual_key_t<2>(seed, spec, cells, stride, n, words);
+        case 3: return residual_key_t<3>(seed, spec, cells, stride, n, words);
+        default: return residual_key_t<4>(seed, spec, cells, stride, n, words);
     }
 }
 
@@ -2932,7 +2883,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
             state.key_undo.push_back(SolveState::KeyUndo{r, old});
             rh[r] = uir[r] > 0 ? residual_key(state.row_seed[static_cast<std::size_t>(r)], *mapped_rows[static_cast<std::size_t>(r)],
                                               px + static_cast<std::size_t>(r) * W, 1, static_cast<std::size_t>(W),
-                                              rk + static_cast<std::size_t>(r) * kw, kw, state.row_memo[static_cast<std::size_t>(r)])
+                                              rk + static_cast<std::size_t>(r) * kw, kw)
                                : StateTable::Key{0, 0};
             const std::uint64_t da = old.a ^ rh[r].a, db = rh[r].b - old.b;
             gk.a ^= da; gk.b += db;
@@ -2947,7 +2898,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
                 // The column read in place (stride W), not gathered.
                 ch[c] = residual_key(state.col_seed[static_cast<std::size_t>(c)], *mapped_cols[static_cast<std::size_t>(c)],
                                      px + static_cast<std::size_t>(c), static_cast<std::size_t>(W), static_cast<std::size_t>(H),
-                                     ck + static_cast<std::size_t>(c) * kw, kw, state.col_memo[static_cast<std::size_t>(c)]);
+                                     ck + static_cast<std::size_t>(c) * kw, kw);
             } else {
                 ch[c] = StateTable::Key{0, 0};
             }
@@ -3994,8 +3945,7 @@ void solve(const std::vector<std::vector<int>>& rows,
         state.state_cache.init(state_budget);
         state.row_seed.resize(static_cast<std::size_t>(H));
         state.col_seed.resize(static_cast<std::size_t>(W));
-        state.row_memo.assign(static_cast<std::size_t>(H), ResidualMemo{});
-        state.col_memo.assign(static_cast<std::size_t>(W), ResidualMemo{});
+        reset_key_memo(pic.key_words);
         for (int r = 0; r < H; ++r) state.row_seed[static_cast<std::size_t>(r)] = line_seed(static_cast<std::uint64_t>(r) | (1ULL << 40));
         for (int c = 0; c < W; ++c) state.col_seed[static_cast<std::size_t>(c)] = line_seed(static_cast<std::uint64_t>(c) | (1ULL << 41));
         state.grid_key = StateTable::Key{0, 0};
@@ -4036,7 +3986,8 @@ void solve(const std::vector<std::vector<int>>& rows,
         *out_count = s;
     }
     if (g_debug_stats && count_mode)
-        std::fprintf(stderr, "cache-stats: sweep roots=%llu raced=%llu region splits=%llu region searches=%llu\n",
+        std::fprintf(stderr, "cache-stats: key-memo misses=%llu sweep roots=%llu raced=%llu region splits=%llu region searches=%llu\n",
+                     static_cast<unsigned long long>(g_stat_key_memo_misses),
                      static_cast<unsigned long long>(g_stat_race_roots), static_cast<unsigned long long>(g_stat_race_ran), static_cast<unsigned long long>(state.regions_split), static_cast<unsigned long long>(state.region_calls));
     if (g_debug_stats && state.use_state_cache)
     {
