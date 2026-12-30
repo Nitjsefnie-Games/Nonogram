@@ -1232,8 +1232,9 @@ public:
     static constexpr int kWindow = 8;
     static constexpr std::uint64_t kWorkMask = 0xFFULL << 56;
 
-    // Starts at kMinSlots and doubles at half load up to the budget, so a
-    // puzzle with a few hundred nodes never touches (or zeroes) the budget.
+    // Starts at kMinSlots and grows when three quarters full up to the budget,
+    // so a puzzle with a few hundred nodes never touches (or zeroes) the
+    // budget. Growing when half full, medium/38332 took 6% more cycles.
     void init(std::size_t budget_bytes) {
         std::size_t want = std::max<std::size_t>(budget_bytes / sizeof(Slot), kMinSlots);
         max_slots_ = kMinSlots;
@@ -1282,7 +1283,7 @@ public:
 
     // Returns true when an occupied slot was overwritten.
     bool insert(Key k, u128 count, std::uint64_t work_nodes) {
-        if ((count_ + 1) * 2 > nslots_ && nslots_ < max_slots_) grow();
+        if ((count_ + 1) * 4 > nslots_ * 3 && nslots_ < max_slots_) grow();
         return place(k.a, k.b | (static_cast<std::uint64_t>(encode_work(work_nodes)) << 56), count);
     }
     // The work byte is log2 of the node count with two fraction bits
