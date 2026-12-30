@@ -32,6 +32,9 @@ struct alignas(KW <= 2 ? 32 : 64) ProbeLine {
 // from memory. A quarter to half full and up to 512 MB large, hard/3867 took
 // 15% more cycles, medium/18297 15% and easy_large/27174 16% for 8% fewer
 // instructions at most; 16 and 32 MB are up to 7% slower than 64.
+// Not shipped: a key's two slots in one cache line of keys and hashes, the
+// cells they settle in another (hard/3867 +25% cycles, and +73% with those
+// fetched only once asked for).
 template <class Line>
 class SweepLineTable {
 public:
@@ -290,6 +293,8 @@ public:
         open(next_row, next_col, opened_);
         opened_row_ = next_row;
         opened_col_ = next_col;
+        prefetch_fixpoint(fixpoint(next_row, next_col, FULL));
+        prefetch_fixpoint(fixpoint(next_row, next_col, EMPTY));
         const std::uint64_t noted = noted_[col >> 5][row] >> (2 * (col & 31));
         Fills f{known_, known_};
         // Turn by turn, as settle_both() does.
@@ -336,6 +341,12 @@ private:
         return 2 * (static_cast<std::size_t>(row) * static_cast<std::size_t>(n_[1]) + static_cast<std::size_t>(col)) + static_cast<std::size_t>(val);
     }
     bool holds(const Fixpoint& f) const { return f.depth <= depth_ && f.node != 0 && node_at_[static_cast<std::size_t>(f.depth)] == f.node; }
+
+    void prefetch_fixpoint(std::size_t i) const {
+        if (!holds(fixpoints_[i])) return;
+        const std::uint64_t* const k = kept_.get() + i * fixpoint_words_;
+        for (std::size_t w = 0; w < fixpoint_words_; w += 8) __builtin_prefetch(k + w);
+    }
 
     static std::uint64_t mask(int p, int val) { return (2ULL | static_cast<std::uint64_t>(val)) << (2 * (p & 31)); }
     void key(const Board& b, int s, int i, std::uint64_t* k) const {
@@ -574,6 +585,8 @@ private:
     // Region rg of the board at rest in frame a. A solved line is not looked
     // up again, so its hash is not read, but the lines crossing it take its cells.
     // Not shipped: `con` in arrays of its own, copied only once a settle has ended well (hard/3867 +4% cycles, others level).
+    // Not shipped: copying only the lines the last two settles changed once a
+    // value was dead (medium/18297 -1% cycles, hard/3867 level).
     void copy(const Frame& a, const Frame& b, const Region& rg) const {
         b.h->key = a.h->key;  // in the pieces it was written in, as copy_words()
         for (int s = 0; s < 2; ++s) b.h->live[s] = a.h->live[s];
