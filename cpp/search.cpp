@@ -1355,6 +1355,7 @@ struct SolveState {
     // completed subtrees. solutions / explored_mass is a running estimate
     // of the total count (exact fraction, uniform-density extrapolation).
     int branch_depth = 0;
+    bool grown = false;  // the node about to be entered is the last one again, with more cells settled
     // The path from the root to the node being searched: '0' / '1' for the
     // first / second branch value, 'a' + i for the i-th region of a split.
     // Two runs of the same tree (same policy) stopped at different times
@@ -2832,6 +2833,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
     const int* uir = trail.row_unknown.data();
     const int* uic = trail.col_unknown.data();
 
+    const bool grown = std::exchange(state.grown, false);
     state.result = 0;  // every early return below is a dead branch
     const char* region = state.region_row.empty() ? nullptr : state.region_row.data();
     int n_unknown = pic.unknown_count;
@@ -3543,7 +3545,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
         const bool engine = g_fast_mode && !g_memo_enabled && !g_debug_impl;
         if (engine) {
             if (!state.sweeper) make_sweeper(state, pic.key_words, mapped_rows, mapped_cols);
-            state.sweeper->load_probes(pic);
+            state.sweeper->load_probes(pic, state.branch_depth, grown);
         } else {
             bounds.reset(H, W);
         }
@@ -3614,7 +3616,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
                     return solve_real(mapped_rows, mapped_cols, pic, state, on_solution, trail);
                 }
                 // The board grew: earlier bounds no longer hold.
-                if (engine) state.sweeper->load_probes(pic);
+                if (engine) state.sweeper->load_probes(pic, state.branch_depth, true);
                 else bounds.invalidate();
                 committed = true;
                 continue;
@@ -3672,6 +3674,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
             // score the branch choice sees is fresh: the tree is identical,
             // with one restart per pass instead of one per forced cell
             // (9-Dom: 6.0M -> 4.0M probes for the same 5,340 nodes).
+            state.grown = true;
             return solve_real(mapped_rows, mapped_cols, pic, state, on_solution, trail);
         }
         if (!have_best) {
