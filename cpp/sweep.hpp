@@ -173,7 +173,7 @@ public:
 
     bool run() override {
         start(st_.sweep_dir);
-        copy(frame(0), frame(1));
+        copy(frame(0), frame(1), root_);
         return node(1, 2, 3, root_);
     }
 
@@ -196,7 +196,7 @@ public:
                 } else {
                     part.base = _mm_sub_epi64(f.h->key, region_key(f, part));
                     to = slot();
-                    copy(f, frame_at(to));
+                    copy(f, frame_at(to), part);
                 }
                 const int line = first_line(dir, f.h->live[along_] & part.lines[along_]);
                 layers_[(dir & 1 ? kMaxFastCells - 1 - line : line) * kMaxFastCells + open_cells(f, line).first()].push_back(Sample{state_key(f, part), weight, parent, to, part});
@@ -205,7 +205,7 @@ public:
             free_.push_back(m);
         };
         unsigned char* const root = slot();
-        copy(frame(0), frame_at(root));
+        copy(frame(0), frame_at(root), root_);
         lineage_.assign(1, Ancestor{-1, 1});
         put(root, root_, 1, 0);
         double total = 0;
@@ -225,7 +225,7 @@ public:
                 const int id = static_cast<int>(lineage_.size());
                 lineage_.push_back(Ancestor{s.parent, s.weight});
                 unsigned char* const other = slot();
-                copy(frame_at(s.frame), frame_at(other));
+                copy(frame_at(s.frame), frame_at(other), s.rg);
                 for (const int val : {FULL, EMPTY}) {
                     unsigned char* const to = val == FULL ? other : s.frame;
                     if (settle(frame_at(to), row, col, static_cast<std::int8_t>(val))) {
@@ -512,10 +512,15 @@ private:
         const std::size_t end = static_cast<std::size_t>(hi) * sizeof(T);
         for (std::size_t i = (static_cast<std::size_t>(lo) * sizeof(T)) & ~std::size_t{63}; i < end; i += 64) std::memcpy(b + i, a + i, 64);
     }
-    // Only the root's span of lines is ever read.
-    void copy(const Frame& a, const Frame& b) const {
+    // Region rg of the board at rest in frame a. A solved line is not looked
+    // up again, so its hash is not read, but the lines crossing it take its cells.
+    // Not shipped: `con` in arrays of its own, copied only once a settle has ended well (hard/3867 +4% cycles, others level).
+    void copy(const Frame& a, const Frame& b, const Region& rg) const {
         *b.h = *a.h;
-        for (int s = 0; s < 2; ++s) copy_lines(a.line[s], b.line[s], lo_[s], hi_[s]);
+        for (int s = 0; s < 2; ++s) {
+            const Set open = a.h->live[s] & rg.lines[s];
+            if (open.any()) copy_lines(a.line[s], b.line[s], open.first(), open.last() + 1);
+        }
         for (int w = 0; w < LW; ++w) {
             copy_lines(a.open + w * lines_, b.open + w * lines_, lo_[along_], hi_[along_]);
             copy_lines(a.full + w * lines_, b.full + w * lines_, lo_[along_], hi_[along_]);
@@ -879,7 +884,7 @@ private:
                 // Both values are settled before either is searched, the second
                 // in this node's frame: their entries of the state table,
                 // mostly in no cache, arrive meanwhile.
-                copy(f, g);
+                copy(f, g, rg);
                 const bool full = settle(g, row, col, FULL);
                 if (full) { update_key(g); prefetch_state(g, rg); }
                 const bool empty = settle(f, row, col, EMPTY);
@@ -955,9 +960,9 @@ private:
         const int i = along_ == 0 ? e.row : e.col, p = along_ == 0 ? e.col : e.row;
         if (i < 0 || !(f.h->live[along_] & rg.lines[along_]).has(i) || !open_cells(f, i).has(p)) return true;
         credit_ = std::max(credit_ - 1, -1);
-        copy(f, g);
+        copy(f, g, rg);
         if (settle(g, e.row, e.col, e.likely)) return true;
-        copy(f, g);
+        copy(f, g, rg);
         if (settle(g, e.row, e.col, e.likely ^ 1)) {
             update_key(g);
             last_end_.likely ^= 1;
