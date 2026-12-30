@@ -326,9 +326,10 @@ private:
         return comp;
     }
 
-    bool child(int d, const Region& rg, int row, int col, std::int8_t val) {
+    // A child's search, once its cell is settled in frame d.
+    bool child(int d, const Region& rg, bool consistent) {
         const Frame f = frame(d);
-        if (!settle(f, row, col, val)) {
+        if (!consistent) {
             st_.result = 0;
             return true;
         }
@@ -357,10 +358,7 @@ private:
             st_.result = 1;
             return true;
         }
-        alignas(16) std::uint64_t kv[2];
-        _mm_store_si128(reinterpret_cast<__m128i*>(kv), _mm_sub_epi64(f.h->key, rg.base));
-        const StateTable::Key key = StateTable::normalize(kv[0], kv[1]);
-        st_.state_cache.prefetch(key);
+        const StateTable::Key key = state_key(f, rg);
         const std::uint64_t nodes_at_entry = st_.branch_nodes;
 
         const std::uint64_t* const rk = f.s[0].k;
@@ -412,13 +410,21 @@ private:
         if ((++st_.branch_nodes & 0xFFFF) == 0 && g_progress_interval > 0.0) maybe_print_progress();
         const bool latched_here = st_.skip_probing;
         u128 total = 0;
+        // Both children are settled before either is searched, the second in
+        // this node's frame: their entries of the state table, mostly in no
+        // cache, arrive meanwhile.
+        const Frame g = frame(d + 1);
+        copy(f, g);
+        bool consistent[2];
+        consistent[0] = settle(g, row, col, FULL);
+        prefetch_state(g, rg);
+        consistent[1] = settle(f, row, col, EMPTY);
+        prefetch_state(f, rg);
         for (int branch = 0; branch < 2; ++branch) {
-            // The second child has the frame to itself.
-            if (branch == 0) copy(f, frame(d + 1));
             const double mass = g_explored_mass;
             ++st_.branch_depth;
             st_.path_push(branch == 0 ? '0' : '1');
-            if (!child(branch == 0 ? d + 1 : d, rg, row, col, branch == 0 ? FULL : EMPTY)) return false;
+            if (!child(branch == 0 ? d + 1 : d, rg, consistent[branch])) return false;
             st_.path_pop();
             --st_.branch_depth;
             total += st_.result;
@@ -438,6 +444,12 @@ private:
         }
         return true;
     }
+
+    static StateTable::Key state_key(const Frame& f, const Region& rg) {
+        const __m128i k = _mm_sub_epi64(f.h->key, rg.base);
+        return StateTable::normalize(static_cast<std::uint64_t>(_mm_cvtsi128_si64(k)), static_cast<std::uint64_t>(_mm_extract_epi64(k, 1)));
+    }
+    void prefetch_state(const Frame& f, const Region& rg) const { st_.state_cache.prefetch(state_key(f, rg)); }
 
     static int first_unknown(const std::uint64_t* k) {
         int w = 0;
