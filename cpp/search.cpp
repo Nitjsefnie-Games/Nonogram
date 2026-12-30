@@ -1215,6 +1215,7 @@ public:
     const T& operator[](std::size_t i) const { return data_[i]; }
     const T* begin() const { return data_; }
     const T* end() const { return data_ + n_; }
+    std::size_t size() const { return n_; }
 
 private:
     void release() { buf_.release(); data_ = nullptr; n_ = 0; }
@@ -1406,6 +1407,8 @@ inline StateTable::Key line_seed(std::uint64_t tag) {
 // SolveState — mirrors picture.py SolveState (without print_state).
 // ---------------------------------------------------------------------------
 
+class SweeperBase;
+
 struct SolveState {
 
     int probing_min_solutions;
@@ -1513,6 +1516,7 @@ struct SolveState {
     // The direction of the sweep this node is in (0 rows from the top, 1 from
     // the bottom, 2 columns from the left, 3 from the right), -1 outside one.
     int sweep_dir = -1;
+    std::shared_ptr<SweeperBase> sweeper;  // made at the first sweep, on lines the state cache takes
     int sweep_pref = 0;             // the direction that won last
     std::uint64_t race_limit = ~0ULL;  // branch_nodes past which a sweep on trial gives up
     bool race_abort = false;
@@ -1840,7 +1844,7 @@ inline __m128i language_hash(const LineSpec& spec, const std::int8_t* cells, std
 // the compiler picks flips with the instantiation's size.
 template <int KW>
 __attribute__((noinline))
-StateTable::Key residual_key_miss(StateTable::Key seed, const LineSpec& spec, const std::int8_t* cells, std::size_t stride,
+__m128i residual_key_miss(const LineSpec& spec, const std::int8_t* cells, std::size_t stride,
                                       std::size_t n, const std::uint64_t* words) {
     constexpr int kw = KW;
     // First and last unknown cell from the packed key.
@@ -1859,19 +1863,25 @@ StateTable::Key residual_key_miss(StateTable::Key seed, const LineSpec& spec, co
     if (nw == 1) residual_sweeps<1>(spec, cells, stride, n, fu, lu1, fwd, bwd);
     else if (nw == 2) residual_sweeps<2>(spec, cells, stride, n, fu, lu1, fwd, bwd);
     else residual_sweeps<3>(spec, cells, stride, n, fu, lu1, fwd, bwd);
-    const __m128i sd = _mm_set_epi64x(static_cast<long long>(seed.b), static_cast<long long>(seed.a));
+    const __m128i sd = _mm_set_epi64x(0x3F84D5B5B5470917LL, static_cast<long long>(0x9216D5D98979FB1BULL));
     __m128i x;
     if (nw == 1) x = language_hash<1>(spec, cells, stride, fu, lu, fwd, bwd);
     else if (nw == 2) x = language_hash<2>(spec, cells, stride, fu, lu, fwd, bwd);
     else x = language_hash<3>(spec, cells, stride, fu, lu, fwd, bwd);
-    // Which cells the unknowns are, and which line this is.
+    // Which cells the unknowns are.
     x = _mm_xor_si128(x, sd);
     for (int w = 0; w < kw; w += 2) {
         const std::uint64_t v0 = words[w] & kUnknownBits, v1 = w + 1 < kw ? words[w + 1] & kUnknownBits : 0;
         x = _mm_aesenc_si128(x, _mm_set_epi64x(static_cast<long long>(v1), static_cast<long long>(v0)));
     }
-    x = _mm_aesenc_si128(_mm_aesenc_si128(_mm_aesenc_si128(x, sd), sd), sd);
-    return StateTable::Key{static_cast<std::uint64_t>(_mm_cvtsi128_si64(x)), static_cast<std::uint64_t>(_mm_extract_epi64(x, 1))};
+    return _mm_aesenc_si128(_mm_aesenc_si128(_mm_aesenc_si128(x, sd), sd), sd);
+}
+
+inline __m128i load128(const void* p) { return _mm_loadu_si128(static_cast<const __m128i*>(p)); }
+
+// What a line adds to the state key: residual_key_miss with the line folded in.
+inline __m128i line_share(__m128i seed, __m128i residual) {
+    return _mm_aesenc_si128(_mm_aesenc_si128(_mm_xor_si128(residual, seed), seed), seed);
 }
 
 // Memo of residual_key_miss by line and content, direct-mapped: a sweep meets
@@ -1900,7 +1910,8 @@ inline StateTable::Key residual_key_t(StateTable::Key seed, const LineSpec& spec
     for (int w = 0; w < KW; ++w) diff |= slot[w] ^ words[w];
     if (diff == 0) return StateTable::Key{slot[KW + 1], slot[KW + 2]};
     if (g_debug_stats) ++g_stat_key_memo_misses;
-    const StateTable::Key k = residual_key_miss<KW>(seed, spec, cells, stride, n, words);
+    StateTable::Key k;
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(&k), line_share(load128(&seed), residual_key_miss<KW>(spec, cells, stride, n, words)));
     for (int w = 0; w < KW; ++w) slot[w] = words[w];
     slot[KW] = seed.a;
     slot[KW + 1] = k.a;
@@ -2731,6 +2742,18 @@ void revert_branch(Picture& pic,
     pic.col_queue.reset();
 }
 
+#include "sweep.hpp"
+
+void make_sweeper(SolveState& state, int key_words, const std::vector<const LineSpec*>& rows, const std::vector<const LineSpec*>& cols) {
+    constexpr std::size_t budget = 512ULL * 1024ULL * 1024ULL;
+    switch (key_words) {
+        case 1: state.sweeper = std::make_shared<Sweeper<1>>(state, rows, cols, budget); break;
+        case 2: state.sweeper = std::make_shared<Sweeper<2>>(state, rows, cols, budget); break;
+        case 3: state.sweeper = std::make_shared<Sweeper<3>>(state, rows, cols, budget); break;
+        default: state.sweeper = std::make_shared<Sweeper<4>>(state, rows, cols, budget); break;
+    }
+}
+
 // Counts the current region by row and column sweeps in four directions on
 // trial, each stopped after a node budget: the two that explored most go on
 // to a longer trial, and the better of those runs to the end. With given_up
@@ -2742,7 +2765,8 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
                  SolveState& state,
                  const OnSolution& on_solution,
                  Trail& trail,
-                 bool* given_up) {
+                 bool trial,
+                 bool& given_up) {
     const std::size_t mark = trail.changed_cell_indices.size();
     const int saved_unknown_count = pic.unknown_count;
     const std::size_t key_mark = state.key_undo.size();
@@ -2757,21 +2781,24 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
     const int H = pic.height();
     int dirs[4] = {state.sweep_pref, state.sweep_pref ^ 1, state.sweep_pref ^ 2, state.sweep_pref ^ 3};
     double gain[4];
-    const bool trial = given_up != nullptr;
     const std::uint64_t first_node = state.branch_nodes;
     const int solutions = state.solutions_found;
+    const bool latched = state.skip_probing;
+    bool unlatched = false;
     const std::uint64_t stop_at = trial ? first_node + static_cast<std::uint64_t>(kTrialCap * static_cast<double>(state.useful_work())) : ~0ULL;
     const double enough = kTrialGain * scale * g_half_pow[static_cast<std::size_t>(depth)];
     state.on_trial = trial;
     state.trials += trial;
     ++g_stat_race_roots;
+    if (state.use_state_cache && g_fast_mode && !state.sweeper) make_sweeper(state, pic.key_words, mapped_rows, mapped_cols);
+    if (state.sweeper) state.sweeper->load(pic);
     int n = 4;
     std::uint64_t budget = static_cast<std::uint64_t>(trial ? kTrialRace : g_sweep_race);
     for (;;) {
         for (int i = 0; i < n; ++i) {
             state.race_limit = n == 1 ? stop_at : std::min(stop_at, state.branch_nodes + budget);
             state.sweep_dir = dirs[i];
-            const bool done = solve_backtrack(mapped_rows, mapped_cols, pic, state, on_solution, trail);
+            const bool done = state.sweeper ? state.sweeper->run() : solve_backtrack(mapped_rows, mapped_cols, pic, state, on_solution, trail);
             state.sweep_dir = -1;
             state.race_limit = ~0ULL;
             if (done) {
@@ -2782,6 +2809,7 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
             }
             if (!state.race_abort) return false;
             state.race_abort = false;
+            unlatched = latched && !state.skip_probing;
             if (i == 0 && n == 4) ++g_stat_race_ran;
             gain[i] = g_explored_mass - mass;
             // Back to the node the trial started from.
@@ -2808,6 +2836,11 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
             g_explored_mass = mass;
             g_mass_scale = scale;
             g_counted_so_far = counted;
+            if (unlatched) break;
+        }
+        if (unlatched) {
+            given_up = true;
+            return true;
         }
         for (int i = 0; i < n; ++i)
             for (int j = i + 1; j < n; ++j)
@@ -2816,7 +2849,7 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
             state.on_trial = false;
             state.trial_spent += state.branch_nodes - first_node;
             state.solutions_found = solutions;
-            *given_up = true;
+            given_up = true;
             return true;
         }
         n = std::max(1, n / 2);
@@ -2916,9 +2949,8 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
     // the same on every run.
     const std::uint64_t nodes_at_entry = state.branch_nodes;
     if (cache_this_node) {
-        // The key combines one 128-bit hash per line with unknowns (XOR in
-        // one word, sum in the other, so the order of lines does not
-        // matter). Each line's contribution (its hash, or zero once it has
+        // The key combines one 128-bit hash per line with unknowns (a sum,
+        // so the order of lines does not matter). Each line's contribution (its hash, or zero once it has
         // no unknowns) and their whole-grid combination are kept in
         // SolveState and updated here for the lines the trail flagged since
         // the last node, so a node pays for its changed lines only: the
@@ -2937,9 +2969,9 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
                                               px + static_cast<std::size_t>(r) * W, 1, static_cast<std::size_t>(W),
                                               rk + static_cast<std::size_t>(r) * kw, kw)
                                : StateTable::Key{0, 0};
-            const std::uint64_t da = old.a ^ rh[r].a, db = rh[r].b - old.b;
-            gk.a ^= da; gk.b += db;
-            if (region && region[r]) { rgk.a ^= da; rgk.b += db; }
+            const std::uint64_t da = rh[r].a - old.a, db = rh[r].b - old.b;
+            gk.a += da; gk.b += db;
+            if (region && region[r]) { rgk.a += da; rgk.b += db; }
             trail.row_hash_dirty[static_cast<std::size_t>(r)] = 0;
         }
         trail.dirty_rows.clear();
@@ -2954,9 +2986,9 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
             } else {
                 ch[c] = StateTable::Key{0, 0};
             }
-            const std::uint64_t da = old.a ^ ch[c].a, db = ch[c].b - old.b;
-            gk.a ^= da; gk.b += db;
-            if (region && rcol[c]) { rgk.a ^= da; rgk.b += db; }
+            const std::uint64_t da = ch[c].a - old.a, db = ch[c].b - old.b;
+            gk.a += da; gk.b += db;
+            if (region && rcol[c]) { rgk.a += da; rgk.b += db; }
             trail.col_hash_dirty[static_cast<std::size_t>(c)] = 0;
         }
         trail.dirty_cols.clear();
@@ -3009,9 +3041,9 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
             state.key_undo.pop_back();
             if (u.line < H) {
                 const int r = u.line;
-                const std::uint64_t da = rh[r].a ^ u.old.a, db = u.old.b - rh[r].b;
-                gk.a ^= da; gk.b += db;
-                if (region && region[r]) { rgk.a ^= da; rgk.b += db; }
+                const std::uint64_t da = u.old.a - rh[r].a, db = u.old.b - rh[r].b;
+                gk.a += da; gk.b += db;
+                if (region && region[r]) { rgk.a += da; rgk.b += db; }
                 rh[r] = u.old;
                 if (!trail.row_hash_dirty[static_cast<std::size_t>(r)]) {
                     trail.row_hash_dirty[static_cast<std::size_t>(r)] = 1;
@@ -3019,9 +3051,9 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
                 }
             } else {
                 const int c = u.line - H;
-                const std::uint64_t da = ch[c].a ^ u.old.a, db = u.old.b - ch[c].b;
-                gk.a ^= da; gk.b += db;
-                if (region && rcol[c]) { rgk.a ^= da; rgk.b += db; }
+                const std::uint64_t da = u.old.a - ch[c].a, db = u.old.b - ch[c].b;
+                gk.a += da; gk.b += db;
+                if (region && rcol[c]) { rgk.a += da; rgk.b += db; }
                 ch[c] = u.old;
                 if (!trail.col_hash_dirty[static_cast<std::size_t>(c)]) {
                     trail.col_hash_dirty[static_cast<std::size_t>(c)] = 1;
@@ -3274,7 +3306,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
                         while (m != 0) {
                             const int r = 64 * wd + __builtin_ctzll(m);
                             m &= m - 1;
-                            ka ^= rh[r].a; kb += rh[r].b;
+                            ka += rh[r].a; kb += rh[r].b;
                             for (int w = 0; w < kw; ++w) col_mask[static_cast<std::size_t>(w)] |= rkw[static_cast<std::size_t>(r) * kw + w] & kUnknownBits;
                         }
                     }
@@ -3284,7 +3316,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
                         while (m != 0) {
                             const int c = 32 * w + (__builtin_ctzll(m) >> 1);
                             m &= m - 1;
-                            ka ^= ch[c].a; kb += ch[c].b;
+                            ka += ch[c].a; kb += ch[c].b;
                             state.region_col[static_cast<std::size_t>(c)] = 1;
                         }
                     }
@@ -3316,12 +3348,18 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
         if (!state.skip_probing && state.sweep_dir < 0 && state.branch_depth > 0 && n_unknown > g_sweep_below && n_unknown <= g_trial_below
             && state.useful_work() >= std::max(kTrialStart, state.trial_spent)) {
             bool given_up = false;
-            const bool go_on = race_sweeps(mapped_rows, mapped_cols, pic, state, on_solution, trail, &given_up);
+            const bool go_on = race_sweeps(mapped_rows, mapped_cols, pic, state, on_solution, trail, true, given_up);
             if (!given_up) return go_on;
             state.result = 0;
         }
         if (state.skip_probing || state.on_trial || (n_unknown <= g_sweep_below && state.branch_depth > 0)) {
-            if (state.sweep_dir < 0) return race_sweeps(mapped_rows, mapped_cols, pic, state, on_solution, trail, nullptr);
+            bool given_up = false;
+            if (state.sweep_dir < 0) {
+                const bool go_on = race_sweeps(mapped_rows, mapped_cols, pic, state, on_solution, trail, false, given_up);
+                if (!given_up) return go_on;
+                state.result = 0;
+            }
+            if (!given_up) {
             // The first unknown cell in the sweep's direction. cm holds the
             // columns of the one component.
             if (state.sweep_dir < 2) {
@@ -3361,6 +3399,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
                 best_row = 32 * w + (__builtin_ctzll(k[w] & kUnknownBits) >> 1);
             }
             sweeping = true;
+            }
         }
     }
 
