@@ -931,43 +931,6 @@ constexpr std::uint64_t kUnknownBits = 0xAAAAAAAAAAAAAAAAULL;
 std::vector<std::uint64_t> g_row_tag;
 std::vector<std::uint64_t> g_col_tag;
 
-// The slots the two probes of (row, col) will open their propagations
-// with: the row's and the column's keys with that cell's digit set to
-// each value (the key words copied, one digit changed), hashed as the
-// drain will hash them and prefetched. Called one cell ahead of the
-// probing loop, so the lookup every probe starts with, which nothing
-// else can hash ahead, finds its slot in cache.
-template <int KW>
-inline void prefetch_probe_cell_t(const Picture& pic, int row, int col) {
-    std::uint64_t k[KW];
-    const std::uint64_t* rk = pic.row_keys.data() + static_cast<std::size_t>(row) * KW;
-    for (int w = 0; w < KW; ++w) k[w] = rk[w];
-    const std::uint64_t tr = g_row_tag[static_cast<std::size_t>(row)];
-    const int cw = KW == 1 ? 0 : col >> 5;
-    const std::uint64_t saved = k[cw];
-    k[cw] = saved ^ (std::uint64_t{2} << (2 * (col & 31)));  // UNKNOWN -> EMPTY
-    g_fast_cache.prefetch(g_fast_cache.hash_tm<KW>(k, tr));
-    k[cw] = saved ^ (std::uint64_t{3} << (2 * (col & 31)));  // UNKNOWN -> FULL
-    g_fast_cache.prefetch(g_fast_cache.hash_tm<KW>(k, tr));
-    const std::uint64_t* ck = pic.col_keys.data() + static_cast<std::size_t>(col) * KW;
-    for (int w = 0; w < KW; ++w) k[w] = ck[w];
-    const std::uint64_t tc = g_col_tag[static_cast<std::size_t>(col)];
-    const int rw = KW == 1 ? 0 : row >> 5;
-    const std::uint64_t savedc = k[rw];
-    k[rw] = savedc ^ (std::uint64_t{2} << (2 * (row & 31)));
-    g_fast_cache.prefetch(g_fast_cache.hash_tm<KW>(k, tc));
-    k[rw] = savedc ^ (std::uint64_t{3} << (2 * (row & 31)));
-    g_fast_cache.prefetch(g_fast_cache.hash_tm<KW>(k, tc));
-}
-inline void prefetch_probe_cell(const Picture& pic, int row, int col) {
-    switch (pic.key_words) {
-        case 1: prefetch_probe_cell_t<1>(pic, row, col); break;
-        case 2: prefetch_probe_cell_t<2>(pic, row, col); break;
-        case 3: prefetch_probe_cell_t<3>(pic, row, col); break;
-        case 4: prefetch_probe_cell_t<4>(pic, row, col); break;
-        default: break;
-    }
-}
 // Per line (rows, then columns at H + c), the line solver's sweep memo
 // (LineSweepMemo) and the arena its state arrays live in.
 std::vector<LineSweepMemo> g_line_memo;
@@ -3575,7 +3538,15 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
         // the shipped min-balanced and anytime-max orders.
         static thread_local ProbeBounds bounds;
         const bool skip_ok = !g_no_probe_skip && state.balance_k <= 0.0 && g_anytime_tb == 0;
-        bounds.reset(H, W);
+        // Lines the engine takes are probed there; probe_cell serves the rest
+        // and the stats build's experiments that read its trail.
+        const bool engine = g_fast_mode && !g_memo_enabled && !g_debug_impl;
+        if (engine) {
+            if (!state.sweeper) make_sweeper(state, pic.key_words, mapped_rows, mapped_cols);
+            state.sweeper->load_probes(pic);
+        } else {
+            bounds.reset(H, W);
+        }
 
         state.probe_work += 2 * order.size();
         for (std::size_t oi = 0; oi < order.size(); ++oi) {
@@ -3588,16 +3559,6 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
                 __builtin_prefetch(&g_memo[static_cast<std::size_t>(nx.first) * W + nx.second]);
             }
             if (pxs[row * W + col] != UNKNOWN) continue;  // settled by an earlier commit this pass
-            if (g_fast_mode && oi + 1 < order.size()) {
-                // The next cell's four opening lookups (see prefetch_probe_cell).
-                // Two cells ahead was measured 2026-09-26 on the loaded box
-                // by paired rounds: hard/3867 at 150k nodes -2.6% cycles
-                // (6 of 7 rounds), at 1.5M nodes +0.2% (2 of 5), 7382 -1.5%
-                // (4 of 7), for +0.4% instructions -- not shown.
-                const auto& nx = unknown_coords[static_cast<std::size_t>(order[oi + 1])];
-                prefetch_probe_cell(pic, nx.first, nx.second);
-            }
-
             // Each value is skipped only when a bound proves it consistent
             // (bound set) AND below the best score. A skipped value is never
             // a contradiction, so the "exactly one probe contradicts" test
@@ -3607,6 +3568,12 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
             // contradicting FULL never lets EMPTY be assumed consistent --
             // that would mark a contradiction on a node that is merely dead.
             ProbeResult full_res, empty_res;
+            if (engine) {
+                const auto& nx = unknown_coords[static_cast<std::size_t>(order[std::min(oi + 1, order.size() - 1)])];
+                const SweeperBase::Fills fills = state.sweeper->probe(row, col, nx.first, nx.second, skip_ok ? best_pixels : INT_MIN);
+                full_res = ProbeResult{fills.full >= 0, fills.full};
+                empty_res = ProbeResult{fills.empty >= 0, fills.empty};
+            } else {
             bounds.note_below = skip_ok ? best_pixels : INT_MIN;
             const int bound_full = skip_ok ? bounds.bound(row, col, FULL) : INT_MAX;
             if (bound_full < best_pixels) {
@@ -3621,6 +3588,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
                 empty_res = ProbeResult{true, bound_empty};
             } else {
                 empty_res = probe_cell(row, col, EMPTY, mapped_rows, mapped_cols, pic, &bounds);
+            }
             }
 
             state.record_probe((!full_res.ok) || (!empty_res.ok));
@@ -3645,7 +3613,9 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
                 if (pic.is_solved()) {
                     return solve_real(mapped_rows, mapped_cols, pic, state, on_solution, trail);
                 }
-                bounds.invalidate();  // the board grew: earlier bounds no longer hold
+                // The board grew: earlier bounds no longer hold.
+                if (engine) state.sweeper->load_probes(pic);
+                else bounds.invalidate();
                 committed = true;
                 continue;
             }
