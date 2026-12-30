@@ -281,10 +281,16 @@ public:
         opened_col_ = next_col;
         const std::uint64_t noted = noted_[col >> 5][row] >> (2 * (col & 31));
         Fills f{known_, known_};
-        if (noted & 1) g_stat_probe_skips += g_debug_stats;
-        else f.full = probe_value(row, col, FULL, h, best);
-        if (noted & 2) g_stat_probe_skips += g_debug_stats;
-        else f.empty = probe_value(row, col, EMPTY, h + 2, best);
+        // Turn by turn, as settle_both() does.
+        Probe &x = probes_[0], &y = probes_[1];
+        if (noted & 1) { g_stat_probe_skips += g_debug_stats; x.open = false; }
+        else f.full = begin_probe(x, row, col, FULL, h);
+        if (noted & 2) { g_stat_probe_skips += g_debug_stats; y.open = false; }
+        else f.empty = begin_probe(y, row, col, EMPTY, h + 2);
+        while (x.open || y.open) {
+            if (x.open && !go_on(x)) f.full = end_probe(x, best);
+            if (y.open && !go_on(y)) f.empty = end_probe(y, best);
+        }
         return f;
     }
 
@@ -340,12 +346,25 @@ private:
         }
     }
 
-    int probe_value(int row, int col, int val, const __m128i* h, int best) {
-        if (g_debug_stats) ++g_stat_probes;
-        const std::size_t self = fixpoint(row, col, val);
+    // A probe under way on a board of its own: open while lines are asked
+    // for, as in a Settle.
+    struct Probe {
+        Board board;
         Set dirty[2];
+        std::size_t self;  // its fixpoint()
+        bool open, dead;
+        int s, m, lookups, at[kMaxFastCells];
+        __m128i hash[kMaxFastCells];
+    };
+    // The result, unless x is left open.
+    int begin_probe(Probe& x, int row, int col, int val, const __m128i* h) {
+        if (g_debug_stats) ++g_stat_probes;
+        const std::size_t self = x.self = fixpoint(row, col, val);
+        Set* const dirty = x.dirty;
+        dirty[0] = dirty[1] = Set{};
+        x.open = false;
         if (holds(fixpoints_[self])) {
-            if (!unite(board_, self, dirty)) return -1;
+            if (!unite(board_, self, x)) return -1;
         } else {
             std::uint64_t forced[2][KW], any = 0;
             for (int s = 0; s < 2; ++s) {
@@ -363,11 +382,11 @@ private:
             if (any == 0) return known_ + 1;
             for (int s = 0; s < 2; ++s)
                 for (int w = 0; w < KW; ++w)
-                    for (int i = 0; i < span(s); ++i) probed_.k[s][w][i] = board_.k[s][w][i];
-            probed_.k[0][col >> 5][row] |= mask(col, val);
-            probed_.k[1][row >> 5][col] |= mask(row, val);
-            apply(0, row, forced[0], dirty[1]);
-            apply(1, col, forced[1], dirty[0]);
+                    for (int i = 0; i < span(s); ++i) x.board.k[s][w][i] = board_.k[s][w][i];
+            x.board.k[0][col >> 5][row] |= mask(col, val);
+            x.board.k[1][row >> 5][col] |= mask(row, val);
+            apply(x.board, 0, row, forced[0], dirty[1]);
+            apply(x.board, 1, col, forced[1], dirty[0]);
             // The longest probe known of the cells settled so far.
             const Fixpoint* most = nullptr;
             for (int s = 0; s < 2; ++s) {
@@ -379,39 +398,89 @@ private:
                     }
                 }
             }
-            if (most != nullptr && !unite(probed_, static_cast<std::size_t>(most - fixpoints_.data()), dirty)) return -1;
+            if (most != nullptr && !unite(x.board, static_cast<std::size_t>(most - fixpoints_.data()), x)) return -1;
         }
-        int lookups = 0;
-        for (int s = 0; dirty[0].any() || dirty[1].any(); s ^= 1) {
-            const Set d = dirty[s];
-            dirty[s] = Set{};
-            if (!drain_probe(s, d, dirty[1 - s], lookups)) return -1;
+        x.dead = false;
+        x.lookups = 0;
+        x.m = 0;
+        x.s = 1;
+        x.open = true;
+        ask(x);
+        return 0;
+    }
+    // One turn of x. False when it is at its end, dead or alive.
+    bool go_on(Probe& x) {
+        const SweepLine* e;
+        for (int j = 0; j < x.m; ++j) {
+            const int i = x.at[j];
+            if (__builtin_expect((e = probe_table_.find(x.hash[j])) == nullptr, 0)) {
+                std::uint64_t k[KW];
+                key(x.board, x.s, i, k);
+                e = probe_miss(x.s, i, k, x.hash[j]);
+            }
+            if (e->contradiction()) {
+                x.dead = true;
+                return false;
+            }
+            apply(x.board, x.s, i, e->delta, x.dirty[1 - x.s]);
         }
+        return ask(x);
+    }
+    // Asks the table for the dirty lines of the side whose turn it is. False when there is none.
+    bool ask(Probe& x) {
+        if (!x.dirty[1 - x.s].any()) {
+            x.m = 0;
+            if (!x.dirty[x.s].any()) return false;
+        } else {
+            x.s ^= 1;
+        }
+        const Set d = x.dirty[x.s];
+        x.dirty[x.s] = Set{};
+        int m = 0;
+        for (int b = 0; b < LW; ++b) {
+            for (std::uint64_t w = d.w[b]; w != 0; w &= w - 1) {
+                const int i = 64 * b + __builtin_ctzll(w);
+                x.hash[m] = hash(x.board, x.s, i);
+                probe_table_.prefetch(x.hash[m]);
+                x.at[m++] = i;
+            }
+        }
+        x.lookups += m;
+        x.m = m;
+        return true;
+    }
+    // The result of a probe that has come to its end.
+    int end_probe(Probe& x, int best) {
+        x.open = false;
+        if (x.dead) return -1;
+        const Board& probed = x.board;
         int filled = 0;
         for (int w = 0; w < KW; ++w)
-            for (int i = 0; i < span(0); ++i) filled += __builtin_popcountll(probed_.k[0][w][i] & kUnknownBits);
+            for (int i = 0; i < span(0); ++i) filled += __builtin_popcountll(probed.k[0][w][i] & kUnknownBits);
         if (filled < best) {
             for (int w = 0; w < KW; ++w) {
                 for (int i = 0; i < span(0); ++i) {
-                    const std::uint64_t d = probed_.k[0][w][i];
+                    const std::uint64_t d = probed.k[0][w][i];
                     noted_[w][i] |= d & ~((d & ~kUnknownBits) << 1);
                 }
             }
         }
-        if (lookups >= kLongProbe) {
-            fixpoints_[self] = Fixpoint{node_at_[static_cast<std::size_t>(depth_)], depth_, filled};
-            std::uint64_t* to = kept_.get() + self * fixpoint_words_;
+        if (x.lookups >= kLongProbe) {
+            fixpoints_[x.self] = Fixpoint{node_at_[static_cast<std::size_t>(depth_)], depth_, filled};
+            std::uint64_t* to = kept_.get() + x.self * fixpoint_words_;
             for (int s = 0; s < 2; ++s)
                 for (int w = 0; w < KW; ++w, to += span(s))
-                    for (int i = 0; i < span(s); ++i) to[i] = probed_.k[s][w][i];
+                    for (int i = 0; i < span(s); ++i) to[i] = probed.k[s][w][i];
         }
         return filled;
     }
 
-    // probed_ becomes `from` and the kept fixpoint together. A line is closed
+    // x's board becomes `from` and the kept fixpoint together. A line is closed
     // in the fixpoint, and in `from` unless it is dirty there: it is dirty now
     // when it equals neither. False when they contradict each other.
-    bool unite(const Board& from, std::size_t kept, Set* dirty) {
+    bool unite(const Board& from, std::size_t kept, Probe& x) {
+        Board& probed = x.board;
+        Set* const dirty = x.dirty;
         const std::uint64_t* f = kept_.get() + kept * fixpoint_words_;
         std::uint64_t clash = 0;
         for (int s = 0; s < 2; ++s) {
@@ -424,7 +493,7 @@ private:
                 for (int w = 0; w < KW; ++w) {
                     const __m512i a = _mm512_load_si512(f + w * n + i), b = _mm512_load_si512(from.k[s][w] + i);
                     const __m512i u = _mm512_or_si512(a, b);
-                    _mm512_store_si512(probed_.k[s][w] + i, u);
+                    _mm512_store_si512(probed.k[s][w] + i, u);
                     bf = _mm512_or_si512(bf, _mm512_xor_si512(u, a));
                     bg = _mm512_or_si512(bg, _mm512_xor_si512(u, b));
                     c = _mm512_or_si512(c, _mm512_and_si512(_mm512_and_si512(a, b), _mm512_slli_epi64(_mm512_xor_si512(a, b), 1)));
@@ -438,7 +507,7 @@ private:
                     std::uint64_t bf = 0, bg = 0;
                     for (int w = 0; w < KW; ++w) {
                         const std::uint64_t a = f[w * n + i + j], b = from.k[s][w][i + j], u = a | b;
-                        probed_.k[s][w][i + j] = u;
+                        probed.k[s][w][i + j] = u;
                         bf |= u ^ a;
                         bg |= u ^ b;
                         clash |= a & b & ((a ^ b) << 1) & kUnknownBits;
@@ -456,14 +525,14 @@ private:
         return clash == 0;
     }
 
-    // apply() on the probed board.
-    void apply(int s, int i, const std::uint64_t* delta, Set& cross) {
-        std::uint64_t* const other = probed_.k[1 - s][KW == 1 ? 0 : i >> 5];
+    // Settles what line i of side s is forced to and flags the lines crossing it.
+    static void apply(Board& probed, int s, int i, const std::uint64_t* delta, Set& cross) {
+        std::uint64_t* const other = probed.k[1 - s][KW == 1 ? 0 : i >> 5];
         const int shift = 2 * (i & 31);
         for (int w = 0; w < KW; ++w) {
             const std::uint64_t d = delta[w];
             if (d == 0) continue;
-            probed_.k[s][w][i] |= d;
+            probed.k[s][w][i] |= d;
             std::uint64_t cells = _pext_u64(d, kUnknownBits);
             const std::uint64_t full = _pext_u64(d, ~kUnknownBits);
             cross.w[LW == 1 ? 0 : w >> 1] |= cells << (32 * (w & 1));
@@ -472,33 +541,6 @@ private:
                 other[32 * w + p] |= (2 | ((full >> p) & 1)) << shift;
             }
         }
-    }
-
-    // drain() for a probe, which needs neither the state key nor the live lines.
-    bool drain_probe(int s, const Set& dirty, Set& cross, int& lookups) {
-        int at[kMaxFastCells];
-        __m128i hs[kMaxFastCells];
-        int m = 0;
-        for (int b = 0; b < LW; ++b) {
-            for (std::uint64_t d = dirty.w[b]; d != 0; d &= d - 1) {
-                const int i = 64 * b + __builtin_ctzll(d);
-                hs[m] = hash(probed_, s, i);
-                probe_table_.prefetch(hs[m]);
-                at[m++] = i;
-            }
-        }
-        lookups += m;
-        for (int j = 0; j < m; ++j) {
-            const SweepLine* e = probe_table_.find(hs[j]);
-            if (__builtin_expect(e == nullptr, 0)) {
-                std::uint64_t k[KW];
-                key(probed_, s, at[j], k);
-                e = probe_miss(s, at[j], k, hs[j]);
-            }
-            if (e->contradiction()) return false;
-            apply(s, at[j], e->delta, cross);
-        }
-        return true;
     }
 
     // --- Sweeps ---
@@ -1187,7 +1229,8 @@ private:
 
     // The board probes start from, the one a probe is played on, and per cell
     // the values that need no probe (bit 0 FULL, bit 1 EMPTY).
-    Board blank_{}, board_{}, probed_{};
+    Board blank_{}, board_{};
+    Probe probes_[2];  // a cell's, FULL and EMPTY
     alignas(64) std::uint64_t noted_[KW][kLines] = {};
     __m128i opened_[4];  // open() of (opened_row_, opened_col_)
     int opened_row_ = -1, opened_col_ = -1, known_ = 0;
