@@ -1,46 +1,58 @@
 #include "puzzle_io.hpp"
 
-#include <cctype>
-#include <fstream>
+#include <algorithm>
+#include <charconv>
+#include <cstdio>
 #include <numeric>
-#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace {
 
+// std::isspace of the C locale.
+bool is_space(char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
+
 // Strip leading and trailing ASCII whitespace (mirrors Python str.strip()).
-std::string strip(const std::string& s) {
-    std::size_t begin = 0;
-    std::size_t end = s.size();
-    while (begin < end && std::isspace(static_cast<unsigned char>(s[begin]))) {
-        ++begin;
-    }
-    while (end > begin && std::isspace(static_cast<unsigned char>(s[end - 1]))) {
-        --end;
-    }
-    return s.substr(begin, end - begin);
+std::string_view strip(std::string_view s) {
+    while (!s.empty() && is_space(s.front())) s.remove_prefix(1);
+    while (!s.empty() && is_space(s.back())) s.remove_suffix(1);
+    return s;
 }
 
 // Parse a whitespace-separated list of ints. Throws on malformed tokens.
-std::vector<int> parse_ints(const std::string& line) {
+std::vector<int> parse_ints(std::string_view line) {
     std::vector<int> out;
-    std::istringstream iss(line);
-    std::string tok;
-    while (iss >> tok) {
-        try {
-            std::size_t consumed = 0;
-            int v = std::stoi(tok, &consumed);
-            if (consumed != tok.size()) {
-                throw std::invalid_argument("trailing garbage");
-            }
-            out.push_back(v);
-        } catch (const std::exception&) {
-            throw std::runtime_error("puzzle_io: invalid integer token '" + tok + "'");
-        }
+    out.reserve(line.size() / 2 + 1);
+    for (line = strip(line); !line.empty(); line = strip(line)) {
+        std::size_t n = 0;
+        while (n < line.size() && !is_space(line[n])) ++n;
+        const std::string_view tok = line.substr(0, n);
+        line.remove_prefix(n);
+        // from_chars takes no plus sign.
+        const std::size_t plus = tok.size() > 1 && tok[0] == '+' && tok[1] != '-';
+        int v = 0;
+        const char* const end = tok.data() + tok.size();
+        const std::from_chars_result res = std::from_chars(tok.data() + plus, end, v);
+        if (res.ec != std::errc() || res.ptr != end)
+            throw std::runtime_error("puzzle_io: invalid integer token '" + std::string(tok) + "'");
+        out.push_back(v);
     }
     return out;
+}
+
+// The whole file. Not by a stream: the stream library doubles the program's
+// size and sets up its locales at every start, an eighth of a small puzzle's run.
+std::string read_file(const std::string& path) {
+    std::FILE* const f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) throw std::runtime_error("puzzle_io: cannot open '" + path + "'");
+    std::string text;
+    char buf[4096];
+    for (std::size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) text.append(buf, n);
+    std::fclose(f);
+    return text;
 }
 
 // "Fits" check matching lines.check_line in Python:
@@ -64,10 +76,7 @@ bool clue_fits(const std::vector<int>& clue, std::size_t size) {
 }  // namespace
 
 PuzzleClues load_clues(const std::string& path) {
-    std::ifstream f(path);
-    if (!f) {
-        throw std::runtime_error("puzzle_io: cannot open '" + path + "'");
-    }
+    const std::string text = read_file(path);
 
     // Mirror the Python parser exactly: accumulate into a local "cols"
     // vector, swap with "rows" on each '---'. Net result for a file with
@@ -75,9 +84,9 @@ PuzzleClues load_clues(const std::string& path) {
     std::vector<std::vector<int>> rows;
     std::vector<std::vector<int>> cols;
 
-    std::string raw;
-    while (std::getline(f, raw)) {
-        std::string line = strip(raw);
+    for (std::size_t at = 0, end; at < text.size(); at = end + 1) {
+        end = std::min(text.find('\n', at), text.size());
+        const std::string_view line = strip(std::string_view(text).substr(at, end - at));
         if (line.empty()) {
             cols.emplace_back();  // empty clue
         } else if (line[0] == '#') {
