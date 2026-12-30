@@ -765,7 +765,8 @@ private:
         const int s = x.s, m = x.m;
         Line* const own = f.line[s];
         Line* const other = f.line[1 - s];
-        Set cross;
+        // In registers: a vector read of words just stored one by one waits for the store queue.
+        std::uint64_t cross0 = 0, cross1 = 0;
         for (int j = 0; j < m; ++j) {
             const int i = x.at[j];
             Line& l = own[i];
@@ -775,11 +776,12 @@ private:
             x.asked[s][i] = Asked{e->key, e->lang};
             const int iw = LW == 1 ? 0 : i >> 6, ib = i & 63;
             __m128i h = l.hash;
+#pragma GCC unroll 2
             for (int w = 0; w < LW; ++w) {
                 std::uint64_t cells = e->delta[w];
                 if (cells == 0) continue;
                 const std::uint64_t full = e->delta[2 + w];
-                cross.w[w] |= cells;
+                (w == 0 ? cross0 : cross1) |= cells;
                 if (ALONG) {
                     f.open[w * lines_ + i] ^= cells;
                     f.full[w * lines_ + i] |= full;
@@ -798,7 +800,8 @@ private:
             }
             l.hash = h;
         }
-        x.dirty[1 - s] = x.dirty[1 - s] | cross;
+        x.dirty[1 - s].w[0] |= cross0;
+        if (LW == 2) x.dirty[1 - s].w[LW - 1] |= cross1;
         return true;
     }
     // Brings the key and the live lines up to date after a settle() that did
