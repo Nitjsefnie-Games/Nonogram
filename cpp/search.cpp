@@ -323,14 +323,29 @@ constexpr int kSmallNoProbe = 47;
 // kSweepBelow (branch nodes, probes): at 130 hard/23210 goes from 501k and
 // 74k to 4.4M and 1.5M, hard/30532 from 0.5 s to 6.6 s; at 600 easy_large/7382
 // and medium/18297 no longer finish in 20 s (2.3 s and 15 s). Measured and
-// not shipped (2026-12-30): a sweep on trial at regions of up to 800 cells,
-// kept when it explored a tenth within one node per cell -- medium/18297's
-// probes 33M -> 1.3M, but hard/30532 and hard/23210 no longer finish in 25 s;
-// taking the border line with the fewest unknowns next instead of holding one
-// direction: up to 9x the nodes of the best direction.
+// not shipped (2026-12-30): taking the border line with the fewest unknowns
+// next instead of holding one direction, up to 9x the nodes of the best
+// direction; keying and looking up only the nodes where a sweep enters a new
+// line, 1.1x (easy_large/12534) to 2.3x (medium/38332) the nodes.
 constexpr int kSweepBelow = 250;
 constexpr int kSweepRace = 2000;
 constexpr int kSweepFinal = 8;
+// Past kSweepBelow a sweep is a trial. Whether it beats probing varies by
+// orders of magnitude between regions of one size, so a region of up to
+// kTrialBelow cells is raced from kTrialRace nodes a direction and given back
+// to probing when no direction explored kTrialGain of it, or when the trial has
+// cost kTrialCap times the search's work so far (probes and branch nodes, less
+// the trials given up). None starts before kTrialStart of that work, nor while
+// the trials given up outweigh it, so they cost a bounded factor at worst.
+// Measured on the corpus: racing two directions to the end instead of one,
+// hard/3867 slower and medium/18297 1.5x the nodes; no size limit, medium/18297
+// and hard/30532 no longer finish in 30 s; all four directions kept with budgets
+// growing fourfold, slower on 5 of 8 puzzles, up to 8x (easy_large/27174).
+constexpr int kTrialBelow = 800;
+constexpr int kTrialRace = 1000;
+constexpr double kTrialGain = 0.1;
+constexpr double kTrialCap = 4.0;
+constexpr std::uint64_t kTrialStart = 10000;
 std::uint64_t g_stat_race_roots = 0, g_stat_race_ran = 0;
 
 // NONOGRAM_BRANCH_K=<k> (stats build only): score branch cells by k*min - max
@@ -384,8 +399,9 @@ const int g_small_noprobe = env_knob("SMALL_NOPROBE") ? std::atoi(env_knob("SMAL
 const bool g_early_solve = env_knob("EARLY_SOLVE") != nullptr;
 // NONOGRAM_PROBE_WINDOW / NONOGRAM_PROBE_THRESH override the shut-off window
 // and yield threshold.
-// NONOGRAM_SWEEP_BELOW / NONOGRAM_SWEEP_RACE override kSweepBelow and
-// kSweepRace.
+// NONOGRAM_SWEEP_BELOW / NONOGRAM_SWEEP_RACE / NONOGRAM_TRIAL_BELOW override
+// kSweepBelow, kSweepRace and kTrialBelow (0: no trials).
+const int g_trial_below = env_knob("TRIAL_BELOW") ? std::atoi(env_knob("TRIAL_BELOW")) : kTrialBelow;
 const int g_sweep_below = env_knob("SWEEP_BELOW") ? std::atoi(env_knob("SWEEP_BELOW")) : kSweepBelow;
 const int g_sweep_race = env_knob("SWEEP_RACE") ? std::atoi(env_knob("SWEEP_RACE")) : kSweepRace;
 const std::size_t g_probe_window = env_knob("PROBE_WINDOW") ? std::strtoull(env_knob("PROBE_WINDOW"), nullptr, 10) : 100;
@@ -420,6 +436,7 @@ constexpr int g_small_noprobe = kSmallNoProbe;
 constexpr bool g_early_solve = false;
 constexpr int g_sweep_below = kSweepBelow;
 constexpr int g_sweep_race = kSweepRace;
+constexpr int g_trial_below = kTrialBelow;
 constexpr std::size_t g_probe_window = 100;
 constexpr double g_probe_thresh = 0.01;
 #endif
@@ -1499,6 +1516,11 @@ struct SolveState {
     int sweep_pref = 0;             // the direction that won last
     std::uint64_t race_limit = ~0ULL;  // branch_nodes past which a sweep on trial gives up
     bool race_abort = false;
+    bool on_trial = false;           // in the sweep of a region past kSweepBelow
+    std::uint64_t probe_work = 0;    // probes of the passes run
+    std::uint64_t trial_spent = 0;   // branch nodes of the trials given up
+    std::uint64_t trials = 0, trials_won = 0;
+    std::uint64_t useful_work() const { return probe_work + branch_nodes - trial_spent; }
     bool skip_probing = false;
     // Dead-work watchdog for the latched (no-probing) mode. The yield window
     // shuts probing off when few probes find contradictions, but that is
@@ -2711,13 +2733,16 @@ void revert_branch(Picture& pic,
 
 // Counts the current region by row and column sweeps in four directions on
 // trial, each stopped after a node budget: the two that explored most go on
-// to a longer trial, and the better of those runs to the end.
+// to a longer trial, and the better of those runs to the end. With given_up
+// the sweep itself is on trial (see kTrialBelow): given up, it sets the flag and
+// leaves the node as it found it.
 bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
                  const std::vector<const LineSpec*>& mapped_cols,
                  Picture& pic,
                  SolveState& state,
                  const OnSolution& on_solution,
-                 Trail& trail) {
+                 Trail& trail,
+                 bool* given_up) {
     const std::size_t mark = trail.changed_cell_indices.size();
     const int saved_unknown_count = pic.unknown_count;
     const std::size_t key_mark = state.key_undo.size();
@@ -2732,18 +2757,27 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
     const int H = pic.height();
     int dirs[4] = {state.sweep_pref, state.sweep_pref ^ 1, state.sweep_pref ^ 2, state.sweep_pref ^ 3};
     double gain[4];
+    const bool trial = given_up != nullptr;
+    const std::uint64_t first_node = state.branch_nodes;
+    const int solutions = state.solutions_found;
+    const std::uint64_t stop_at = trial ? first_node + static_cast<std::uint64_t>(kTrialCap * static_cast<double>(state.useful_work())) : ~0ULL;
+    const double enough = kTrialGain * scale * g_half_pow[static_cast<std::size_t>(depth)];
+    state.on_trial = trial;
+    state.trials += trial;
     ++g_stat_race_roots;
     int n = 4;
-    std::uint64_t budget = static_cast<std::uint64_t>(g_sweep_race);
+    std::uint64_t budget = static_cast<std::uint64_t>(trial ? kTrialRace : g_sweep_race);
     for (;;) {
         for (int i = 0; i < n; ++i) {
-            state.race_limit = n == 1 ? ~0ULL : state.branch_nodes + budget;
+            state.race_limit = n == 1 ? stop_at : std::min(stop_at, state.branch_nodes + budget);
             state.sweep_dir = dirs[i];
             const bool done = solve_backtrack(mapped_rows, mapped_cols, pic, state, on_solution, trail);
             state.sweep_dir = -1;
             state.race_limit = ~0ULL;
             if (done) {
                 if (n < 4 || i > 0) state.sweep_pref = dirs[i];
+                state.on_trial = false;
+                state.trials_won += trial;
                 return true;
             }
             if (!state.race_abort) return false;
@@ -2775,10 +2809,17 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
             g_mass_scale = scale;
             g_counted_so_far = counted;
         }
-        n /= 2;
         for (int i = 0; i < n; ++i)
-            for (int j = i + 1; j < 2 * n; ++j)
+            for (int j = i + 1; j < n; ++j)
                 if (gain[j] > gain[i]) { std::swap(gain[i], gain[j]); std::swap(dirs[i], dirs[j]); }
+        if (trial && (state.branch_nodes >= stop_at || gain[0] < enough)) {
+            state.on_trial = false;
+            state.trial_spent += state.branch_nodes - first_node;
+            state.solutions_found = solutions;
+            *given_up = true;
+            return true;
+        }
+        n = std::max(1, n / 2);
         budget *= static_cast<std::uint64_t>(kSweepFinal);
     }
 }
@@ -3272,8 +3313,15 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
             }
             return true;
         }
-        if (state.skip_probing || (n_unknown <= g_sweep_below && state.branch_depth > 0)) {
-            if (state.sweep_dir < 0) return race_sweeps(mapped_rows, mapped_cols, pic, state, on_solution, trail);
+        if (!state.skip_probing && state.sweep_dir < 0 && state.branch_depth > 0 && n_unknown > g_sweep_below && n_unknown <= g_trial_below
+            && state.useful_work() >= std::max(kTrialStart, state.trial_spent)) {
+            bool given_up = false;
+            const bool go_on = race_sweeps(mapped_rows, mapped_cols, pic, state, on_solution, trail, &given_up);
+            if (!given_up) return go_on;
+            state.result = 0;
+        }
+        if (state.skip_probing || state.on_trial || (n_unknown <= g_sweep_below && state.branch_depth > 0)) {
+            if (state.sweep_dir < 0) return race_sweeps(mapped_rows, mapped_cols, pic, state, on_solution, trail, nullptr);
             // The first unknown cell in the sweep's direction. cm holds the
             // columns of the one component.
             if (state.sweep_dir < 2) {
@@ -3519,6 +3567,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
         const bool skip_ok = !g_no_probe_skip && state.balance_k <= 0.0 && g_anytime_tb == 0;
         bounds.reset(H, W);
 
+        state.probe_work += 2 * order.size();
         for (std::size_t oi = 0; oi < order.size(); ++oi) {
             const int idx = order[oi];
             int row = unknown_coords[idx].first;
@@ -3999,7 +4048,8 @@ void solve(const std::vector<std::vector<int>>& rows,
         *out_count = s;
     }
     if (g_debug_stats && count_mode)
-        std::fprintf(stderr, "cache-stats: key-memo misses=%llu sweep roots=%llu raced=%llu region splits=%llu region searches=%llu\n",
+        std::fprintf(stderr, "cache-stats: trials=%llu won=%llu spent=%llu key-memo misses=%llu sweep roots=%llu raced=%llu region splits=%llu region searches=%llu\n",
+                     static_cast<unsigned long long>(state.trials), static_cast<unsigned long long>(state.trials_won), static_cast<unsigned long long>(state.trial_spent),
                      static_cast<unsigned long long>(g_stat_key_memo_misses),
                      static_cast<unsigned long long>(g_stat_race_roots), static_cast<unsigned long long>(g_stat_race_ran), static_cast<unsigned long long>(state.regions_split), static_cast<unsigned long long>(state.region_calls));
     if (g_debug_stats && state.use_state_cache)

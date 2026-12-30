@@ -289,6 +289,7 @@ beats when both are set:
 | `NONOGRAM_NO_SKIP=1` | never latch the probing shut-off |
 | `NONOGRAM_SMALL_NOPROBE=n` | outside count mode: branch without probing at non-root nodes with at most n unknown cells (shipped: 47; 0 disables) |
 | `NONOGRAM_SWEEP_BELOW=n` | count mode: regions of at most n unknown cells are counted by row or column sweeps instead of probing (shipped: 250) |
+| `NONOGRAM_TRIAL_BELOW=n` | count mode: regions past that and of at most n unknown cells are swept on trial, and probed when the sweep explores too little or costs too much (shipped: 800; 0 disables) |
 | `NONOGRAM_SWEEP_RACE=n` | branch nodes each of the four sweep directions gets on trial (shipped: 2000) |
 | `NONOGRAM_PROBE_WINDOW`, `NONOGRAM_PROBE_THRESH` | the shut-off's yield window and threshold |
 | `NONOGRAM_DEAD_WINDOW`, `NONOGRAM_DEAD_FRAC` | the dead-work watchdog's window and fraction |
