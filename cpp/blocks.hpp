@@ -87,6 +87,16 @@ private:
         Cells<W> get(int j) const { Cells<W> c; for (int w = 0; w < W; ++w) c.w[w] = v[w][j]; return c; }
         void set(int j, const Cells<W>& c) { for (int w = 0; w < W; ++w) v[w][j] = c.w[w]; }
         Wide<W> load(int j) const { Wide<W> c; for (int w = 0; w < W; ++w) c.w[w] = BlockSpec::load(v[w] + j); return c; }
+        // load() of sets just stored one by one: a load wider than the store
+        // it reads from waits until that has left the store queue.
+        Wide<W> collect(int j) const {
+            Wide<W> c;
+            for (int w = 0; w < W; ++w) {
+                const volatile std::uint64_t* const p = v[w] + j;
+                c.w[w] = Lanes{p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]};
+            }
+            return c;
+        }
         void store(int j, const Wide<W>& c) { for (int w = 0; w < W; ++w) __builtin_memcpy(v[w] + j, &c.w[w], 64); }
     };
     // What language() takes, of a line cut to W words.
@@ -212,10 +222,10 @@ private:
         Cells<W> f, e = shr(up.get(0), 1) & shr(reverse(down.get(0)), turn);
         for (int g = 0; g < k; g += 8) {
             const Lanes l = load(len + g);
-            const Wide<W> rest = turned(down.load(g + 1), turn);
-            Wide<W> x = both(both(up.load(g), fits.load(g)), shr(rest, l));
+            const Wide<W> rest = turned(down.collect(g + 1), turn);
+            Wide<W> x = both(both(up.collect(g), fits.load(g)), shr(rest, l));
             if (LANGUAGE) later->choices<W>().starts.store(g, x);
-            const Wide<W> gap = both(shr(up.load(g + 1), all(1)), rest);
+            const Wide<W> gap = both(shr(up.collect(g + 1), all(1)), rest);
             Lanes have = all(1);
             for (int done = 1; done < longest; done *= 2) {
                 const Lanes by = least(have, l - have);
