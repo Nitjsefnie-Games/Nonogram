@@ -16,52 +16,50 @@ struct alignas(64) SweepLine {
     bool contradiction() const { return delta[0] == kContradiction; }
 };
 
+// Each key has two slots, side by side: the first holds what was last asked
+// for of the two. Few enough slots to stay near the L3 cache's share, and all
+// of them in use: a line is solved again in fewer cycles than its entry takes
+// from memory. A quarter to half full and up to 512 MB large, hard/3867 took
+// 15% more cycles, medium/18297 15% and easy_large/27174 16% for 8% fewer
+// instructions at most; 16 and 32 MB are up to 7% slower than 64.
 class SweepLineTable {
 public:
     void init(std::size_t budget_bytes) {
         max_slots_ = kMinSlots;
-        while (max_slots_ * 2 * sizeof(SweepLine) <= budget_bytes) max_slots_ *= 2;
+        while (max_slots_ < kMaxSlots && max_slots_ * 2 * sizeof(SweepLine) <= budget_bytes) max_slots_ *= 2;
         alloc(kMinSlots);
     }
-    std::size_t slots() const { return mask_ + 1; }
     void prefetch(__m128i key) const { __builtin_prefetch(&slots_[index(key)]); }
-    const SweepLine* find(__m128i key) const {
-        for (std::size_t i = index(key);; i = (i + 1) & mask_) {
-            const __m128i k = slots_[i].key;
-            const __m128i d = _mm_xor_si128(k, key);
-            if (_mm_testz_si128(d, d)) return &slots_[i];
-            if (_mm_testz_si128(k, k)) return nullptr;
-        }
+    const SweepLine* find(__m128i key) {
+        SweepLine &first = slots_[index(key)], &second = slots_[index(key) ^ 1];
+        if (__builtin_expect(same(first.key, key), 1)) return &first;
+        if (!same(second.key, key)) return nullptr;
+        std::swap(first, second);
+        return &first;
     }
     const SweepLine* insert(const SweepLine& e) {
-        // Denser while it is small, as FastLineCache.
-        if (++count_ * (slots() == kMinSlots ? 2 : 4) > slots()) {
-            if (slots() < max_slots_) grow();
-            else if (count_ * 2 > slots()) alloc(slots());  // full: everything goes
-        }
+        if (++count_ * 4 > slots_.size() * 3 && slots_.size() < max_slots_) grow();
         return place(e);
     }
 
 private:
-    static constexpr std::size_t kMinSlots = 512;
+    static constexpr std::size_t kMinSlots = 512, kMaxSlots = std::size_t{1} << 20;
+    static bool same(__m128i a, __m128i b) { const __m128i d = _mm_xor_si128(a, b); return _mm_testz_si128(d, d); }
     std::size_t index(__m128i key) const { return static_cast<std::size_t>(_mm_cvtsi128_si64(key)) & mask_; }
     const SweepLine* place(const SweepLine& e) {
-        std::size_t i = index(e.key);
-        while (!_mm_testz_si128(slots_[i].key, slots_[i].key)) i = (i + 1) & mask_;
+        const std::size_t i = index(e.key);
+        slots_[i ^ 1] = slots_[i];
         slots_[i] = e;
         return &slots_[i];
     }
     void alloc(std::size_t n) {
         slots_.assign(n, true);
         mask_ = n - 1;
-        count_ = 1;
     }
     void grow() {
         HugeArray<SweepLine> old;
         old.swap(slots_);
-        const std::size_t n = count_;
         alloc(old.size() == kMinSlots ? kMinSlots * 8 : old.size() * 2);
-        count_ = n;
         for (const SweepLine& e : old) if (!_mm_testz_si128(e.key, e.key)) place(e);
     }
     HugeArray<SweepLine> slots_;
@@ -325,7 +323,7 @@ private:
                     KW <= 2 ? _mm_setzero_si128() : KW == 3 ? _mm_cvtsi64_si128(word(KW - 1)) : _mm_set_epi64x(word(KW - 1), word(KW <= 2 ? 0 : 2)));
     }
     // The hashes of the cell's row and column with the cell FULL, then EMPTY.
-    void open(int row, int col, __m128i* h) const {
+    void open(int row, int col, __m128i* h) {
         for (int val = FULL; val >= EMPTY; --val) {
             *h = hash(board_, 0, row, col >> 5, mask(col, val));
             probe_table_.prefetch(*h++);
@@ -700,6 +698,10 @@ private:
     }
 
     // Settles the cell and all that follows from it. False on a contradiction.
+    // Not shipped: looking up first the lines that led to the cell's last
+    // contradiction. medium/18297's average one then takes 18 lookups instead
+    // of 31, but those saved are in the nearest cache: cycles there -2%,
+    // hard/3867 +3%.
     bool settle(const Frame& f, int row, int col, std::int8_t val) {
         Line &r = f.line[0][row], &c = f.line[1][col];
         r.hash = _mm_xor_si128(r.hash, cell_[col][val]);
