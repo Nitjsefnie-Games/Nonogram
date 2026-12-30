@@ -9,7 +9,7 @@ CXXFLAGS = -O3 -march=native -flto -std=c++17 -Wall -Wextra -pedantic \
 # process per puzzle and most puzzles solve in well under a millisecond, so
 # dynamic loading dominated their wall time (easy_large/7368: 2.9ms -> 1.7ms
 # per process, page faults 234 -> 149, measured over 200 runs).
-LDFLAGS = -static
+LDFLAGS = -static -Wl,--eh-frame-hdr -Wl,--wrap=__register_frame_info -Wl,--wrap=__deregister_frame_info
 
 SRCS = main.cpp lines.cpp picture.cpp puzzle_io.cpp search.cpp
 OBJS = $(SRCS:.cpp=.o)
