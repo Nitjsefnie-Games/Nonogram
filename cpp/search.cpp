@@ -342,7 +342,10 @@ constexpr int kSweepRace = 2000;
 constexpr double kSweepLoyal = 2.0;
 constexpr double kSweepSlack = 3.0;
 constexpr double kSweepDoubt = 1.5;  // 1: hard/23210 takes 1.4 times the instructions
-constexpr double kSweepHopeless = 8.0;  // an estimate stops at this many times the least so far
+// An estimate stops at this many times the least so far. Instructions over four
+// sampling seeds of seven puzzles: 8 takes 2.8% more on average, 1.3 on
+// hard/23210 1.6 times as many.
+constexpr double kSweepHopeless = 2.0;
 // Past kSweepBelow a sweep is a trial. Whether it beats probing varies by
 // orders of magnitude between regions of one size, so a region of up to
 // kTrialBelow cells is given back to probing when the estimate or the trial
@@ -2850,15 +2853,23 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
         ++g_stat_race_ran;
         estimated = true;
         double least = trial ? static_cast<double>(stop_at - std::min(stop_at, state.branch_nodes)) / kSweepHopeless : HUGE_VAL;
+        double best = HUGE_VAL;
+        const std::uint64_t before = state.branch_nodes;
         for (int i = 0; i < 4 && !over; ++i) {
             const int dir = state.sweep_pref ^ i;
             if (state.sweeper) {
+                // The estimates left would take more nodes than the best sweep so far.
+                if (i > 0 && best * i < static_cast<double>((4 - i) * (state.branch_nodes - before))) {
+                    cost[dir] = kSweepHopeless * best;
+                    continue;
+                }
                 cost[dir] = state.sweeper->estimate(dir, kSweepHopeless * least);
             } else {
                 if (i > 0) over = ends(dir, g_sweep_race);
                 cost[dir] = g_sweep_race / std::max(gain, 1e-300);
             }
             least = std::min(least, cost[dir]);
+            best = std::min(best, cost[dir]);
         }
     }
     const auto too_long = [&](int dir) { return trial && static_cast<double>(state.branch_nodes) + cost[dir] > static_cast<double>(stop_at); };
