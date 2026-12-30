@@ -14,6 +14,14 @@ template <int W>
 struct Cells {
     std::uint64_t w[W] = {};
     static Cells below(int n) { Cells c; for (int i = 0; i < W; ++i) c.w[i] = ~0ULL; return c.below_only(static_cast<unsigned>(n)); }
+    // Built in registers: a set changed word by word in memory and then read
+    // as one vector waits for the store queue.
+    static Cells only(int i) {
+        Cells c;
+        c.w[0] = W == 1 || i < 64 ? 1ULL << (i & 63) : 0;
+        if (W == 2) c.w[W - 1] = i < 64 ? 0 : 1ULL << (i & 63);
+        return c;
+    }
     bool any() const { std::uint64_t o = 0; for (const std::uint64_t x : w) o |= x; return o != 0; }
     int first() const { return W == 1 || w[0] != 0 ? __builtin_ctzll(w[0]) : 64 + __builtin_ctzll(w[W - 1]); }
     int last() const { return W == 1 || w[W - 1] == 0 ? 63 - __builtin_clzll(w[0]) : 127 - __builtin_clzll(w[W - 1]); }
