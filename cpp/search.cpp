@@ -310,6 +310,30 @@ struct SmallTimer {
 // 4.4x; 16 is half the gain.
 constexpr int kSmallNoProbe = 47;
 
+// Count mode: a region of at most kSweepBelow unknown cells (any region once
+// probing is latched off) is counted by a sweep, which branches on the first
+// unknown cell row by row or column by column. The state cache keys on what
+// the lines still admit, so a sweep is a DP over the states of the lines it
+// cuts, where the most-constrained-first order scattered the cut over the
+// region. Which of the four directions is short differs by puzzle by 5-10x
+// and no estimate from the lines' live states told them apart on
+// easy_large/7382 and 36950, so race_sweeps tries each for kSweepRace branch
+// nodes and the best two for kSweepFinal times that; the explored fraction
+// at 1,000 to 4,000 nodes ranked the best or second best first on 10 of 11
+// puzzles, and the cache keeps what a stopped trial finished.
+// kSweepBelow (branch nodes, probes): at 130 hard/23210 goes from 501k and
+// 74k to 4.4M and 1.5M, hard/30532 from 0.5 s to 6.6 s; at 600 easy_large/7382
+// and medium/18297 no longer finish in 20 s (2.3 s and 15 s). Measured and
+// not shipped (2026-12-30): a sweep on trial at regions of up to 800 cells,
+// kept when it explored a tenth within one node per cell -- medium/18297's
+// probes 33M -> 1.3M, but hard/30532 and hard/23210 no longer finish in 25 s;
+// taking the border line with the fewest unknowns next instead of holding one
+// direction: up to 9x the nodes of the best direction.
+constexpr int kSweepBelow = 250;
+constexpr int kSweepRace = 2000;
+constexpr int kSweepFinal = 8;
+std::uint64_t g_stat_race_roots = 0, g_stat_race_ran = 0;
+
 // NONOGRAM_BRANCH_K=<k> (stats build only): score branch cells by k*min - max
 // instead of the shipped (min, then smaller max) order, for exploring the
 // balance penalty. Values of 4-8 halve 9-Dom's tree again and cut webpbn 12548
@@ -361,6 +385,10 @@ const int g_small_noprobe = env_knob("SMALL_NOPROBE") ? std::atoi(env_knob("SMAL
 const bool g_early_solve = env_knob("EARLY_SOLVE") != nullptr;
 // NONOGRAM_PROBE_WINDOW / NONOGRAM_PROBE_THRESH override the shut-off window
 // and yield threshold.
+// NONOGRAM_SWEEP_BELOW / NONOGRAM_SWEEP_RACE override kSweepBelow and
+// kSweepRace.
+const int g_sweep_below = env_knob("SWEEP_BELOW") ? std::atoi(env_knob("SWEEP_BELOW")) : kSweepBelow;
+const int g_sweep_race = env_knob("SWEEP_RACE") ? std::atoi(env_knob("SWEEP_RACE")) : kSweepRace;
 const std::size_t g_probe_window = env_knob("PROBE_WINDOW") ? std::strtoull(env_knob("PROBE_WINDOW"), nullptr, 10) : 100;
 const double g_probe_thresh = env_knob("PROBE_THRESH") ? std::atof(env_knob("PROBE_THRESH")) : 0.01;
 // NONOGRAM_DEAD_WINDOW / NONOGRAM_DEAD_FRAC override the dead-work watchdog's
@@ -391,6 +419,8 @@ constexpr bool g_first_val_low = false;
 constexpr bool g_no_skip = false;
 constexpr int g_small_noprobe = kSmallNoProbe;
 constexpr bool g_early_solve = false;
+constexpr int g_sweep_below = kSweepBelow;
+constexpr int g_sweep_race = kSweepRace;
 constexpr std::size_t g_probe_window = 100;
 constexpr double g_probe_thresh = 0.01;
 #endif
@@ -1479,6 +1509,12 @@ struct SolveState {
     std::uint64_t sc_saved[kScBuckets] = {};
     bool sc_off[kScBuckets] = {};
     double sc_yield = 0.1;
+    // The direction of the sweep this node is in (0 rows from the top, 1 from
+    // the bottom, 2 columns from the left, 3 from the right), -1 outside one.
+    int sweep_dir = -1;
+    int sweep_pref = 0;             // the direction that won last
+    std::uint64_t race_limit = ~0ULL;  // branch_nodes past which a sweep on trial gives up
+    bool race_abort = false;
     bool skip_probing = false;
     // Dead-work watchdog for the latched (no-probing) mode. The yield window
     // shuts probing off when few probes find contradictions, but that is
@@ -2711,6 +2747,80 @@ void revert_branch(Picture& pic,
     pic.col_queue.reset();
 }
 
+// Counts the current region by row and column sweeps in four directions on
+// trial, each stopped after a node budget: the two that explored most go on
+// to a longer trial, and the better of those runs to the end.
+bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
+                 const std::vector<const LineSpec*>& mapped_cols,
+                 Picture& pic,
+                 SolveState& state,
+                 const OnSolution& on_solution,
+                 Trail& trail) {
+    const std::size_t mark = trail.changed_cell_indices.size();
+    const int saved_unknown_count = pic.unknown_count;
+    const std::size_t key_mark = state.key_undo.size();
+    const StateTable::Key gk = state.grid_key, rgk = state.region_key;
+    const std::vector<char> region_row = state.region_row, region_col = state.region_col;
+    const std::vector<std::uint64_t> region_bits = state.region_bits;
+    const std::vector<int> dirty_rows = trail.dirty_rows, dirty_cols = trail.dirty_cols;  // a gated node leaves some
+    const std::size_t path_len = state.path_len;
+    const int depth = state.branch_depth;
+    const double mass = g_explored_mass, scale = g_mass_scale;
+    const u128 counted = g_counted_so_far;
+    const int H = pic.height();
+    int dirs[4] = {state.sweep_pref, state.sweep_pref ^ 1, state.sweep_pref ^ 2, state.sweep_pref ^ 3};
+    double gain[4];
+    ++g_stat_race_roots;
+    int n = 4;
+    std::uint64_t budget = static_cast<std::uint64_t>(g_sweep_race);
+    for (;;) {
+        for (int i = 0; i < n; ++i) {
+            state.race_limit = n == 1 ? ~0ULL : state.branch_nodes + budget;
+            state.sweep_dir = dirs[i];
+            const bool done = solve_backtrack(mapped_rows, mapped_cols, pic, state, on_solution, trail);
+            state.sweep_dir = -1;
+            state.race_limit = ~0ULL;
+            if (done) {
+                if (n < 4 || i > 0) state.sweep_pref = dirs[i];
+                return true;
+            }
+            if (!state.race_abort) return false;
+            state.race_abort = false;
+            if (i == 0 && n == 4) ++g_stat_race_ran;
+            gain[i] = g_explored_mass - mass;
+            // Back to the node the trial started from.
+            revert_branch(pic, trail, mark, saved_unknown_count);
+            for (std::size_t j = state.key_undo.size(); j > key_mark; --j) {
+                const SolveState::KeyUndo& u = state.key_undo[j - 1];
+                if (u.line < H) state.row_hash[static_cast<std::size_t>(u.line)] = u.old;
+                else state.col_hash[static_cast<std::size_t>(u.line - H)] = u.old;
+            }
+            state.key_undo.resize(key_mark);
+            state.grid_key = gk;
+            state.region_key = rgk;
+            for (int r : trail.dirty_rows) trail.row_hash_dirty[static_cast<std::size_t>(r)] = 0;
+            trail.dirty_rows.clear();
+            for (int c : trail.dirty_cols) trail.col_hash_dirty[static_cast<std::size_t>(c)] = 0;
+            trail.dirty_cols.clear();
+            for (int r : dirty_rows) { trail.row_hash_dirty[static_cast<std::size_t>(r)] = 1; trail.dirty_rows.push_back(r); }
+            for (int c : dirty_cols) { trail.col_hash_dirty[static_cast<std::size_t>(c)] = 1; trail.dirty_cols.push_back(c); }
+            state.region_row = region_row;
+            state.region_col = region_col;
+            state.region_bits = region_bits;
+            state.path_len = path_len;
+            state.branch_depth = depth;
+            g_explored_mass = mass;
+            g_mass_scale = scale;
+            g_counted_so_far = counted;
+        }
+        n /= 2;
+        for (int i = 0; i < n; ++i)
+            for (int j = i + 1; j < 2 * n; ++j)
+                if (gain[j] > gain[i]) { std::swap(gain[i], gain[j]); std::swap(dirs[i], dirs[j]); }
+        budget *= static_cast<std::uint64_t>(kSweepFinal);
+    }
+}
+
 bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
                      const std::vector<const LineSpec*>& mapped_cols,
                      Picture& pic,
@@ -2725,6 +2835,10 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
     }
     if (g_stop_requested) {
         g_stop_path = state.path_string();
+        return false;
+    }
+    if (state.branch_nodes > state.race_limit) {
+        state.race_abort = true;
         return false;
     }
 
@@ -2914,6 +3028,10 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
         }
     };
 
+    int best_row = -1;
+    int best_col = -1;
+    std::int8_t best_first_val = FULL;
+    bool sweeping = false;
     if (state.count_mode) {
         // Split the region's unknown cells into independent regions: rows
         // and columns joined by an unknown cell. More than one means the
@@ -3003,6 +3121,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
                         }
                     }
                 }
+                cm[0] = cm0;
             } else if (kw == 2) {
                 // Two key words per row (33 to 64 columns): both mask words
                 // in registers, the join test two ands and an or. The
@@ -3028,6 +3147,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
                         }
                     }
                 }
+                cm[0] = cm0; cm[1] = cm1;
             } else if (kw == 3) {
                 // Three words (65 to 96 columns), likewise.
                 std::uint64_t cm0 = rk[r0 * 3] & kUnknownBits;
@@ -3053,6 +3173,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
                         }
                     }
                 }
+                cm[0] = cm0; cm[1] = cm1; cm[2] = cm2;
             } else {
             for (int w = 0; w < kw; ++w) cm[w] = rk[r0 * kw + w] & kUnknownBits;
             while (grew) {
@@ -3188,11 +3309,50 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
             }
             return true;
         }
+        if (state.skip_probing || (n_unknown <= g_sweep_below && state.branch_depth > 0)) {
+            if (state.sweep_dir < 0) return race_sweeps(mapped_rows, mapped_cols, pic, state, on_solution, trail);
+            // The first unknown cell in the sweep's direction. cm holds the
+            // columns of the one component.
+            if (state.sweep_dir < 2) {
+                const std::uint64_t* zr = trail.row_bucket.data();
+                auto rows_at = [&](int wd) {
+                    std::uint64_t m = ~zr[wd];
+                    if (region) m &= state.region_bits[static_cast<std::size_t>(wd)];
+                    else if (64 * wd + 64 > H) m &= (1ULL << (H - 64 * wd)) - 1;
+                    return m;
+                };
+                if (state.sweep_dir == 0) {
+                    int wd = 0;
+                    while (rows_at(wd) == 0) ++wd;
+                    best_row = 64 * wd + __builtin_ctzll(rows_at(wd));
+                } else {
+                    int wd = row_words - 1;
+                    while (rows_at(wd) == 0) --wd;
+                    best_row = 64 * wd + 63 - __builtin_clzll(rows_at(wd));
+                }
+                const std::uint64_t* k = rk + static_cast<std::size_t>(best_row) * kw;
+                int w = 0;
+                while ((k[w] & kUnknownBits) == 0) ++w;
+                best_col = 32 * w + (__builtin_ctzll(k[w] & kUnknownBits) >> 1);
+            } else {
+                if (state.sweep_dir == 2) {
+                    int w = 0;
+                    while (cm[w] == 0) ++w;
+                    best_col = 32 * w + (__builtin_ctzll(cm[w]) >> 1);
+                } else {
+                    int w = kw - 1;
+                    while (cm[w] == 0) --w;
+                    best_col = 32 * w + ((63 - __builtin_clzll(cm[w])) >> 1);
+                }
+                const std::uint64_t* k = pic.col_keys.data() + static_cast<std::size_t>(best_col) * kw;
+                int w = 0;
+                while ((k[w] & kUnknownBits) == 0) ++w;
+                best_row = 32 * w + (__builtin_ctzll(k[w] & kUnknownBits) >> 1);
+            }
+            sweeping = true;
+        }
     }
 
-    int best_row = -1;
-    int best_col = -1;
-    std::int8_t best_first_val = FULL;
 
     // Neighbor score: count of filled (non-UNKNOWN) orthogonal neighbours,
     // out-of-bounds counting as 1. Read from the packed row keys, whose
@@ -3226,7 +3386,9 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
     // descending neighbor, compared as the pair (line_constraint, -neighbor)
     // so std::less gives the desired order (a larger neighbor wins ties).
 
-    if (state.skip_probing || (g_small_noprobe > 0 && n_unknown <= g_small_noprobe && state.branch_depth > 0)) {
+    if (sweeping) {
+        // The sweep chose the cell above.
+    } else if (state.skip_probing || (g_small_noprobe > 0 && n_unknown <= g_small_noprobe && state.branch_depth > 0)) {
         // Pick the unknown cell with the smallest composite key (most-
         // constrained line; tie-broken by highest neighbor score). Single
         // row-major scan, no coords/scores arrays materialized.
@@ -3874,8 +4036,8 @@ void solve(const std::vector<std::vector<int>>& rows,
         *out_count = s;
     }
     if (g_debug_stats && count_mode)
-        std::fprintf(stderr, "cache-stats: region splits=%llu region searches=%llu\n",
-                     static_cast<unsigned long long>(state.regions_split), static_cast<unsigned long long>(state.region_calls));
+        std::fprintf(stderr, "cache-stats: sweep roots=%llu raced=%llu region splits=%llu region searches=%llu\n",
+                     static_cast<unsigned long long>(g_stat_race_roots), static_cast<unsigned long long>(g_stat_race_ran), static_cast<unsigned long long>(state.regions_split), static_cast<unsigned long long>(state.region_calls));
     if (g_debug_stats && state.use_state_cache)
     {
         std::fprintf(stderr, "cache-stats: state lookups=%llu hits=%llu evictions=%llu entries=%zu of %zu slots\n",
