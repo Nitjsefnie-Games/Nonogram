@@ -75,6 +75,9 @@ public:
     // Counts it in state.sweep_dir's direction into state.result; false when
     // stopped (as solve_backtrack).
     virtual bool run() = 0;
+    // About how many nodes a sweep of it in direction `dir` takes; past
+    // `enough` it stops looking and returns what it has.
+    virtual double estimate(int dir, double enough) = 0;
 
     // Takes the picture as the board to probe on, at a node of this branch
     // depth, and forgets the bounds. `grown`: the node's last board with more
@@ -170,7 +173,75 @@ public:
     }
 
     bool run() override {
-        along_ = st_.sweep_dir >> 1;
+        start(st_.sweep_dir);
+        copy(frame(0), frame(1));
+        return node(1, 2, 3, root_);
+    }
+
+    // A sweep's nodes come in layers, by their first unknown cell. Of each
+    // layer kSampled states at most are kept, each with a weight, the number
+    // of states it stands for, and searched one node further, into later
+    // layers (Chen's estimate of a tree, on a graph: sample() joins what
+    // meets). A state that the table holds costs its node only.
+    double estimate(int dir, double enough) override {
+        start(dir);
+        salt_ = st_.branch_nodes * 0xD6E8FEB86659FD93ULL;
+        const auto put = [&](unsigned char* m, const Region& rg, double weight, int parent) {
+            const Frame f = frame_at(m);
+            Set left = f.h->live[along_] & rg.lines[along_];
+            for (bool whole = true; left.any(); whole = false) {
+                Region part = component(f, left);
+                unsigned char* to = m;
+                if (whole && !left.any()) {
+                    part = rg;
+                } else {
+                    part.base = _mm_sub_epi64(f.h->key, region_key(f, part));
+                    to = slot();
+                    copy(f, frame_at(to));
+                }
+                const int line = first_line(dir, f.h->live[along_] & part.lines[along_]);
+                layers_[(dir & 1 ? kMaxFastCells - 1 - line : line) * kMaxFastCells + open_cells(f, line).first()].push_back(Sample{state_key(f, part), weight, parent, to, part});
+                if (to == m) return;
+            }
+            free_.push_back(m);
+        };
+        unsigned char* const root = slot();
+        copy(frame(0), frame_at(root));
+        lineage_.assign(1, Ancestor{-1, 1});
+        put(root, root_, 1, 0);
+        double total = 0;
+        while (!layers_.empty() && total <= enough) {
+            const auto [at, layer] = std::move(*layers_.begin());
+            layers_.erase(layers_.begin());
+            std::vector<Sample> states = sample(layer, total);
+            const int k = at / kMaxFastCells, line = dir & 1 ? kMaxFastCells - 1 - k : k, cell = at % kMaxFastCells;
+            const int row = along_ == 0 ? line : cell, col = along_ == 0 ? cell : line;
+            st_.branch_nodes += states.size();
+            if (g_debug_stats) g_stat_nodes += states.size();
+            for (const Sample& s : states) {
+                if (st_.state_cache.find(s.key)) {
+                    free_.push_back(s.frame);
+                    continue;
+                }
+                const int id = static_cast<int>(lineage_.size());
+                lineage_.push_back(Ancestor{s.parent, s.weight});
+                unsigned char* const other = slot();
+                copy(frame_at(s.frame), frame_at(other));
+                if (settle(frame_at(other), row, col, FULL)) put(other, s.rg, s.weight, id);
+                else free_.push_back(other);
+                if (settle(frame_at(s.frame), row, col, EMPTY)) put(s.frame, s.rg, s.weight, id);
+                else free_.push_back(s.frame);
+            }
+        }
+        for (const auto& l : layers_)
+            for (const Sample& s : l.second) free_.push_back(s.frame);
+        layers_.clear();
+        return total;
+    }
+
+    // Fills in the root's cells of the lines that a sweep in direction `dir` goes along.
+    void start(int dir) {
+        along_ = dir >> 1;
         const Frame f = frame(0);
         for (int i = 0; i < n_[along_]; ++i) {
             for (int w = 0; w < LW; ++w) {
@@ -178,8 +249,6 @@ public:
                 f.full[w * lines_ + i] = root_cells_[along_][i].full.w[w];
             }
         }
-        copy(f, frame(1));
-        return node(1, 2, 3, root_);
     }
 
     void load_probes(const Picture& pic, int depth, bool grown) override {
@@ -427,8 +496,8 @@ private:
 
     // --- Sweeps ---
     static std::size_t round(std::size_t n) { return (n + 63) & ~std::size_t{63}; }
-    Frame frame(int d) const {
-        unsigned char* const p = mem_.get() + static_cast<std::size_t>(d) * frame_bytes_;
+    Frame frame(int d) const { return frame_at(mem_.get() + static_cast<std::size_t>(d) * frame_bytes_); }
+    Frame frame_at(unsigned char* p) const {
         return Frame{reinterpret_cast<Head*>(p), {reinterpret_cast<Line*>(p + off_[0]), reinterpret_cast<Line*>(p + off_[1])},
                      reinterpret_cast<std::uint64_t*>(p + off_[2]), reinterpret_cast<std::uint64_t*>(p + off_[3])};
     }
@@ -667,6 +736,8 @@ private:
         return c;
     }
 
+    static int first_line(int dir, const Set& lines) { return dir & 1 ? lines.last() : lines.first(); }
+
     // Splits off `left`, lines the sweep goes along, their first independent
     // region: those joined to the first of them by unknown cells, and the
     // lines crossing them there.
@@ -739,7 +810,7 @@ private:
                     st_.race_abort = true;
                     return false;
                 }
-                const int line = st_.sweep_dir & 1 ? left.last() : left.first(), cell = open_cells(f, line).first();
+                const int line = first_line(st_.sweep_dir, left), cell = open_cells(f, line).first();
                 const int row = along_ == 0 ? line : cell, col = along_ == 0 ? cell : line;
                 if (g_debug_stats) ++g_stat_nodes;
                 if ((++st_.branch_nodes & 0xFFFF) == 0 && g_progress_interval > 0.0) maybe_print_progress();
@@ -846,6 +917,75 @@ private:
         return true;
     }
 
+    // --- Estimates ---
+    static constexpr std::size_t kSampled = 32;
+    static constexpr double kNear = 16;
+    struct Ancestor { int parent; double weight; };
+    int common_ancestor(int a, int b) const {
+        while (a != b) {
+            if (a < b) std::swap(a, b);
+            a = lineage_[static_cast<std::size_t>(a)].parent;
+        }
+        return a;
+    }
+    // A state of a layer, reached from the searched state `parent`.
+    struct Sample { StateTable::Key key; double weight; int parent; unsigned char* frame; Region rg; };
+
+    unsigned char* slot() {
+        if (free_.empty()) {
+            slots_.emplace_back(static_cast<unsigned char*>(std::aligned_alloc(64, frame_bytes_)), std::free);
+            if (!slots_.back()) throw std::bad_alloc();
+            return slots_.back().get();
+        }
+        unsigned char* const m = free_.back();
+        free_.pop_back();
+        return m;
+    }
+    // Joins the equal states of a layer, adds the number of states it is
+    // thought to have to `total` and keeps kSampled of them at most, each with
+    // a chance by its weight.
+    // Two samples of weights a and b whose last common ancestor has weight c
+    // are both there with a chance of c / ab, so where they meet they stand
+    // for ab / c such meetings. Near relatives meet all over a layer, and all
+    // its states shrink by them; far ones meet in a state that many paths
+    // lead to, and only that state does. With every meeting taken for a chance
+    // one hard/3867 was estimated 10 to 20 times too short in one direction.
+    std::vector<Sample> sample(std::vector<Sample> in, double& total) {
+        std::sort(in.begin(), in.end(), [](const Sample& a, const Sample& b) { return a.key.a != b.key.a ? a.key.a < b.key.a : a.key.b < b.key.b; });
+        std::vector<Sample> out;
+        double paths = 0, meetings = 0, states = 0;
+        for (std::size_t i = 0, end; i < in.size(); i = end) {
+            for (end = i + 1; end < in.size() && in[end].key.a == in[i].key.a && in[end].key.b == in[i].key.b; ++end) free_.push_back(in[end].frame);
+            Sample s = in[i];
+            s.weight = 0;
+            for (std::size_t j = i; j < end; ++j) {
+                double popular = 1;
+                for (std::size_t k = i; k < end; ++k) {
+                    if (k == j) continue;
+                    const double from = lineage_[static_cast<std::size_t>(common_ancestor(in[j].parent, in[k].parent))].weight;
+                    if (std::max(in[j].weight, in[k].weight) > kNear * from) popular += in[k].weight / from;
+                    else meetings += in[j].weight * in[k].weight / from;
+                }
+                paths += in[j].weight;
+                s.weight += in[j].weight / popular;
+            }
+            states += s.weight;
+            out.push_back(s);
+        }
+        const double shrink = std::max(static_cast<double>(out.size()) / states, 1 / (1 + meetings / paths));
+        total += states * shrink;
+        for (Sample& s : out) s.weight = std::max(1.0, s.weight * shrink);
+        if (out.size() > kSampled) {
+            const auto rank = [this](const Sample& s) { return s.weight / (static_cast<double>((s.key.a ^ s.key.b ^ salt_) * 0x9E3779B97F4A7C15ULL >> 11) + 1) * 0x1p53; };
+            std::nth_element(out.begin(), out.begin() + kSampled, out.end(), [&](const Sample& a, const Sample& b) { return rank(a) > rank(b); });
+            const double least = rank(out[kSampled]);
+            for (std::size_t i = kSampled; i < out.size(); ++i) free_.push_back(out[i].frame);
+            out.erase(out.begin() + kSampled, out.end());
+            for (Sample& s : out) s.weight = std::max(s.weight, least);
+        }
+        return out;
+    }
+
     static StateTable::Key state_key(const Frame& f, const Region& rg) {
         const __m128i k = _mm_sub_epi64(f.h->key, rg.base);
         return StateTable::normalize(static_cast<std::uint64_t>(_mm_cvtsi128_si64(k)), static_cast<std::uint64_t>(_mm_extract_epi64(k, 1)));
@@ -873,6 +1013,11 @@ private:
     LineCells<LW> root_cells_[2][kMaxFastCells];
     std::size_t off_[4] = {}, frame_bytes_ = 0, frames_ = 0;
     std::unique_ptr<unsigned char, void (*)(void*)> mem_{nullptr, std::free};
+    std::vector<std::unique_ptr<unsigned char, void (*)(void*)>> slots_;  // the frames of estimates
+    std::vector<unsigned char*> free_;                                    // those not in use
+    std::uint64_t salt_ = 0;
+    std::vector<Ancestor> lineage_;              // of the states searched
+    std::map<int, std::vector<Sample>> layers_;  // by first unknown cell, in the sweep's order
     Region root_{};
     bool large_ = false;  // past kSweepBelow
     SweepLineTable table_, probe_table_;  // apart, or the probes' lines spread out those a sweep meets again
