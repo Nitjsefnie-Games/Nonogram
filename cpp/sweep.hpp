@@ -471,6 +471,25 @@ private:
             std::memcpy(cells + p, &b, 8);
         }
     }
+    template <bool SWEEP, int W>
+    static void solve_blocks(const BlockSpec& spec, int n, const std::uint64_t* k, SweepLine& e) {
+        const LineCells<W> c = line_cells<W, KW>(k);
+        BlockSpec::Left<W> left;
+        if (!spec.solve<SWEEP>(n, c.unknown, c.full, left)) {
+            e.delta[0] = SweepLine::kContradiction;
+            return;
+        }
+        const Cells<W> settled = c.unknown ^ left.open;
+        std::uint64_t closed[KW];
+        for (int w = 0; w < KW; ++w) {
+            if (w < 2 * W) {
+                const int s = 32 * (w & 1);
+                e.delta[w] = _pdep_u64(settled.w[w / 2] >> s, kUnknownBits) | _pdep_u64((settled.w[w / 2] & left.full.w[w / 2]) >> s, ~kUnknownBits);
+            }
+            closed[w] = k[w] ^ e.delta[w];
+        }
+        if (SWEEP) e.lang = left.open.any() ? with_unknowns<KW>(left.language, closed) : _mm_setzero_si128();
+    }
     // SWEEP: for the sweeps' table, with the language hash; else for the probes'.
     template <bool SWEEP>
     __attribute__((noinline)) const SweepLine* miss(int s, int i, const std::uint64_t* k, __m128i h) {
@@ -479,21 +498,9 @@ private:
         SweepLine e{};
         e.key = h;
         e.lang = _mm_set1_epi8(-1);
-        if (n <= BlockSpec::kMaxCells && spec.blocks.usable) {
-            const LineCells c = line_cells<KW>(k);
-            std::uint64_t full, empty, starts[BlockSpec::kMaxBlocks];
-            if (spec.blocks.solve(n, c.unknown | c.full, ((1ULL << n) - 1) & ~c.full, full, empty, starts)) {
-                const std::uint64_t open = c.unknown & full & empty, settled = c.unknown ^ open;
-                for (int w = 0; w < std::min(KW, 2); ++w)
-                    e.delta[w] = _pdep_u64(settled >> (32 * w), kUnknownBits) | _pdep_u64((settled & full) >> (32 * w), ~kUnknownBits);
-                if (SWEEP) {
-                    std::uint64_t closed[KW];
-                    for (int w = 0; w < KW; ++w) closed[w] = k[w] ^ e.delta[w];
-                    e.lang = open == 0 ? _mm_setzero_si128() : with_unknowns<KW>(spec.blocks.language(open, c.full, starts), closed);
-                }
-            } else {
-                e.delta[0] = SweepLine::kContradiction;
-            }
+        if (spec.blocks.takes(n)) {
+            if (BlockSpec::words(n) == 1) solve_blocks<SWEEP, 1>(spec.blocks, n, k, e);
+            else solve_blocks<SWEEP, 2>(spec.blocks, n, k, e);
         } else {
             std::int8_t cells[kMaxFastCells + 8];
             std::uint64_t unknown = 0;

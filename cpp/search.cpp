@@ -1785,16 +1785,25 @@ inline __m128i with_unknowns(__m128i x, const std::uint64_t* words) {
     return _mm_aesenc_si128(_mm_aesenc_si128(_mm_aesenc_si128(x, sd), sd), sd);
 }
 
-// The cells of a line of up to BlockSpec::kMaxCells as sets, from its key.
-struct LineCells { std::uint64_t unknown = 0, full = 0; };
-template <int KW>
-inline LineCells line_cells(const std::uint64_t* words) {
-    LineCells c;
-    for (int w = 0; w < std::min(KW, 2); ++w) {
-        c.unknown |= _pext_u64(words[w], kUnknownBits) << (32 * w);
-        c.full |= _pext_u64(words[w], ~kUnknownBits) << (32 * w);
+// The cells of a line that BlockSpec takes as sets, from its key.
+template <int W>
+struct LineCells { Cells<W> unknown, full; };
+template <int W, int KW>
+inline LineCells<W> line_cells(const std::uint64_t* words) {
+    LineCells<W> c;
+    for (int w = 0; w < std::min(KW, 2 * W); ++w) {
+        c.unknown.w[w / 2] |= _pext_u64(words[w], kUnknownBits) << (32 * (w & 1));
+        c.full.w[w / 2] |= _pext_u64(words[w], ~kUnknownBits) << (32 * (w & 1));
     }
     return c;
+}
+// residual_key_miss for such a line.
+template <int W, int KW>
+inline __m128i block_key(const BlockSpec& spec, int n, const std::uint64_t* words) {
+    const LineCells<W> c = line_cells<W, KW>(words);
+    BlockSpec::Left<W> left;
+    spec.solve<true>(n, c.unknown, c.full, left);
+    return with_unknowns<KW>(left.language, words);
 }
 
 // KW: the key word count, so the loops over the words fold for the common
@@ -1807,12 +1816,8 @@ __attribute__((noinline))
 __m128i residual_key_miss(const LineSpec& spec, const std::int8_t* cells, std::size_t stride,
                                       std::size_t n, const std::uint64_t* words) {
     constexpr int kw = KW;
-    if (n <= BlockSpec::kMaxCells && spec.blocks.usable) {
-        const LineCells c = line_cells<KW>(words);
-        std::uint64_t full, empty, starts[BlockSpec::kMaxBlocks];
-        spec.blocks.solve(static_cast<int>(n), c.unknown | c.full, ((1ULL << n) - 1) & ~c.full, full, empty, starts);
-        return with_unknowns<KW>(spec.blocks.language(c.unknown, c.full, starts), words);
-    }
+    if (const int len = static_cast<int>(n); spec.blocks.takes(len))
+        return BlockSpec::words(len) == 1 ? block_key<1, KW>(spec.blocks, len, words) : block_key<2, KW>(spec.blocks, len, words);
     // First and last unknown cell from the packed key.
     std::size_t fu = 0, lu = 0;
     for (int w = 0; w < kw; ++w) {
