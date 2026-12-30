@@ -56,11 +56,13 @@ struct BlockSpec {
     explicit BlockSpec(const std::vector<int>& clue) {
         if (clue.size() == 1 && clue[0] == 0) usable = true;
         if (usable || clue.size() >= kMaxBlocks) return;
+        int at = 0;
         for (const int c : clue) {
-            if (c <= 0 || c > 62) return;
+            if (c <= 0 || c > 62 || at + c > kMaxCells) return;
             longest = std::max(longest, c);
+            packed_ |= ((Bits{1} << c) - 1) << at;
+            before_[++blocks] = static_cast<unsigned char>(at += c + 1);
         }
-        blocks = static_cast<int>(clue.size());
         eights_.reset(new Eight[clue.size() / 8 + 2]());
         std::copy(clue.begin(), clue.end(), eights_[0].v);
         len = eights_[0].v;
@@ -147,22 +149,21 @@ public:
 private:
     struct alignas(64) Eight { std::uint64_t v[8]; };
     std::unique_ptr<Eight[]> eights_;
+    __extension__ typedef unsigned __int128 Bits;
+    Bits packed_ = 0;                             // the blocks as runs from cell 0 on, one blank apart
+    unsigned char before_[kMaxBlocks + 1] = {};  // the cells of packed_ before each block
 
     template <int W>
     static int runs(const Cells<W>& x) { return x.minus(shl(x, 1)).count(); }
-    // Whether the runs of x are as long as the blocks but the k from `from` on.
+    // Whether the runs of x are as long as the blocks but the k from `from` on:
+    // with one blank kept behind each run they are the clue's packed_ but for those.
     template <int W>
     bool same_lengths(const Cells<W>& x, int from, int k) const {
-        Cells<W> begin = x.minus(shl(x, 1)), end = shl(x, 1).minus(x);
-        for (int w = 0, v = 0, j = 0;; ++j) {
-            while (w < W && begin.w[w] == 0) ++w;
-            if (w == W) return true;
-            while (end.w[v] == 0) ++v;
-            const int l = 64 * (v - w) + __builtin_ctzll(end.w[v]) - __builtin_ctzll(begin.w[w]);
-            if (static_cast<std::uint64_t>(l) != len[j < from ? j : j + k]) return false;
-            begin.w[w] &= begin.w[w] - 1;
-            end.w[v] &= end.w[v] - 1;
-        }
+        const Cells<W> kept = x | shl(x, 1);
+        Bits runs = 0;
+        for (int w = W - 1; w >= 0; --w) runs = (runs << __builtin_popcountll(kept.w[w])) | _pext_u64(x.w[w], kept.w[w]);
+        const Bits head = (Bits{1} << before_[from]) - 1;
+        return runs == ((packed_ & head) | ((packed_ >> (before_[from + k] - before_[from])) & ~head));
     }
 
     // solve() for the k blocks of `len`, the whole clue of a line of n cells.
