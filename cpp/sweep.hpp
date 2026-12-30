@@ -10,7 +10,7 @@
 // hash of the choices left to the others (language_hash) once they are settled.
 struct alignas(64) SweepLine {
     __m128i key;              // hash of the line's tag and content, zero: empty slot
-    __m128i lang;             // zero: no unknown cell left; all ones: contradiction; a probe has no use for it and leaves it so
+    __m128i lang;             // zero: no unknown cell left; all ones: contradiction; unasked(): not worked out yet; a probe has no use for it
     std::uint64_t delta[4];   // for a probe: xor onto the content's key words; for a sweep: the cells, and those FULL
     static constexpr std::uint64_t kContradiction = 0x5555555555555555ULL;  // delta[0]: no cell settles by xor 1
     bool contradiction() const { return delta[0] == kContradiction; }
@@ -30,7 +30,7 @@ public:
         alloc(kMinSlots);
     }
     void prefetch(__m128i key) const { __builtin_prefetch(&slots_[index(key)]); }
-    const SweepLine* find(__m128i key) {
+    SweepLine* find(__m128i key) {
         SweepLine &first = slots_[index(key)], &second = slots_[index(key) ^ 1];
         if (__builtin_expect(same(first.key, key), 1)) return &first;
         if (!same(second.key, key)) return nullptr;
@@ -156,7 +156,7 @@ public:
                 const SweepLine* e = table_.find(l.hash);
                 if (e == nullptr) e = miss(s, i, c, l.hash);
                 if (_mm_testz_si128(e->lang, e->lang)) continue;
-                l.con = contribution(s, i, e->lang);
+                l.con = contribution(s, i, same(e->lang, unasked()) ? language(s, i, c, e->key) : e->lang);
                 f.h->key = _mm_add_epi64(f.h->key, l.con);
                 f.h->live[s].add(i);
                 lo_[s] = std::min(lo_[s], i); hi_[s] = i + 1;
@@ -226,10 +226,15 @@ public:
                 lineage_.push_back(Ancestor{s.parent, s.weight});
                 unsigned char* const other = slot();
                 copy(frame_at(s.frame), frame_at(other));
-                if (settle(frame_at(other), row, col, FULL)) put(other, s.rg, s.weight, id);
-                else free_.push_back(other);
-                if (settle(frame_at(s.frame), row, col, EMPTY)) put(s.frame, s.rg, s.weight, id);
-                else free_.push_back(s.frame);
+                for (const int val : {FULL, EMPTY}) {
+                    unsigned char* const to = val == FULL ? other : s.frame;
+                    if (settle(frame_at(to), row, col, static_cast<std::int8_t>(val))) {
+                        update_key(frame_at(to));
+                        put(to, s.rg, s.weight, id);
+                    } else {
+                        free_.push_back(to);
+                    }
+                }
             }
         }
         for (const auto& l : layers_)
@@ -542,25 +547,29 @@ private:
         }
     }
     // Solves line i of side s with key words k into e.delta and, for a
-    // sweep, its language hash.
+    // sweep, leaves its language hash to language().
     template <bool SWEEP, int W>
-    static void solve_blocks(const BlockSpec& spec, int n, const std::uint64_t* k, SweepLine& e) {
+    void solve_blocks(const BlockSpec& spec, int n, const std::uint64_t* k, SweepLine& e) {
         const LineCells<W> c = line_cells<W, KW>(k);
         BlockSpec::Left<W> left;
-        if (!spec.solve<SWEEP>(n, c.unknown, c.full, left)) {
+        Unasked* const u = SWEEP ? &unasked_[++last_unasked_ % kUnaskedKept] : nullptr;
+        if (SWEEP) unasked_key_[last_unasked_ % kUnaskedKept] = e.key;
+        if (!spec.solve<SWEEP>(n, c.unknown, c.full, left, SWEEP ? &u->later : nullptr)) {
             e.delta[0] = SweepLine::kContradiction;
+            last_unasked_ -= SWEEP;
             return;
         }
         const Cells<W> settled = c.unknown ^ left.open;
-        std::uint64_t closed[KW];
         for (int w = 0; w < KW; ++w) {
             if (w < 2 * W) {
                 const int s = 32 * (w & 1);
                 e.delta[w] = _pdep_u64(settled.w[w / 2] >> s, kUnknownBits) | _pdep_u64((settled.w[w / 2] & left.full.w[w / 2]) >> s, ~kUnknownBits);
             }
-            closed[w] = k[w] ^ e.delta[w];
+            if (SWEEP) u->closed[w] = k[w] ^ e.delta[w];
         }
-        if (SWEEP) e.lang = left.open.any() ? with_unknowns<KW>(left.language, closed) : _mm_setzero_si128();
+        if (!SWEEP) return;
+        if (left.open.any()) e.lang = unasked();
+        else { e.lang = _mm_setzero_si128(); --last_unasked_; }
     }
     template <bool SWEEP>
     void solve(int s, int i, const std::uint64_t* k, SweepLine& e) {
@@ -597,13 +606,34 @@ private:
         solve<false>(s, i, k, e);
         return probe_table_.insert(e);
     }
+    static void key(const LineCells<LW>& c, std::uint64_t* k) {
+        for (int w = 0; w < KW; ++w)
+            k[w] = _pdep_u64(c.unknown.w[w / 2] >> (32 * (w & 1)), kUnknownBits) | _pdep_u64(c.full.w[w / 2] >> (32 * (w & 1)), ~kUnknownBits);
+    }
+    // The language hash of a line that the table holds without, by the hash
+    // `h` of a content that comes to the cells c.
+    __attribute__((noinline)) __m128i language(int s, int i, const LineCells<LW>& c, __m128i h) {
+        std::uint64_t u = last_unasked_;
+        while (u + kUnaskedKept > last_unasked_ && !same(unasked_key_[u % kUnaskedKept], h)) --u;
+        if (u + kUnaskedKept <= last_unasked_) {
+            SweepLine e{};
+            e.key = h;
+            std::uint64_t k[KW];
+            key(c, k);
+            solve<true>(s, i, k, e);
+            u = last_unasked_;
+        }
+        const Unasked& a = unasked_[u % kUnaskedKept];
+        const __m128i lang = with_unknowns<KW>(a.later.language(), a.closed);
+        if (SweepLine* const e = table_.find(h)) e->lang = lang;
+        return lang;
+    }
     __attribute__((noinline)) const SweepLine* miss(int s, int i, const LineCells<LW>& c, __m128i h) {
         SweepLine e{};
         e.key = h;
         e.lang = _mm_set1_epi8(-1);
         std::uint64_t k[KW];
-        for (int w = 0; w < KW; ++w)
-            k[w] = _pdep_u64(c.unknown.w[w / 2] >> (32 * (w & 1)), kUnknownBits) | _pdep_u64(c.full.w[w / 2] >> (32 * (w & 1)), ~kUnknownBits);
+        key(c, k);
         solve<true>(s, i, k, e);
         if (!e.contradiction()) {
             std::uint64_t d[4] = {};
@@ -643,7 +673,7 @@ private:
     // flags the lines crossing it. False on a contradiction. ALONG: the sweep
     // goes along the lines of side s.
     template <bool ALONG>
-    bool drain(const Frame& f, int s, const Set& dirty, Set& cross) {
+    __attribute__((always_inline)) bool drain(const Frame& f, int s, const Set& dirty, Set& cross) {
         int at[kMaxFastCells];
         int m = 0;
         Line* const own = f.line[s];
@@ -655,19 +685,14 @@ private:
                 at[m++] = i;
             }
         }
-        __m128i key = f.h->key;
+        touched_[s] = touched_[s] | dirty;
         for (int j = 0; j < m; ++j) {
             const int i = at[j];
             Line& l = own[i];
             const SweepLine* e = table_.find(l.hash);
             if (__builtin_expect(e == nullptr, 0)) e = miss(s, i, cells(f, s, i), l.hash);
-            const __m128i lang = e->lang;
-            if (_mm_test_all_ones(lang)) return false;
-            const std::uint64_t alive = !_mm_testz_si128(lang, lang);
-            const __m128i c = _mm_and_si128(contribution(s, i, lang), _mm_set1_epi64x(-static_cast<long long>(alive)));
-            key = _mm_add_epi64(key, _mm_sub_epi64(c, l.con));
-            l.con = c;
-            f.h->live[s].w[LW == 1 ? 0 : i >> 6] &= ~((alive ^ 1) << (i & 63));
+            if (_mm_test_all_ones(e->lang)) return false;
+            asked_[s][i] = Asked{e->key, e->lang};
             const int iw = LW == 1 ? 0 : i >> 6, ib = i & 63;
             __m128i h = l.hash;
             for (int w = 0; w < LW; ++w) {
@@ -693,22 +718,46 @@ private:
             }
             l.hash = h;
         }
-        f.h->key = key;
         return true;
     }
+    // Brings the key and the live lines up to date after a settle() that did
+    // not end in a contradiction (half of medium/18297's do, with 3 in 4 of the lookups).
+    __attribute__((always_inline)) void update_key(const Frame& f) {
+        __m128i key = f.h->key;
+        for (int s = 0; s < 2; ++s) {
+            Line* const own = f.line[s];
+            for (int b = 0; b < LW; ++b) {
+                std::uint64_t closed = 0;
+                for (std::uint64_t d = touched_[s].w[b]; d != 0; d &= d - 1) {
+                    const int i = 64 * b + __builtin_ctzll(d);
+                    __m128i lang = asked_[s][i].lang;
+                    if (__builtin_expect(same(lang, unasked()), 0)) lang = language(s, i, cells(f, s, i), asked_[s][i].key);
+                    const std::uint64_t alive = !_mm_testz_si128(lang, lang);
+                    const __m128i c = _mm_and_si128(contribution(s, i, lang), _mm_set1_epi64x(-static_cast<long long>(alive)));
+                    Line& l = own[i];
+                    key = _mm_add_epi64(key, _mm_sub_epi64(c, l.con));
+                    l.con = c;
+                    closed |= (alive ^ 1) << (i & 63);
+                }
+                f.h->live[s].w[b] &= ~closed;
+            }
+        }
+        f.h->key = key;
+    }
 
-    // Settles the cell and all that follows from it. False on a contradiction.
+    // Settles the cell and all that follows from it, up to update_key(). False on a contradiction.
     // Not shipped: looking up first the lines that led to the cell's last
     // contradiction. medium/18297's average one then takes 18 lookups instead
     // of 31, but those saved are in the nearest cache: cycles there -2%,
     // hard/3867 +3%.
-    bool settle(const Frame& f, int row, int col, std::int8_t val) {
+    __attribute__((always_inline)) bool settle(const Frame& f, int row, int col, std::int8_t val) {
         Line &r = f.line[0][row], &c = f.line[1][col];
         r.hash = _mm_xor_si128(r.hash, cell_[col][val]);
         c.hash = _mm_xor_si128(c.hash, cell_[row][val]);
         const int i = along_ == 0 ? row : col, p = along_ == 0 ? col : row, w = LW == 1 ? 0 : p >> 6;
         f.open[w * lines_ + i] ^= 1ULL << (p & 63);
         f.full[w * lines_ + i] |= static_cast<std::uint64_t>(val) << (p & 63);
+        touched_[0] = touched_[1] = Set{};
         Set dirty[2];
         dirty[0].add(row);
         dirty[1].add(col);
@@ -717,7 +766,7 @@ private:
         return along_ == 0 ? close<0>(f, dirty) : close<1>(f, dirty);
     }
     template <int ALONG>
-    bool close(const Frame& f, Set* dirty) {
+    __attribute__((always_inline)) bool close(const Frame& f, Set* dirty) {
         do {
             if (dirty[0].any()) {
                 const Set d = dirty[0];
@@ -832,8 +881,9 @@ private:
                 // mostly in no cache, arrive meanwhile.
                 copy(f, g);
                 const bool full = settle(g, row, col, FULL);
-                if (full) prefetch_state(g, rg);
+                if (full) { update_key(g); prefetch_state(g, rg); }
                 const bool empty = settle(f, row, col, EMPTY);
+                if (empty) update_key(f);
                 if (full && empty) {
                     prefetch_state(f, rg);
                     if (!branch(spare, at, free, rg, total)) return false;
@@ -909,6 +959,7 @@ private:
         if (settle(g, e.row, e.col, e.likely)) return true;
         copy(f, g);
         if (settle(g, e.row, e.col, e.likely ^ 1)) {
+            update_key(g);
             last_end_.likely ^= 1;
             std::swap(f, g);
             std::swap(at, spare);
@@ -1048,6 +1099,19 @@ private:
     End last_end_{-1, -1, FULL};
     int credit_ = 0;
     unsigned untested_ = 0;
+
+    // What update_key() takes of a line's last lookup.
+    struct Asked { __m128i key, lang; };
+    alignas(64) Asked asked_[2][kMaxFastCells];
+    Set touched_[2];  // the lines looked up since the settle began
+    // The last lines solved, for their languages.
+    static constexpr std::uint64_t kUnaskedKept = 8;
+    struct Unasked { std::uint64_t closed[KW]; BlockSpec::Later later; };
+    std::unique_ptr<Unasked[]> unasked_{new Unasked[kUnaskedKept]};
+    __m128i unasked_key_[kUnaskedKept] = {};
+    std::uint64_t last_unasked_ = kUnaskedKept;
+    static __m128i unasked() { return _mm_cvtsi32_si128(1); }
+    static bool same(__m128i a, __m128i b) { const __m128i d = _mm_xor_si128(a, b); return _mm_testz_si128(d, d); }
 
     struct Mark { StateTable::Key key; std::uint64_t nodes; };
 

@@ -69,14 +69,47 @@ struct BlockSpec {
     bool takes(int n) const { return usable && n <= kMaxCells; }
 
     // What a line's unknown cells are left with: those both FULL and EMPTY in
-    // some filling, those FULL in one, and language().
+    // some filling, and those FULL in one.
     template <int W>
-    struct Left { Cells<W> open, full; __m128i language = _mm_setzero_si128(); };
+    struct Left { Cells<W> open, full; };
 
-    // n: the line's cells. False when no filling fits. The language is worked
-    // out only where asked for and a cell is open.
+private:
+    // A set for each of eight blocks.
+    typedef std::uint64_t Lanes __attribute__((vector_size(64)));
+    template <int W>
+    struct Wide { Lanes w[W]; };
+    // A set for each block, a word at a time.
+    template <int W>
+    struct Column {
+        alignas(64) std::uint64_t v[W][kMaxBlocks + 8];
+        Cells<W> get(int j) const { Cells<W> c; for (int w = 0; w < W; ++w) c.w[w] = v[w][j]; return c; }
+        void set(int j, const Cells<W>& c) { for (int w = 0; w < W; ++w) v[w][j] = c.w[w]; }
+        Wide<W> load(int j) const { Wide<W> c; for (int w = 0; w < W; ++w) c.w[w] = BlockSpec::load(v[w] + j); return c; }
+        void store(int j, const Wide<W>& c) { for (int w = 0; w < W; ++w) __builtin_memcpy(v[w] + j, &c.w[w], 64); }
+    };
+    // What language() takes, of a line cut to W words.
+    template <int W>
+    struct Choices { const std::uint64_t* len; int blocks; Cells<W> open, full; Column<W> starts; };
+
+public:
+    // A solved line's language(), to be worked out if it is wanted.
+    class Later {
+    public:
+        __m128i language() const { return words_ == 1 ? BlockSpec::language(one_) : BlockSpec::language(two_); }
+
+    private:
+        friend struct BlockSpec;
+        template <int W>
+        Choices<W>& choices() { words_ = W; if constexpr (W == 1) return one_; else return two_; }
+        int words_ = 1;
+        Choices<1> one_;
+        Choices<2> two_;
+    };
+
+    // n: the line's cells. False when no filling fits. With LANGUAGE, `later`
+    // is set when a cell is open.
     template <bool LANGUAGE, int W>
-    bool solve(int n, const Cells<W>& unknown, const Cells<W>& known_full, Left<W>& left) const {
+    bool solve(int n, const Cells<W>& unknown, const Cells<W>& known_full, Left<W>& left, Later* later = nullptr) const {
         int k = blocks;  // the blocks left to place
         if (W == 2) {
             // The known cells up to the last EMPTY one before the first unknown
@@ -101,23 +134,19 @@ struct BlockSpec {
             }
             if (hi - lo <= 62) {
                 Left<1> mid;
-                if (!place<LANGUAGE, 1>(hi - lo, len + from, k, Cells<1>{{shr(unknown, lo).w[0]}}, Cells<1>{{shr(known_full, lo).below_only(static_cast<unsigned>(hi - lo)).w[0]}}, mid)) return false;
+                if (!place<LANGUAGE, 1>(hi - lo, len + from, k, Cells<1>{{shr(unknown, lo).w[0]}}, Cells<1>{{shr(known_full, lo).below_only(static_cast<unsigned>(hi - lo)).w[0]}}, mid, later)) return false;
                 left.open = shl_far(Cells<W>{{mid.open.w[0]}}, lo);
                 left.full = shl_far(Cells<W>{{mid.full.w[0]}}, lo);
-                left.language = mid.language;
                 return true;
             }
             k = blocks;
         }
-        return place<LANGUAGE, W>(n, len, k, unknown, known_full, left);
+        return place<LANGUAGE, W>(n, len, k, unknown, known_full, left, later);
     }
 
 private:
     struct alignas(64) Eight { std::uint64_t v[8]; };
     std::unique_ptr<Eight[]> eights_;
-
-    template <int W>
-    struct Starts { Cells<W> of[kMaxBlocks]; };
 
     template <int W>
     static int runs(const Cells<W>& x) { return x.minus(shl(x, 1)).count(); }
@@ -138,9 +167,8 @@ private:
 
     // solve() for the k blocks of `len`, the whole clue of a line of n cells.
     template <bool LANGUAGE, int W>
-    bool place(int n, const std::uint64_t* len, int k, const Cells<W>& unknown, const Cells<W>& known_full, Left<W>& left) const {
+    bool place(int n, const std::uint64_t* len, int k, const Cells<W>& unknown, const Cells<W>& known_full, Left<W>& left, Later* later) const {
         const Cells<W> may_full = unknown | known_full, may_empty = Cells<W>::below(n).minus(known_full);
-        Starts<W> starts;
         // Boundary p lies before cell p; a blank is added at both ends.
         // up[j]: the boundaries that the first j blocks, each with the blank
         // behind it, can be done by. down[j]: likewise the blocks from j on,
@@ -185,8 +213,7 @@ private:
             const Lanes l = load(len + g);
             const Wide<W> rest = turned(down.load(g + 1), turn);
             Wide<W> x = both(both(up.load(g), fits.load(g)), shr(rest, l));
-            for (int w = 0; w < W; ++w)
-                for (int j = 0; j < 8; ++j) starts.of[g + j].w[w] = x.w[w][j];
+            if (LANGUAGE) later->choices<W>().starts.store(g, x);
             const Wide<W> gap = both(shr(up.load(g + 1), all(1)), rest);
             Lanes have = all(1);
             for (int done = 1; done < longest; done *= 2) {
@@ -202,7 +229,10 @@ private:
         }
         left.full = unknown & f;
         left.open = left.full & e;
-        if (LANGUAGE && left.open.any()) left.language = language(len, k, left.open, known_full, starts);
+        if (LANGUAGE) {
+            Choices<W>& c = later->choices<W>();
+            c.len = len; c.blocks = k; c.open = left.open; c.full = known_full;
+        }
         return true;
     }
 
@@ -218,7 +248,11 @@ private:
     // starts: where each block starts in some filling; full: the known FULL
     // cells.
     template <int W>
-    static __m128i language(const std::uint64_t* len, int blocks, const Cells<W>& open, Cells<W> full, const Starts<W>& starts) {
+    static __m128i language(const Choices<W>& c) {
+        const std::uint64_t* const len = c.len;
+        const int blocks = c.blocks;
+        const Cells<W> open = c.open;
+        Cells<W> full = c.full;
         const int origin = open.first();
         const __m128i k0 = _mm_set_epi64x(0x452821E638D01377LL, static_cast<long long>(0xBE5466CF34E90C6CULL));
         const __m128i k1 = _mm_set_epi64x(static_cast<long long>(0xC0AC29B7C97C50DDULL), 0x3F84D5B5B5470917LL);
@@ -232,9 +266,10 @@ private:
             const unsigned l = static_cast<unsigned>(len[j]);
             __m128i later = _mm_setzero_si128();
             unsigned next = 64 * W;
-            int i = starts.of[j].count();
+            const Cells<W> starts = c.starts.get(j);
+            int i = starts.count();
             for (int w = W - 1; w >= 0; --w) {
-                for (std::uint64_t m = starts.of[j].w[w]; m != 0;) {
+                for (std::uint64_t m = starts.w[w]; m != 0;) {
                     const unsigned bit = 63 - static_cast<unsigned>(__builtin_clzll(m)), t = 64 * static_cast<unsigned>(w) + bit;
                     m = _bzhi_u64(m, bit);
                     const Cells<W> run = shr(open.below_only(t + l) ^ open.below_only(t), origin);
@@ -247,24 +282,11 @@ private:
                     next = t;
                 }
             }
-            behind = starts.of[j];
+            behind = starts;
         }
         return h[0][0];
     }
 
-    // A set for each of eight blocks.
-    typedef std::uint64_t Lanes __attribute__((vector_size(64)));
-    template <int W>
-    struct Wide { Lanes w[W]; };
-    // A set for each block, a word at a time.
-    template <int W>
-    struct Column {
-        alignas(64) std::uint64_t v[W][kMaxBlocks + 8];
-        Cells<W> get(int j) const { Cells<W> c; for (int w = 0; w < W; ++w) c.w[w] = v[w][j]; return c; }
-        void set(int j, const Cells<W>& c) { for (int w = 0; w < W; ++w) v[w][j] = c.w[w]; }
-        Wide<W> load(int j) const { Wide<W> c; for (int w = 0; w < W; ++w) c.w[w] = BlockSpec::load(v[w] + j); return c; }
-        void store(int j, const Wide<W>& c) { for (int w = 0; w < W; ++w) __builtin_memcpy(v[w] + j, &c.w[w], 64); }
-    };
     static Lanes all(std::uint64_t v) { return Lanes{} + v; }
     template <int W>
     static Wide<W> all(const Cells<W>& c) { Wide<W> v; for (int w = 0; w < W; ++w) v.w[w] = all(c.w[w]); return v; }
