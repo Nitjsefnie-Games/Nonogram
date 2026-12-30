@@ -1229,6 +1229,14 @@ private:
 // and arrives with them, and no array of 512 KB to 4 MB stays in a
 // nearer cache beside the line cache's traffic -- 3867 +2% to +3%
 // cycles at every size, hard/30532 -1.5%.
+// to = from, a word at a time: a count just stored as two words and read back
+// as one vector waits for the store queue.
+inline void copy_words(u128& to, u128 from) {
+    std::uint64_t lo = static_cast<std::uint64_t>(from), hi = static_cast<std::uint64_t>(from >> 64);
+    asm("" : "+r"(lo), "+r"(hi));
+    to = static_cast<u128>(hi) << 64 | lo;
+}
+
 class StateTable {
 public:
     struct Key { std::uint64_t a, b; };
@@ -1335,7 +1343,7 @@ private:
                 const std::size_t i = slot_of(h, p);
                 Slot& s = slots_[i];
                 if (s.a == 0 && s.b == 0) {
-                    s.a = a; s.b = b; s.count = count;
+                    s.a = a; s.b = b; copy_words(s.count, count);
                     ++count_;
                     return false;
                 }
@@ -1344,7 +1352,7 @@ private:
         }
         // Both windows full: the entry with the least work goes.
         Slot& s = slots_[victim];
-        s.a = a; s.b = b; s.count = count;
+        s.a = a; s.b = b; copy_words(s.count, count);
         return true;
     }
 

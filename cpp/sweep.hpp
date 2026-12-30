@@ -575,7 +575,8 @@ private:
     // up again, so its hash is not read, but the lines crossing it take its cells.
     // Not shipped: `con` in arrays of its own, copied only once a settle has ended well (hard/3867 +4% cycles, others level).
     void copy(const Frame& a, const Frame& b, const Region& rg) const {
-        *b.h = *a.h;
+        b.h->key = a.h->key;  // in the pieces it was written in, as copy_words()
+        for (int s = 0; s < 2; ++s) b.h->live[s] = a.h->live[s];
         for (int s = 0; s < 2; ++s) {
             const Set open = a.h->live[s] & rg.lines[s];
             if (open.any()) copy_lines(a.line[s], b.line[s], open.first(), open.last() + 1);
@@ -745,6 +746,9 @@ private:
     __attribute__((always_inline)) void ask(Settle& x, int s) const {
         const Set dirty = x.dirty[s];
         x.dirty[s] = Set{};
+        ask(x, s, dirty);
+    }
+    __attribute__((always_inline)) void ask(Settle& x, int s, const Set& dirty) const {
         x.touched[s] = x.touched[s] | dirty;
         const Line* const own = x.f.line[s];
         int m = 0;
@@ -816,6 +820,8 @@ private:
         __m128i key = f.h->key;
         for (int s = 0; s < 2; ++s) {
             Line* const own = f.line[s];
+            Set live = f.h->live[s];
+#pragma GCC unroll 2
             for (int b = 0; b < LW; ++b) {
                 std::uint64_t closed = 0;
                 for (std::uint64_t d = x.touched[s].w[b]; d != 0; d &= d - 1) {
@@ -829,8 +835,9 @@ private:
                     l.con = c;
                     closed |= (alive ^ 1) << (i & 63);
                 }
-                f.h->live[s].w[b] &= ~closed;
+                live.w[b] &= ~closed;
             }
+            f.h->live[s] = live;
         }
         f.h->key = key;
     }
@@ -894,12 +901,11 @@ private:
         f.open[w * lines_ + i] ^= 1ULL << (p & 63);
         f.full[w * lines_ + i] |= static_cast<std::uint64_t>(val) << (p & 63);
         x.f = f;
-        x.touched[0] = x.touched[1] = x.dirty[0] = x.dirty[1] = Set{};
-        x.dirty[0].add(row);
-        x.dirty[1].add(col);
+        x.touched[0] = x.touched[1] = x.dirty[0] = Set{};
+        x.dirty[1] = Set::only(col);
         // The row's own cells leave this column as it is.
         table_.prefetch(c.hash);
-        ask(x, 0);
+        ask(x, 0, Set::only(row));
     }
     bool answer(Settle& x) { return x.s == along_ ? answer<true>(x) : answer<false>(x); }
 
@@ -917,26 +923,33 @@ private:
     // region: those joined to the first of them by unknown cells, and the
     // lines crossing them there.
     Region component(const Frame& f, Set& left) const {
-        Region c{};
-        Set &own = c.lines[along_], &cross = c.lines[1 - along_];
         const int first = left.first();
-        own.add(first);
-        left = left ^ own;
-        cross = open_cells(f, first);
+        const Set start = Set::only(first), start_cross = open_cells(f, first);
+        // In registers, as Set::only().
+        std::uint64_t own[LW], rest[LW], cross[LW];
+#pragma GCC unroll 2
+        for (int w = 0; w < LW; ++w) { own[w] = start.w[w]; rest[w] = left.w[w] ^ start.w[w]; cross[w] = start_cross.w[w]; }
         for (bool grew = true; grew;) {
             grew = false;
+#pragma GCC unroll 2
             for (int b = 0; b < LW; ++b) {
-                for (std::uint64_t m = left.w[b]; m != 0; m &= m - 1) {
-                    const int i = 64 * b + __builtin_ctzll(m);
-                    const Set open = open_cells(f, i);
-                    if (!(open & cross).any()) continue;
-                    cross = cross | open;
-                    left.w[b] &= ~(1ULL << (i & 63));
-                    own.add(i);
+                for (std::uint64_t m = rest[b]; m != 0; m &= m - 1) {
+                    const Set open = open_cells(f, 64 * b + __builtin_ctzll(m));
+                    std::uint64_t common = 0;
+#pragma GCC unroll 2
+                    for (int w = 0; w < LW; ++w) common |= open.w[w] & cross[w];
+                    if (common == 0) continue;
+#pragma GCC unroll 2
+                    for (int w = 0; w < LW; ++w) cross[w] |= open.w[w];
+                    own[b] |= m & -m;
+                    rest[b] ^= m & -m;
                     grew = true;
                 }
             }
         }
+        Region c{};
+#pragma GCC unroll 2
+        for (int w = 0; w < LW; ++w) { c.lines[along_].w[w] = own[w]; c.lines[1 - along_].w[w] = cross[w]; left.w[w] = rest[w]; }
         return c;
     }
 
@@ -963,8 +976,6 @@ private:
         const int depth_at_entry = st_.branch_depth;
         const std::size_t path_at_entry = st_.path_len, marks_at_entry = marks_.size();
         const bool latched = st_.skip_probing;
-        Set rest = left;
-        const Region first = component(f, rest);
         ++st_.state_lookups;
         if (const u128* hit = st_.state_cache.find(key)) {
             ++st_.state_hits;
@@ -972,6 +983,8 @@ private:
             return true;
         }
         u128 total = 0;
+        Set rest = left;
+        const Region first = component(f, rest);
         if (rest.any()) {
             if (!split(at, spare, free, first, rest, total)) return false;
         } else {
@@ -1056,7 +1069,7 @@ private:
             st_.branch_depth = depth_at_entry;
             st_.path_len = path_at_entry;
         }
-        st_.result = total;
+        copy_words(st_.result, total);
         st_.state_evictions += st_.state_cache.insert(key, total, st_.branch_nodes - nodes_at_entry);
         return true;
     }
