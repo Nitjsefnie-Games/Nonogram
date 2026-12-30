@@ -910,6 +910,7 @@ private:
 
 FastLineCache g_fast_cache;
 bool g_fast_mode = false;
+std::size_t g_line_cache_budget = 0;  // LINE_CACHE_BUDGET_MB; a sweep's table takes half of it more
 // Orientation bit folded into the tag. A line solve depends only on (cells,
 // clue, length); the packed key cannot tell trailing EMPTY cells from cells
 // beyond the line's end, so rows and columns must not share entries when
@@ -1014,6 +1015,7 @@ void set_line_tags(const std::vector<const LineSpec*>& mapped_rows, const std::v
 // the two.
 void reset_line_cache(int height, int width, std::size_t budget_bytes, bool reserve_enabled) {
     const int max_line_len = std::max(height, width);
+    g_line_cache_budget = budget_bytes;
     g_fast_mode = max_line_len <= kMaxFastCells && env_knob("LINE_CACHE_LEGACY") == nullptr;
     if (g_fast_mode) {
         g_fast_cache.init((max_line_len + 31) / 32, budget_bytes);
@@ -2714,7 +2716,7 @@ void revert_branch(Picture& pic,
 #include "sweep.hpp"
 
 void make_sweeper(SolveState& state, int key_words, const std::vector<const LineSpec*>& rows, const std::vector<const LineSpec*>& cols) {
-    constexpr std::size_t budget = 512ULL * 1024ULL * 1024ULL;
+    const std::size_t budget = g_line_cache_budget / 2;
     switch (key_words) {
         case 1: state.sweeper = std::make_shared<Sweeper<1>>(state, rows, cols, budget); break;
         case 2: state.sweeper = std::make_shared<Sweeper<2>>(state, rows, cols, budget); break;

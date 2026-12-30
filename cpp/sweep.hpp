@@ -1,3 +1,4 @@
+#pragma once
 // The sweep: counts a region by branching on its first unknown cell row by
 // row or column by column (see race_sweeps in search.cpp, which includes this
 // file inside its namespace). A sweep never probes and never scans for a cell,
