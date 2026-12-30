@@ -100,7 +100,7 @@ class Sweeper final : public SweeperBase {
         int first() const { int k = 0; while (w[k] == 0) ++k; return 64 * k + __builtin_ctzll(w[k]); }
         int last() const { int k = LW - 1; while (w[k] == 0) --k; return 64 * k + 63 - __builtin_clzll(w[k]); }
     };
-    struct Region { Set rows; __m128i base; bool whole; };  // base: what the frame's key holds beside the region
+    struct Region { Set rows, cols; __m128i base; bool whole; };  // base: what the frame's key holds beside the region
     // Rows (0) and columns (1): the packed keys, and what each line adds to
     // the state key.
     struct Side { std::uint64_t* k; __m128i* con; };
@@ -160,12 +160,13 @@ public:
         for (int i = 0; i < n_[0]; ++i)
             if (f.h->live[0].has(i)) for (int w = 0; w < KW; ++w) unknown += __builtin_popcountll(f.s[0].k[i * KW + w] & kUnknownBits);
         large_ = unknown > g_sweep_below;
-        root_ = Region{f.h->live[0], _mm_setzero_si128(), unknown == pic.unknown_count};
+        marks_.clear();
+        root_ = Region{f.h->live[0], f.h->live[1], _mm_setzero_si128(), unknown == pic.unknown_count};
     }
 
     bool run() override {
         copy(frame(0), frame(1));
-        return node(1, root_);
+        return node(1, 2, 3, root_);
     }
 
     void load_probes(const Picture& pic, int depth, bool grown) override {
@@ -604,12 +605,13 @@ private:
     }
 
     // Splits `left` off its first independent region: the rows joined to its
-    // first row by unknown cells, whose columns go to cols.
-    static Set component(const std::uint64_t* rk, Set& left, std::uint64_t* cols) {
-        Set comp;
+    // first row by unknown cells, and their columns.
+    static Region component(const std::uint64_t* rk, Set& left) {
+        Region c{};
+        std::uint64_t cols[KW];
         const int r0 = left.first();
         left.w[LW == 1 ? 0 : r0 >> 6] &= ~(1ULL << (r0 & 63));
-        comp.add(r0);
+        c.rows.add(r0);
         for (int w = 0; w < KW; ++w) cols[w] = rk[r0 * KW + w] & kUnknownBits;
         for (bool grew = true; grew;) {
             grew = false;
@@ -621,130 +623,177 @@ private:
                     if (joined == 0) continue;
                     for (int w = 0; w < KW; ++w) cols[w] |= rk[r * KW + w] & kUnknownBits;
                     left.w[b] &= ~(1ULL << (r & 63));
-                    comp.add(r);
+                    c.rows.add(r);
                     grew = true;
                 }
             }
         }
-        return comp;
+        for (int w = 0; w < KW; ++w) c.cols.w[LW == 1 ? 0 : w >> 1] |= _pext_u64(cols[w], kUnknownBits) << (32 * (w & 1));
+        return c;
     }
 
-    // A child's search, once its cell is settled in frame d.
-    bool child(int d, const Region& rg, bool consistent) {
-        const Frame f = frame(d);
-        if (!consistent) {
-            st_.result = 0;
-            return true;
-        }
-        if (rg.whole && !f.h->live[0].any()) {
-            st_.solution_found();
-            st_.result = 1;
-            return true;
-        }
-        return node(d, rg);
+    static Set within(const Set& a, const Set& b) {
+        Set c;
+        for (int i = 0; i < LW; ++i) c.w[i] = a.w[i] & b.w[i];
+        return c;
     }
+    // A subtree done at branch depth `depth`.
+    static void explored(int depth) { g_explored_mass += g_half_pow[static_cast<std::size_t>(depth)] * g_mass_scale; }
 
-    bool node(int d, const Region& rg) {
-        if (st_.node_limit && ++st_.nodes > st_.node_limit) return false;
-        if (g_stop_requested) {
-            g_stop_path = st_.path_string();
-            return false;
-        }
-        if (st_.branch_nodes > st_.race_limit) {
-            st_.race_abort = true;
-            return false;
-        }
-        const Frame f = frame(d);
-        Set left;
-        for (int b = 0; b < LW; ++b) left.w[b] = f.h->live[0].w[b] & rg.rows.w[b];
+    // Counts the region in frame `at`; frame `spare` and those from `free` on
+    // are not in use. A node with one value dead is no branch (98% of
+    // medium/18297's and 59% of hard/3867's): the search goes on with the other
+    // value in place, without a look for a split. Of the states in such a row
+    // the table gets the first few and, by their key, one in 16 of the rest:
+    // with none of them hard/3867 has 22% more nodes, with all of them
+    // medium/18297 takes 6% more cycles.
+    bool node(int at, int spare, int free, const Region& rg) {
+        Frame f = frame(at), g = frame(spare);
+        Set left = within(f.h->live[0], rg.rows);
         if (!left.any()) {
+            if (rg.whole) st_.solution_found();
             st_.result = 1;
             return true;
         }
         const StateTable::Key key = state_key(f, rg);
         const std::uint64_t nodes_at_entry = st_.branch_nodes;
-
-        const std::uint64_t* const rk = f.s[0].k;
-        std::uint64_t cols[KW];
-        const Set rows = left;
-        Set comp = component(rk, left, cols);
+        const int depth_at_entry = st_.branch_depth;
+        const std::size_t path_at_entry = st_.path_len, marks_at_entry = marks_.size();
+        const bool latched = st_.skip_probing;
+        Set rest = left;
+        const Region first = component(f.s[0].k, rest);
         ++st_.state_lookups;
         if (const u128* hit = st_.state_cache.find(key)) {
             ++st_.state_hits;
             st_.result = *hit;
             return true;
         }
-        if (left.any()) {
-            ++st_.regions_split;
-            std::vector<Set> comps{comp};
-            while (left.any()) comps.push_back(component(rk, left, cols));
-            const double mass = g_explored_mass, scale = g_mass_scale;
-            g_mass_scale = scale / static_cast<double>(comps.size());
-            u128 total = 1;
-            for (std::size_t i = 0; i < comps.size() && total != 0; ++i) {
-                ++st_.region_calls;
-                st_.path_push(static_cast<char>('a' + (i & 15)));
-                // The regions share no line, so each is searched on the frame
-                // the one before it left.
-                if (!node(d, Region{comps[i], _mm_sub_epi64(f.h->key, region_key(f, comps[i])), false})) return false;
-                st_.path_pop();
-                total *= st_.result;
-            }
-            st_.result = total;
-            g_mass_scale = scale;
-            g_explored_mass = mass + g_half_pow[static_cast<std::size_t>(st_.branch_depth)] * scale;
-            st_.state_evictions += st_.state_cache.insert(key, total, st_.branch_nodes - nodes_at_entry);
-            return true;
-        }
-
-        int row, col;
-        const int dir = st_.sweep_dir;
-        if (dir < 2) {
-            row = dir == 0 ? rows.first() : rows.last();
-            col = first_unknown(rk + row * KW);
-        } else {
-            int w = dir == 2 ? 0 : KW - 1;
-            while (cols[w] == 0) w += dir == 2 ? 1 : -1;
-            col = 32 * w + ((dir == 2 ? __builtin_ctzll(cols[w]) : 63 - __builtin_clzll(cols[w])) >> 1);
-            row = first_unknown(f.s[1].k + col * KW);
-        }
-
-        if (g_debug_stats) ++g_stat_nodes;
-        if ((++st_.branch_nodes & 0xFFFF) == 0 && g_progress_interval > 0.0) maybe_print_progress();
-        const bool latched_here = st_.skip_probing;
         u128 total = 0;
-        // Both children are settled before either is searched, the second in
-        // this node's frame: their entries of the state table, mostly in no
-        // cache, arrive meanwhile.
-        const Frame g = frame(d + 1);
-        copy(f, g);
-        bool consistent[2];
-        consistent[0] = settle(g, row, col, FULL);
-        prefetch_state(g, rg);
-        consistent[1] = settle(f, row, col, EMPTY);
-        prefetch_state(f, rg);
-        for (int branch = 0; branch < 2; ++branch) {
+        if (rest.any()) {
+            if (!split(at, spare, free, first, rest, total)) return false;
+        } else {
+            for (;;) {
+                if (st_.node_limit && ++st_.nodes > st_.node_limit) return false;
+                if (g_stop_requested) {
+                    g_stop_path = st_.path_string();
+                    return false;
+                }
+                if (st_.branch_nodes > st_.race_limit) {
+                    st_.race_abort = true;
+                    return false;
+                }
+                int row, col;
+                const int dir = st_.sweep_dir;
+                if (dir < 2) {
+                    row = dir == 0 ? left.first() : left.last();
+                    col = first_unknown(f.s[0].k + row * KW);
+                } else {
+                    const Set cols = within(f.h->live[1], rg.cols);
+                    col = dir == 2 ? cols.first() : cols.last();
+                    row = first_unknown(f.s[1].k + col * KW);
+                }
+                if (g_debug_stats) ++g_stat_nodes;
+                if ((++st_.branch_nodes & 0xFFFF) == 0 && g_progress_interval > 0.0) maybe_print_progress();
+                // Both values are settled before either is searched, the second
+                // in this node's frame: their entries of the state table,
+                // mostly in no cache, arrive meanwhile.
+                copy(f, g);
+                const bool full = settle(g, row, col, FULL);
+                if (full) prefetch_state(g, rg);
+                const bool empty = settle(f, row, col, EMPTY);
+                if (full && empty) {
+                    prefetch_state(f, rg);
+                    if (!branch(spare, at, free, rg, total)) return false;
+                    break;
+                }
+                if (!full && !empty) {
+                    explored(st_.branch_depth);
+                    break;
+                }
+                ++st_.branch_depth;
+                st_.path_push(full ? '0' : '1');
+                explored(st_.branch_depth);
+                if (full) {
+                    std::swap(f, g);
+                    std::swap(at, spare);
+                }
+                left = within(f.h->live[0], rg.rows);
+                if (!left.any()) {
+                    if (rg.whole) st_.solution_found();
+                    explored(st_.branch_depth);
+                    total = 1;
+                    break;
+                }
+                const StateTable::Key k = state_key(f, rg);
+                if (st_.branch_depth - depth_at_entry > 3 && (k.b >> 32 & 15) != 0) continue;
+                ++st_.state_lookups;
+                if (const u128* hit = st_.state_cache.find(k)) {
+                    ++st_.state_hits;
+                    explored(st_.branch_depth);
+                    total = *hit;
+                    break;
+                }
+                marks_.push_back(Mark{k, st_.branch_nodes});
+            }
+            for (; marks_.size() > marks_at_entry; marks_.pop_back())
+                st_.state_evictions += st_.state_cache.insert(marks_.back().key, total, st_.branch_nodes - marks_.back().nodes);
+            if (latched) {
+                for (std::uint64_t n = st_.branch_depth - depth_at_entry; ; --n) {
+                    st_.note_latched_subtree(total == 0);
+                    // The watchdog wants probing back: a large region is given back to it.
+                    if (!st_.skip_probing && large_ && !st_.on_trial) {
+                        st_.race_abort = true;
+                        return false;
+                    }
+                    if (n == 0) break;
+                }
+            }
+            st_.branch_depth = depth_at_entry;
+            st_.path_len = path_at_entry;
+        }
+        st_.result = total;
+        st_.state_evictions += st_.state_cache.insert(key, total, st_.branch_nodes - nodes_at_entry);
+        return true;
+    }
+    // The two searches below a node, in frames `full` and `empty`.
+    bool branch(int full, int empty, int free, const Region& rg, u128& total) {
+        for (int i = 0; i < 2; ++i) {
             const double mass = g_explored_mass;
             ++st_.branch_depth;
-            st_.path_push(branch == 0 ? '0' : '1');
-            if (!child(branch == 0 ? d + 1 : d, rg, consistent[branch])) return false;
+            st_.path_push(i == 0 ? '0' : '1');
+            if (!(i == 0 ? node(full, free, free + 1, rg) : node(empty, full, free, rg))) return false;
             st_.path_pop();
+            if (g_explored_mass == mass) explored(st_.branch_depth);
             --st_.branch_depth;
             total += st_.result;
             g_counted_so_far += st_.result;
-            if (g_explored_mass == mass) g_explored_mass += g_half_pow[static_cast<std::size_t>(st_.branch_depth) + 1] * g_mass_scale;
         }
-        st_.result = total;
         g_counted_so_far -= total;
-        st_.state_evictions += st_.state_cache.insert(key, total, st_.branch_nodes - nodes_at_entry);
-        if (latched_here) {
-            st_.note_latched_subtree(total == 0);
-            // The watchdog wants probing back: a large region is given back to it.
-            if (!st_.skip_probing && large_ && !st_.on_trial) {
-                st_.race_abort = true;
-                return false;
-            }
+        return true;
+    }
+
+    // Counts the regions of a node one by one: `first`, and those of the rows in `rest`.
+    __attribute__((noinline)) bool split(int at, int spare, int free, const Region& first, Set rest, u128& total) {
+        const Frame f = frame(at);
+        ++st_.regions_split;
+        std::vector<Region> parts{first};
+        while (rest.any()) parts.push_back(component(f.s[0].k, rest));
+        const double mass = g_explored_mass, scale = g_mass_scale;
+        g_mass_scale = scale / static_cast<double>(parts.size());
+        total = 1;
+        for (std::size_t i = 0; i < parts.size() && total != 0; ++i) {
+            ++st_.region_calls;
+            st_.path_push(static_cast<char>('a' + (i & 15)));
+            // The regions share no line, so each is searched on the frame the
+            // one before it left.
+            parts[i].base = _mm_sub_epi64(f.h->key, region_key(f, parts[i]));
+            if (!node(at, spare, free, parts[i])) return false;
+            st_.path_pop();
+            total *= st_.result;
         }
+        g_mass_scale = scale;
+        g_explored_mass = mass;
+        explored(st_.branch_depth);
         return true;
     }
 
@@ -761,22 +810,18 @@ private:
     }
 
     // What a region's lines add to the key.
-    __m128i region_key(const Frame& f, const Set& rows) const {
+    static __m128i region_key(const Frame& f, const Region& rg) {
         __m128i sum = _mm_setzero_si128();
-        std::uint64_t cols[KW] = {};
-        for (int b = 0; b < LW; ++b) {
-            for (std::uint64_t m = rows.w[b]; m != 0; m &= m - 1) {
-                const int r = 64 * b + __builtin_ctzll(m);
-                sum = _mm_add_epi64(sum, f.s[0].con[r]);
-                for (int w = 0; w < KW; ++w) cols[w] |= f.s[0].k[r * KW + w] & kUnknownBits;
-            }
-        }
-        for (int w = 0; w < KW; ++w)
-            for (std::uint64_t m = cols[w]; m != 0; m &= m - 1) sum = _mm_add_epi64(sum, f.s[1].con[32 * w + (__builtin_ctzll(m) >> 1)]);
+        for (int s = 0; s < 2; ++s)
+            for (int b = 0; b < LW; ++b)
+                for (std::uint64_t m = (s == 0 ? rg.rows : rg.cols).w[b]; m != 0; m &= m - 1) sum = _mm_add_epi64(sum, f.s[s].con[64 * b + __builtin_ctzll(m)]);
         return sum;
     }
 
+    struct Mark { StateTable::Key key; std::uint64_t nodes; };
+
     SolveState& st_;
+    std::vector<Mark> marks_;  // the states passed on the path that the table gets once counted
     const std::vector<const LineSpec*>* specs_[2];
     int n_[2], lo_[2] = {}, hi_[2] = {};
     __m128i tag_[2][kMaxFastCells], seed_[2][kMaxFastCells];
