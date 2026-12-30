@@ -3056,9 +3056,10 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
             if (wd0 == row_words) break;
             const int r0 = 64 * wd0 + __builtin_ctzll(left[wd0]);
             left[wd0] &= left[wd0] - 1;
-            comp_rows.resize(comp_rows.size() + static_cast<std::size_t>(row_words), 0);
+            // Word by word: a resize clears them through memset, whose masked
+            // store the first read here waited on (14% of medium/38332's cycles).
+            for (int wd = 0; wd < row_words; ++wd) comp_rows.push_back(wd == wd0 ? 1ULL << (r0 & 63) : 0);
             std::uint64_t* comp = comp_rows.data() + static_cast<std::size_t>(roots) * row_words;
-            comp[wd0] |= 1ULL << (r0 & 63);
             ++roots;
             bool grew = true;
             if (kw == 1) {
