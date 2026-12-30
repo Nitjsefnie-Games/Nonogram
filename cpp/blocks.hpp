@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #pragma GCC diagnostic push
@@ -42,7 +43,8 @@ struct BlockSpec {
     static constexpr int kMaxCells = 126;
     static constexpr int kMaxBlocks = 64;
     static constexpr int words(int n) { return n <= 62 ? 1 : 2; }
-    alignas(64) std::uint64_t len[kMaxBlocks] = {};
+    // The lengths, then zeros: a load of eight from any block on stays inside.
+    const std::uint64_t* len = nullptr;
     int blocks = 0;
     int longest = 1;
     // solve() takes the clue: not one that fits no such line, nor one with
@@ -56,9 +58,12 @@ struct BlockSpec {
         if (usable || clue.size() >= kMaxBlocks) return;
         for (const int c : clue) {
             if (c <= 0 || c > 62) return;
-            len[blocks++] = static_cast<std::uint64_t>(c);
             longest = std::max(longest, c);
         }
+        blocks = static_cast<int>(clue.size());
+        eights_.reset(new Eight[clue.size() / 8 + 2]());
+        std::copy(clue.begin(), clue.end(), eights_[0].v);
+        len = eights_[0].v;
         usable = true;
     }
     bool takes(int n) const { return usable && n <= kMaxCells; }
@@ -108,6 +113,9 @@ struct BlockSpec {
     }
 
 private:
+    struct alignas(64) Eight { std::uint64_t v[8]; };
+    std::unique_ptr<Eight[]> eights_;
+
     template <int W>
     struct Starts { Cells<W> of[kMaxBlocks]; };
 
