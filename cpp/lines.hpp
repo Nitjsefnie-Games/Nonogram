@@ -2,6 +2,7 @@
 #include "blocks.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 // A deduced cell is packed into a single int: the cell index in the low bits,
@@ -18,18 +19,16 @@ struct LineSolveResult {
     int total;       // 0 = unsat, 1 = sat
 };
 
-// Precomputed, puzzle-lifetime line specification: the DFA states for a clue
-// plus the bit-masks derived from them. Masks depend only on the clue, so they
-// are built once per row/col instead of on every line-solve call.
-struct LineSpec {
+// The DFA of a clue: its states and the bit-masks derived from them. For the
+// lines that BlockSpec does not take, and for the string-keyed cache.
+struct LineAutomaton {
+    explicit LineAutomaton(const std::vector<int>& clue);
     std::vector<std::int8_t> states;
     std::vector<std::uint64_t> state_valid;
     std::vector<std::uint64_t> empty_mask;
     std::vector<std::uint64_t> full_mask;
     std::size_t len_states = 0;
     std::size_t n_words = 0;
-    BlockSpec blocks;  // for lines of up to BlockSpec::kMaxCells cells
-    int id = -1;  // index in the solve()'s spec pool; identifies the clue in cache keys
     // The per-cell-value transition tables of the DFA sweeps, by value
     // (EMPTY, FULL, UNKNOWN) and state word, for clues of up to four
     // words: stay = {em, 0, em}, step = {em, fm, sv}. Built here once so
@@ -48,7 +47,15 @@ struct LineSpec {
     std::uint64_t pair[3][4] = {};
 };
 
-LineSpec make_line_spec(const std::vector<int>& clue);
+// Precomputed, puzzle-lifetime line specification, built once per clue.
+struct LineSpec {
+    BlockSpec blocks;  // for lines of up to BlockSpec::kMaxCells cells
+    int id = -1;  // index in the solve()'s spec pool; identifies the clue in cache keys
+    std::unique_ptr<LineAutomaton> automaton;  // unless every line of the clue is one for `blocks`
+};
+
+// longest: the cells of the longest line with this clue.
+LineSpec make_line_spec(const std::vector<int>& clue, int longest);
 
 // A line's last sweeps, so its next solve resumes them past the cells that
 // did not change (see solve_line_batch_1w): fwd is valid for positions
@@ -67,7 +74,7 @@ struct LineSweepMemo {
 // has_unknown = false promises the line has no UNKNOWN cell; then only the
 // forward validity check runs (there can be no deductions).
 void solve_line_batch(const std::int8_t* line, std::size_t n,
-                      const LineSpec& spec, LineSolveResult& out,
+                      const LineAutomaton& spec, LineSolveResult& out,
                       bool has_unknown = true);
 // Cell p is line[p * stride], so a column is read in place; key is the
 // line's packed key (2 bits per cell, digit 2 = UNKNOWN, one word per 32
@@ -76,5 +83,5 @@ void solve_line_batch(const std::int8_t* line, std::size_t n,
 // line's previous solve.
 void solve_line_batch(const std::int8_t* line, std::size_t stride, std::size_t n,
                       const std::uint64_t* key,
-                      const LineSpec& spec, LineSolveResult& out,
+                      const LineAutomaton& spec, LineSolveResult& out,
                       bool has_unknown, LineSweepMemo* memo = nullptr);

@@ -84,51 +84,55 @@ inline std::uint64_t unknown_bits32(std::uint64_t word) {
 
 } // namespace
 
-LineSpec make_line_spec(const std::vector<int>& clue) {
-    LineSpec spec;
-    spec.blocks = BlockSpec(clue);
-    spec.states.push_back(EMPTY);
+LineAutomaton::LineAutomaton(const std::vector<int>& clue) {
+    states.push_back(EMPTY);
     for (int nr : clue) {
         for (int i = 0; i < nr; ++i) {
-            spec.states.push_back(FULL);
+            states.push_back(FULL);
         }
-        spec.states.push_back(EMPTY);
+        states.push_back(EMPTY);
     }
-    spec.len_states = spec.states.size();
-    spec.n_words = (spec.len_states + 63) / 64;
+    len_states = states.size();
+    n_words = (len_states + 63) / 64;
 
-    spec.state_valid.assign(spec.n_words, 0);
-    spec.empty_mask.assign(spec.n_words, 0);
-    spec.full_mask.assign(spec.n_words, 0);
-    for (std::size_t s = 0; s < spec.len_states; ++s) {
+    state_valid.assign(n_words, 0);
+    empty_mask.assign(n_words, 0);
+    full_mask.assign(n_words, 0);
+    for (std::size_t s = 0; s < len_states; ++s) {
         std::uint64_t bit = 1ULL << (s % 64);
         std::size_t w = s / 64;
-        spec.state_valid[w] |= bit;
-        if (spec.states[s] == EMPTY) {
-            spec.empty_mask[w] |= bit;
+        state_valid[w] |= bit;
+        if (states[s] == EMPTY) {
+            empty_mask[w] |= bit;
         } else {
-            spec.full_mask[w] |= bit;
+            full_mask[w] |= bit;
         }
     }
-    for (std::size_t w = 0; w < spec.n_words && w < LineSpec::kTableWords; ++w) {
-        spec.stay[EMPTY][w] = spec.empty_mask[w];
-        spec.stay[FULL][w] = 0;
-        spec.stay[UNKNOWN][w] = spec.empty_mask[w];
-        spec.step[EMPTY][w] = spec.empty_mask[w];
-        spec.step[FULL][w] = spec.full_mask[w];
-        spec.step[UNKNOWN][w] = spec.state_valid[w];
+    for (std::size_t w = 0; w < n_words && w < kTableWords; ++w) {
+        stay[EMPTY][w] = empty_mask[w];
+        stay[FULL][w] = 0;
+        stay[UNKNOWN][w] = empty_mask[w];
+        step[EMPTY][w] = empty_mask[w];
+        step[FULL][w] = full_mask[w];
+        step[UNKNOWN][w] = state_valid[w];
     }
-    if (spec.n_words == 1) {
+    if (n_words == 1) {
         for (int a = 0; a < 2; ++a) {
             for (int b = 0; b < 2; ++b) {
-                const std::uint64_t sa = spec.stay[a][0], ta = spec.step[a][0];
-                const std::uint64_t sb = spec.stay[b][0], tb = spec.step[b][0];
-                spec.pair[0][2 * a + b] = sa & sb;
-                spec.pair[1][2 * a + b] = (ta & sb) | ((sa << 1) & tb);
-                spec.pair[2][2 * a + b] = (ta << 1) & tb;
+                const std::uint64_t sa = stay[a][0], ta = step[a][0];
+                const std::uint64_t sb = stay[b][0], tb = step[b][0];
+                pair[0][2 * a + b] = sa & sb;
+                pair[1][2 * a + b] = (ta & sb) | ((sa << 1) & tb);
+                pair[2][2 * a + b] = (ta << 1) & tb;
             }
         }
     }
+}
+
+LineSpec make_line_spec(const std::vector<int>& clue, int longest) {
+    LineSpec spec;
+    spec.blocks = BlockSpec(clue);
+    if (!spec.blocks.takes(longest)) spec.automaton = std::make_unique<LineAutomaton>(clue);
     return spec;
 }
 
@@ -142,7 +146,7 @@ namespace {
 // the cell bytes.
 void solve_line_batch_1w(const std::int8_t* line, std::size_t stride, std::size_t n,
                          const std::uint64_t* key,
-                         const LineSpec& spec, LineSolveResult& result,
+                         const LineAutomaton& spec, LineSolveResult& result,
                          bool has_unknown, LineSweepMemo* memo) {
     const std::size_t len_states = spec.len_states;
     const std::uint64_t sv = spec.state_valid[0];
@@ -341,7 +345,7 @@ void solve_line_batch_1w(const std::int8_t* line, std::size_t stride, std::size_
 // loops over words with a runtime count, three passes, and pushes each
 // deduction; on a 90 x 69 count run it was 14% of the instructions).
 void solve_line_batch_2w(const std::int8_t* line, std::size_t n,
-                         const LineSpec& spec, LineSolveResult& result,
+                         const LineAutomaton& spec, LineSolveResult& result,
                          bool has_unknown) {
     const std::size_t len_states = spec.len_states;
     const std::uint64_t sv0 = spec.state_valid[0], sv1 = spec.state_valid[1];
@@ -410,14 +414,14 @@ void solve_line_batch_2w(const std::int8_t* line, std::size_t n,
 }  // namespace
 
 void solve_line_batch(const std::int8_t* line, std::size_t n,
-                      const LineSpec& spec, LineSolveResult& result,
+                      const LineAutomaton& spec, LineSolveResult& result,
                       bool has_unknown) {
     solve_line_batch(line, 1, n, nullptr, spec, result, has_unknown);
 }
 
 void solve_line_batch(const std::int8_t* line, std::size_t stride, std::size_t n,
                       const std::uint64_t* key,
-                      const LineSpec& spec, LineSolveResult& result,
+                      const LineAutomaton& spec, LineSolveResult& result,
                       bool has_unknown, LineSweepMemo* memo) {
     const std::size_t len_states = spec.len_states;
     const std::size_t n_words = spec.n_words;

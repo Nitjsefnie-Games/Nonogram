@@ -576,7 +576,7 @@ private:
         std::uint64_t unknown = 0;
         for (int w = 0; w < KW; ++w) unknown |= k[w] & kUnknownBits;
         unpack(k, static_cast<std::size_t>(n), cells);
-        solve_line_batch(cells, 1, static_cast<std::size_t>(n), k, spec, res_, unknown != 0, &g_line_memo[static_cast<std::size_t>(s == 0 ? i : n_[0] + i)]);
+        solve_line_batch(cells, 1, static_cast<std::size_t>(n), k, *spec.automaton, res_, unknown != 0, &g_line_memo[static_cast<std::size_t>(s == 0 ? i : n_[0] + i)]);
         for (const int enc : res_.deductions) {
             const int p = deduce_pos(enc);
             e.delta[p >> 5] ^= static_cast<std::uint64_t>(UNKNOWN ^ deduce_val(enc)) << (2 * (p & 31));
@@ -766,7 +766,7 @@ private:
     }
 
     // A subtree done at branch depth `depth`.
-    static void explored(int depth) { g_explored_mass += g_half_pow[static_cast<std::size_t>(depth)] * g_mass_scale; }
+    static void explored(int depth) { g_explored_mass += half_pow(static_cast<std::uint64_t>(depth)) * g_mass_scale; }
 
     // Counts the region in frame `at`; frame `spare` and those from `free` on
     // are not in use. A node with one value dead is no branch (98% of

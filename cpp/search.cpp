@@ -578,7 +578,13 @@ void maybe_print_progress() {
     print_progress_line(std::chrono::duration<double>(now - g_progress_start).count());
     g_progress_next = now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(g_progress_interval));
 }
-std::vector<double> g_half_pow;  // g_half_pow[d] = 2^-d, d up to the cell count + 1
+// 2^-d, and 0 for a d past the normal numbers: mass that small could never register.
+inline double half_pow(std::uint64_t d) {
+    const std::uint64_t bits = d < 1023 ? (1023 - d) << 52 : 0;
+    double x;
+    std::memcpy(&x, &bits, sizeof x);
+    return x;
+}
 // Leaf mass is scaled by 1/k inside a k-region split (each region search
 // sums to the split node's whole share on its own), so the fraction reads
 // right mid-search too.
@@ -736,7 +742,7 @@ public:
         // 1/3 at the budget, to keep the capacity, measured -2% there.
         // Prefetching the next slot with the line's own instead, at 1/3,
         // was -3% for +1% instructions.
-        if ((count_ + 1) * 8 > nslots_) {  // load factor <= 1/8
+        if ((count_ + 1) * 8 > nslots_) {
             if (nslots_ >= max_slots_) {
                 clear_slots();  // OOM-safe generational eviction (cold path)
             } else {
@@ -955,17 +961,19 @@ void set_line_tags(const std::vector<const LineSpec*>& mapped_rows, const std::v
     // The sweep memos: a row has W cells, a column H, n + 1 words of
     // forward and of backward states each. Invalid until the line's first
     // solve; content-checked against the key after that.
+    // Only lines with an automaton have a use for them.
     const std::size_t H = mapped_rows.size(), W = mapped_cols.size();
     g_line_memo.assign(H + W, LineSweepMemo{});
-    g_line_memo_arena.assign(2 * (H * (W + 1) + W * (H + 1)), 0);
+    std::size_t words = 0;
+    for (const LineSpec* s : mapped_rows) if (s->automaton) words += 2 * (W + 1);
+    for (const LineSpec* s : mapped_cols) if (s->automaton) words += 2 * (H + 1);
+    g_line_memo_arena.assign(words, 0);
     std::uint64_t* p = g_line_memo_arena.data();
-    for (std::size_t i = 0; i < H; ++i) {
-        g_line_memo[i].fwd = p; p += W + 1;
-        g_line_memo[i].bwd = p; p += W + 1;
-    }
-    for (std::size_t i = 0; i < W; ++i) {
-        g_line_memo[H + i].fwd = p; p += H + 1;
-        g_line_memo[H + i].bwd = p; p += H + 1;
+    for (std::size_t i = 0; i < H + W; ++i) {
+        if (!(i < H ? mapped_rows[i] : mapped_cols[i - H])->automaton) continue;
+        const std::size_t n = (i < H ? W : H) + 1;
+        g_line_memo[i].fwd = p; p += n;
+        g_line_memo[i].bwd = p; p += n;
     }
     const std::size_t lines = std::max(mapped_rows.size(), mapped_cols.size());
     g_cross_xor.resize(2 * lines);
@@ -1367,11 +1375,11 @@ struct SolveState {
     // (solve() sizes it for the deepest possible path) and read into a
     // string only at a stop: a std::string push/pop per node was 3.5% of
     // the branch node on easy_medium/108.
-    std::vector<char> path_buf;
+    std::unique_ptr<char[]> path_buf;
     std::size_t path_len = 0;
     void path_push(char c) { path_buf[path_len++] = c; }
     void path_pop() { --path_len; }
-    std::string path_string() const { return std::string(path_buf.data(), path_len); }
+    std::string path_string() const { return std::string(path_buf.get(), path_len); }
     // Count mode (solve(..., count_mode=true)): no solution callbacks; every
     // solve_real / solve_backtrack call leaves the number of solutions of
     // the subtree it just searched in `result`. After propagation the
@@ -1633,24 +1641,24 @@ inline const std::int8_t* line_cells(int index, bool is_col, const Picture& pic,
 // 12 arguments per call, easy_medium/12130 +1.6% (+111 million).
 template <int NW>
 __attribute__((always_inline))
-inline void residual_sweeps(const LineSpec& spec, const std::int8_t* cells, std::size_t stride, std::size_t n,
+inline void residual_sweeps(const LineAutomaton& spec, const std::int8_t* cells, std::size_t stride, std::size_t n,
                             std::size_t fu, std::size_t lu,
                             std::uint64_t* fwd, std::uint64_t* bwd) {
     // Per-cell-value mask tables, as in the line solver: the sweeps are
     // then branch-free on the (data-dependent) cell values.
     //   forward:  next = (cur & stay[v]) | ((cur << 1) & step[v])
     //   backward: prev = (cur & stay[v]) | ((cur & step[v]) >> 1)
-    // The tables live in the spec (LineSpec::stay / step): built per call
+    // The tables live in the spec (LineAutomaton::stay / step): built per call
     // on the stack they were 22 million instructions of easy_medium/12130's
     // 3.2 million calls.
     // A clue that fits a line of kMaxFastCells has at most that many
     // states plus two, so three words are the widest here.
-    static_assert(NW <= static_cast<int>(LineSpec::kTableWords), "the spec's tables cover the fast widths");
+    static_assert(NW <= static_cast<int>(LineAutomaton::kTableWords), "the spec's tables cover the fast widths");
     const auto& stay = spec.stay;
     const auto& step = spec.step;
     if (NW == 1) {
         // One word: two cells per step through the pair table
-        // (LineSpec::pair), the odd cell alone. The cells swept are known
+        // (LineAutomaton::pair), the odd cell alone. The cells swept are known
         // (before the first unknown, after the last), so a pair's index is
         // two bits. A cell cost ten instructions in the loop above; a pair
         // costs sixteen.
@@ -1722,7 +1730,7 @@ inline void residual_sweeps(const LineSpec& spec, const std::int8_t* cells, std:
 // that BlockSpec takes, its language() does the same by clue block.
 template <int NW>
 __attribute__((always_inline))
-inline __m128i language_hash(const LineSpec& spec, const std::int8_t* cells, std::size_t stride,
+inline __m128i language_hash(const LineAutomaton& spec, const std::int8_t* cells, std::size_t stride,
                              std::size_t fu, std::size_t lu, const std::uint64_t* fwd, const std::uint64_t* bwd) {
     const __m128i kAccept = _mm_set_epi64x(0x243F6A8885A308D3LL, 0x13198A2E03707344LL);
     const __m128i kDead = _mm_set_epi64x(static_cast<long long>(0xA4093822299F31D0ULL), 0x082EFA98EC4E6C89LL);
@@ -1832,13 +1840,14 @@ __m128i residual_key_miss(const LineSpec& spec, const std::int8_t* cells, std::s
     }
     const std::size_t lu1 = lu + 1;
     std::uint64_t fwd[4], bwd[4];
-    const int nw = static_cast<int>(spec.n_words);
-    if (nw == 1) residual_sweeps<1>(spec, cells, stride, n, fu, lu1, fwd, bwd);
-    else if (nw == 2) residual_sweeps<2>(spec, cells, stride, n, fu, lu1, fwd, bwd);
-    else residual_sweeps<3>(spec, cells, stride, n, fu, lu1, fwd, bwd);
-    if (nw == 1) return with_unknowns<KW>(language_hash<1>(spec, cells, stride, fu, lu, fwd, bwd), words);
-    if (nw == 2) return with_unknowns<KW>(language_hash<2>(spec, cells, stride, fu, lu, fwd, bwd), words);
-    return with_unknowns<KW>(language_hash<3>(spec, cells, stride, fu, lu, fwd, bwd), words);
+    const LineAutomaton& dfa = *spec.automaton;
+    const int nw = static_cast<int>(dfa.n_words);
+    if (nw == 1) residual_sweeps<1>(dfa, cells, stride, n, fu, lu1, fwd, bwd);
+    else if (nw == 2) residual_sweeps<2>(dfa, cells, stride, n, fu, lu1, fwd, bwd);
+    else residual_sweeps<3>(dfa, cells, stride, n, fu, lu1, fwd, bwd);
+    if (nw == 1) return with_unknowns<KW>(language_hash<1>(dfa, cells, stride, fu, lu, fwd, bwd), words);
+    if (nw == 2) return with_unknowns<KW>(language_hash<2>(dfa, cells, stride, fu, lu, fwd, bwd), words);
+    return with_unknowns<KW>(language_hash<3>(dfa, cells, stride, fu, lu, fwd, bwd), words);
 }
 
 inline __m128i load128(const void* p) { return _mm_loadu_si128(static_cast<const __m128i*>(p)); }
@@ -1856,12 +1865,10 @@ inline __m128i line_share(__m128i seed, __m128i residual) {
 // it: +-0.3% once most calls stop here.
 constexpr int kKeyMemoBits = 14;
 struct FreeDeleter { void operator()(std::uint64_t* p) const { std::free(p); } };
-std::unique_ptr<std::uint64_t[], FreeDeleter> g_key_memo;
+HugeArray<std::uint64_t> g_key_memo;
 std::uint64_t g_stat_key_memo_misses = 0;
 inline void reset_key_memo(int kw) {
-    // calloc: its pages are zero without being touched, and a small puzzle uses few.
-    g_key_memo.reset(static_cast<std::uint64_t*>(std::calloc(std::size_t{1} << kKeyMemoBits, 8 * static_cast<std::size_t>(kw + 3))));
-    if (!g_key_memo) throw std::bad_alloc();
+    g_key_memo.assign(static_cast<std::size_t>(kw + 3) << kKeyMemoBits);
 }
 
 template <int KW>
@@ -1869,7 +1876,7 @@ inline StateTable::Key residual_key_t(StateTable::Key seed, const LineSpec& spec
                                       std::size_t n, const std::uint64_t* words) {
     std::uint64_t h = seed.a;
     for (int w = 0; w < KW; ++w) h = _mm_crc32_u64(h, words[w]) ^ (h << 32);
-    std::uint64_t* const slot = g_key_memo.get() + ((h * 0x9E3779B97F4A7C15ULL) >> (64 - kKeyMemoBits)) * (KW + 3);
+    std::uint64_t* const slot = &g_key_memo[0] + ((h * 0x9E3779B97F4A7C15ULL) >> (64 - kKeyMemoBits)) * (KW + 3);
     std::uint64_t diff = slot[KW] ^ seed.a;
     for (int w = 0; w < KW; ++w) diff |= slot[w] ^ words[w];
     if (diff == 0) return StateTable::Key{slot[KW + 1], slot[KW + 2]};
@@ -1906,7 +1913,7 @@ BatchResult solve_one_batch_legacy(const LineSpec& spec,
     const LineSolveResult* result_ptr = cache.find_and_promote(vkey);
     if (result_ptr == nullptr) {
         LineSolveResult res;
-        solve_line_batch(line, line_n, spec, res, true);
+        solve_line_batch(line, line_n, *spec.automaton, res, true);
         LineKey okey{std::string(view_bytes), &spec};
         result_ptr = cache.insert(std::move(okey), std::move(res));
     }
@@ -1922,6 +1929,20 @@ BatchResult solve_one_batch_legacy(const LineSpec& spec,
     return BatchResult{&result_ptr->deductions, BatchResult::kLegacy, true};
 }
 
+// Solves a line that BlockSpec takes, given its key.
+template <int W, int KW>
+void solve_blocks(const BlockSpec& spec, int n, const std::uint64_t* key, LineSolveResult& res) {
+    const LineCells<W> c = line_cells<W, KW>(key);
+    BlockSpec::Left<W> left;
+    res.deductions.clear();
+    res.total = spec.solve<false>(n, c.unknown, c.full, left);
+    if (res.total == 0) return;
+    const Cells<W> settled = c.unknown ^ left.open;
+    for (int w = 0; w < W; ++w)
+        for (std::uint64_t m = settled.w[w]; m != 0; m &= m - 1)
+            res.deductions.push_back(deduce_pack(64 * w + __builtin_ctzll(m), static_cast<std::int8_t>((left.full.w[w] >> __builtin_ctzll(m)) & 1)));
+}
+
 // Miss path, kept out of line so the hit path below stays small enough to
 // inline into solve_lines' drain loop.
 [[gnu::noinline]] unsigned char* solve_one_batch_miss(const LineSpec& spec,
@@ -1931,6 +1952,14 @@ BatchResult solve_one_batch_legacy(const LineSpec& spec,
                                                       const std::uint64_t* key,
                                                       std::uint16_t tag) {
     if (g_debug_stats) ++g_stat_misses;
+    static thread_local LineSolveResult res;  // capacity reused across misses
+    const int len = is_col ? pic.height() : pic.width();
+    if (spec.blocks.takes(len)) {
+        const int kw = pic.key_words;
+        if (BlockSpec::words(len) == 1) kw == 1 ? solve_blocks<1, 1>(spec.blocks, len, key, res) : solve_blocks<1, 2>(spec.blocks, len, key, res);
+        else kw == 2 ? solve_blocks<2, 2>(spec.blocks, len, key, res) : kw == 3 ? solve_blocks<2, 3>(spec.blocks, len, key, res) : solve_blocks<2, 4>(spec.blocks, len, key, res);
+        return g_fast_cache.insert(key, tag, res);
+    }
     // A column is read in place at stride W (no gather), and the line
     // solver takes its unknown mask from the packed key.
     const std::size_t W = static_cast<std::size_t>(pic.width());
@@ -1938,7 +1967,6 @@ BatchResult solve_one_batch_legacy(const LineSpec& spec,
     const std::int8_t* line = is_col ? px + static_cast<std::size_t>(index) : px + static_cast<std::size_t>(index) * W;
     const std::size_t stride = is_col ? W : 1;
     const std::size_t line_n = is_col ? static_cast<std::size_t>(pic.height()) : W;
-    static thread_local LineSolveResult res;  // capacity reused across misses
     // UNKNOWN is digit 2 (0b10) in the packed key, so the line has an
     // unknown cell iff some cell's high bit is set. A fully known line only
     // needs the forward validity check, not the backward sweep.
@@ -1947,7 +1975,7 @@ BatchResult solve_one_batch_legacy(const LineSpec& spec,
     const bool has_unknown = (any & kUnknownBits) != 0;
     LineSweepMemo* const memo = &g_line_memo[is_col ? static_cast<std::size_t>(pic.height()) + static_cast<std::size_t>(index)
                                                     : static_cast<std::size_t>(index)];
-    solve_line_batch(line, stride, line_n, key, spec, res, has_unknown, memo);
+    solve_line_batch(line, stride, line_n, key, *spec.automaton, res, has_unknown, memo);
     return g_fast_cache.insert(key, tag, res);
 }
 
@@ -2773,7 +2801,7 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
         if (!result) return true;
         state.race_abort = false;
         given_up = latched && !state.skip_probing;
-        gain = (g_explored_mass - mass) / (scale * g_half_pow[static_cast<std::size_t>(depth)]);
+        gain = (g_explored_mass - mass) / (scale * half_pow(static_cast<std::uint64_t>(depth)));
         // Back to the node the sweep started from.
         revert_branch(pic, trail, mark, saved_unknown_count);
         for (std::size_t j = state.key_undo.size(); j > key_mark; --j) {
@@ -3318,7 +3346,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
             state.region_key = saved_region_key;
             state.result = total;
             g_mass_scale = scale_at_split;
-            g_explored_mass = mass_at_split + g_half_pow[static_cast<std::size_t>(state.branch_depth)] * scale_at_split;
+            g_explored_mass = mass_at_split + half_pow(static_cast<std::uint64_t>(state.branch_depth)) * scale_at_split;
             if (cache_this_node) {
                 if (state.state_cache.insert(state_key, total, state.branch_nodes - nodes_at_entry)) ++state.state_evictions;
             }
@@ -3819,7 +3847,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
         g_counted_so_far += state.result;  // a finished child; taken back when this node returns its own total
         // A child that branched has already accounted for its own subtree
         // through its children; only a leaf child is added here.
-        if (g_explored_mass == mass_before) g_explored_mass += g_half_pow[static_cast<std::size_t>(state.branch_depth) + 1] * g_mass_scale;
+        if (g_explored_mass == mass_before) g_explored_mass += half_pow(static_cast<std::uint64_t>(state.branch_depth) + 1) * g_mass_scale;
         // The insert below touches the key's two windows, evicted from the
         // caches by the subtree; start fetching them under the last revert.
         if (branch == 1 && cache_this_node) state.state_cache.prefetch(state_key);
@@ -3940,6 +3968,47 @@ double estimate_dive(const std::vector<const LineSpec*>& mapped_rows,
 // Public entry point
 // ---------------------------------------------------------------------------
 
+namespace {
+// The LineSpecs of a puzzle, one per clue. A line solve depends only on
+// (content, clue), not on which row/col it is, so same-clue lines can share a
+// LineSpec and therefore share line-cache entries -> smaller working set,
+// fewer misses. Reserved to its upper bound so that the addresses (used as
+// stable cache-key identities) never move.
+class SpecPool {
+public:
+    using Clues = std::vector<std::vector<int>>;
+    SpecPool(const Clues& rows, const Clues& cols)
+        : longest_(g_fast_mode ? static_cast<int>(std::max(rows.size(), cols.size())) : INT_MAX) {
+        specs_.reserve(rows.size() + cols.size());
+        seen_.reserve(rows.size() + cols.size());
+    }
+    // The lines' specs.
+    std::vector<const LineSpec*> map(const Clues& lines) {
+        std::vector<const LineSpec*> specs;
+        specs.reserve(lines.size());
+        for (const std::vector<int>& clue : lines) specs.push_back(get(clue));
+        return specs;
+    }
+
+private:
+    // A scan over some hundred hashes costs less than a map's nodes.
+    const LineSpec* get(const std::vector<int>& clue) {
+        std::uint64_t h = clue.size();
+        for (const int c : clue) h = (h ^ static_cast<std::uint64_t>(c)) * 0x9E3779B97F4A7C15ULL;
+        for (std::size_t i = 0; i < seen_.size(); ++i)
+            if (seen_[i].hash == h && *seen_[i].clue == clue) return &specs_[i];
+        seen_.push_back(Seen{h, &clue});
+        specs_.push_back(make_line_spec(clue, longest_));
+        specs_.back().id = static_cast<int>(specs_.size()) - 1;
+        return &specs_.back();
+    }
+    struct Seen { std::uint64_t hash; const std::vector<int>* clue; };
+    int longest_;
+    std::vector<LineSpec> specs_;
+    std::vector<Seen> seen_;
+};
+}  // namespace
+
 void solve(const std::vector<std::vector<int>>& rows,
            const std::vector<std::vector<int>>& cols,
            std::function<bool(const Picture&)> on_solution,
@@ -3963,40 +4032,13 @@ void solve(const std::vector<std::vector<int>>& rows,
 
     Picture pic(H, W);
 
-    // Dedupe LineSpecs by clue. A line solve depends only on (content, clue),
-    // not on which row/col it is, so same-clue lines can share a LineSpec and
-    // therefore share line-cache entries -> smaller working set, fewer misses.
-    // spec_pool is reserved to its upper bound so its element addresses (used as
-    // stable cache-key identities) never move.
-    std::vector<LineSpec> spec_pool;
-    spec_pool.reserve(rows.size() + cols.size());
-    std::map<std::vector<int>, const LineSpec*> clue_to_spec;
-    auto get_spec = [&](const std::vector<int>& clue) -> const LineSpec* {
-        auto it = clue_to_spec.find(clue);
-        if (it != clue_to_spec.end()) return it->second;
-        spec_pool.push_back(make_line_spec(clue));
-        spec_pool.back().id = static_cast<int>(spec_pool.size()) - 1;
-        const LineSpec* p = &spec_pool.back();
-        clue_to_spec.emplace(clue, p);
-        return p;
-    };
-
-    std::vector<const LineSpec*> mapped_rows;
-    mapped_rows.reserve(rows.size());
-    for (const auto& clue : rows) mapped_rows.push_back(get_spec(clue));
-
-    std::vector<const LineSpec*> mapped_cols;
-    mapped_cols.reserve(cols.size());
-    for (const auto& clue : cols) mapped_cols.push_back(get_spec(clue));
+    SpecPool spec_pool(rows, cols);
+    const std::vector<const LineSpec*> mapped_rows = spec_pool.map(rows), mapped_cols = spec_pool.map(cols);
     set_line_tags(mapped_rows, mapped_cols);
 
     SolveState state;
     state.keep_probing = anytime;
     g_explored_mass = 0.0;
-    // Branch depth cannot exceed the cell count; 2^-d underflows to 0 past
-    // ~1074, which only drops mass that could never register anyway.
-    g_half_pow.resize(static_cast<std::size_t>(H) * W + 2);
-    for (std::size_t d = 0; d < g_half_pow.size(); ++d) g_half_pow[d] = std::ldexp(1.0, -static_cast<int>(d));
     g_row_clues = &rows;
     g_col_clues = &cols;
     // The stats build's NONOGRAM_BRANCH_K knob is the same switch, for
@@ -4020,7 +4062,7 @@ void solve(const std::vector<std::vector<int>>& rows,
     // Every branch settles a cell and every region split nests inside a
     // branch with fewer cells, so the path holds at most one character per
     // cell of each kind.
-    state.path_buf.assign(2 * static_cast<std::size_t>(H) * static_cast<std::size_t>(W) + 4, 0);
+    state.path_buf.reset(new char[2 * static_cast<std::size_t>(H) * static_cast<std::size_t>(W) + 4]);
     state.path_len = 0;
     state.row_hash.assign(static_cast<std::size_t>(H), StateTable::Key{0, 0});  // read at every region split
     state.col_hash.assign(static_cast<std::size_t>(W), StateTable::Key{0, 0});
@@ -4165,25 +4207,8 @@ double estimate_solutions(const std::vector<std::vector<int>>& rows,
     const int H = static_cast<int>(rows.size());
     const int W = static_cast<int>(cols.size());
 
-    // Dedupe specs by clue (same as solve()).
-    std::vector<LineSpec> spec_pool;
-    spec_pool.reserve(rows.size() + cols.size());
-    std::map<std::vector<int>, const LineSpec*> clue_to_spec;
-    auto get_spec = [&](const std::vector<int>& clue) -> const LineSpec* {
-        auto it = clue_to_spec.find(clue);
-        if (it != clue_to_spec.end()) return it->second;
-        spec_pool.push_back(make_line_spec(clue));
-        spec_pool.back().id = static_cast<int>(spec_pool.size()) - 1;
-        const LineSpec* p = &spec_pool.back();
-        clue_to_spec.emplace(clue, p);
-        return p;
-    };
-    std::vector<const LineSpec*> mapped_rows;
-    mapped_rows.reserve(rows.size());
-    for (const auto& clue : rows) mapped_rows.push_back(get_spec(clue));
-    std::vector<const LineSpec*> mapped_cols;
-    mapped_cols.reserve(cols.size());
-    for (const auto& clue : cols) mapped_cols.push_back(get_spec(clue));
+    SpecPool spec_pool(rows, cols);
+    const std::vector<const LineSpec*> mapped_rows = spec_pool.map(rows), mapped_cols = spec_pool.map(cols);
     set_line_tags(mapped_rows, mapped_cols);
 
     std::mt19937_64 rng(seed);
