@@ -245,10 +245,12 @@ struct SlotBuf {
             // hugepage, ~0.3 ms of startup on puzzles that solve in 0.1 ms.
             // Mapped pages are zero without being touched: a small puzzle
             // uses few of the 64 its two tables start with.
-            void* mem = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | (whole ? MAP_POPULATE : 0), -1, 0);
+            held = std::max(n, std::min(most, kHugePage / 2));  // no room for a huge page
+            void* mem = mmap(nullptr, held, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | (whole && held == n ? MAP_POPULATE : 0), -1, 0);
             if (mem == MAP_FAILED) throw std::bad_alloc();
             p = static_cast<unsigned char*>(mem);
-            bytes = held = n;
+            bytes = n;
+            if (whole && held > n) madvise(p, n, MADV_POPULATE_WRITE);
             return;
         }
         const std::size_t len = (std::max(n, most) + kHugePage - 1) / kHugePage * kHugePage;
@@ -266,7 +268,7 @@ struct SlotBuf {
     }
     // Adds zeroed memory in place, up to n bytes. False where there is no room.
     bool extend(std::size_t n) {
-        const std::size_t len = (n + kHugePage - 1) / kHugePage * kHugePage;
+        const std::size_t len = held < kHugePage ? n : (n + kHugePage - 1) / kHugePage * kHugePage;
         if (len > held) return false;
         madvise(p + bytes, len - bytes, MADV_POPULATE_WRITE);  // prefault; on failure pages fault in on first touch
         bytes = len;
@@ -855,7 +857,7 @@ public:
             s = first_;
             ftag = kEmptyStored;
             arena_.clear();
-        } else if ((count_ + 1) * (nslots_ == kMinSlots ? 2 : 8) > nslots_) {
+        } else if ((count_ + 1) * (nslots_ <= kNearSlots ? 2 : 8) > nslots_) {
             if (nslots_ >= max_slots_) {
                 clear_slots();  // OOM-safe generational eviction (cold path)
             } else {
@@ -961,6 +963,7 @@ public:
 
 private:
     static constexpr std::size_t kMinSlots = 1u << 10;  // 32 KiB at 32-byte slots
+    static constexpr std::size_t kNearSlots = 1u << 13;  // a nearer cache holds as many
 
     unsigned char* slot(std::size_t idx) const { return base_ + (idx << slot_shift_); }
 
@@ -1000,7 +1003,7 @@ private:
         // workload has proven large -- and in anytime mode, where it will
         // keep growing -- jump 8x and skip two of the three intermediate
         // rehashes. Capped by the budget-derived max_slots_.
-        std::size_t factor = old_n == kMinSlots ? 4 : (grow_ahead_ && old_n >= kGrowAheadFrom) ? 8 : 2;
+        std::size_t factor = old_n == kMinSlots ? 4 : old_n == kNearSlots || (grow_ahead_ && old_n >= kGrowAheadFrom) ? 8 : 2;
         while (factor > 2 && old_n * factor > max_slots_) factor /= 2;
         alloc(old_n * factor);
         for (std::size_t i = 0; i < old_n; ++i) {
