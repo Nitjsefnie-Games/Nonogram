@@ -94,9 +94,11 @@ public:
     // Counts it in state.sweep_dir's direction into state.result; false when
     // stopped (as solve_backtrack).
     virtual bool run() = 0;
-    // About how many nodes a sweep of it in direction `dir` takes; past
-    // `enough` it stops looking and returns what it has.
-    virtual double estimate(int dir, double enough) = 0;
+    // About how many nodes a sweep of it in direction `dir` takes, from
+    // `sampled` states of each layer; past `enough` it stops looking and
+    // returns what it has.
+    static constexpr std::size_t kSampled = 32;
+    virtual double estimate(int dir, double enough, std::size_t sampled = kSampled) = 0;
 
     // Takes the picture as the board to probe on, at a node of this branch
     // depth, and forgets the bounds. `grown`: the node's last board with more
@@ -198,11 +200,11 @@ public:
     }
 
     // A sweep's nodes come in layers, by their first unknown cell. Of each
-    // layer kSampled states at most are kept, each with a weight, the number
+    // layer `sampled` states at most are kept, each with a weight, the number
     // of states it stands for, and searched one node further, into later
     // layers (Chen's estimate of a tree, on a graph: sample() joins what
     // meets). A state that the table holds costs its node only.
-    double estimate(int dir, double enough) override {
+    double estimate(int dir, double enough, std::size_t sampled) override {
         start(dir);
         salt_ = static_cast<std::uint64_t>(_mm_cvtsi128_si64(frame(0).h->key)) * 0xD6E8FEB86659FD93ULL;
         const auto put = [&](unsigned char* m, const Region& rg, double weight, int parent) {
@@ -226,13 +228,13 @@ public:
         };
         unsigned char* const root = slot();
         copy(frame(0), frame_at(root), root_);
-        lineage_.assign(1, Ancestor{-1, 1});
+        lineage_.assign(1, Ancestor{0, 0, 0, 1});
         put(root, root_, 1, 0);
         double total = 0;
         while (!layers_.empty() && total <= enough) {
             const auto [at, layer] = std::move(*layers_.begin());
             layers_.erase(layers_.begin());
-            std::vector<Sample> states = sample(layer, total);
+            std::vector<Sample> states = sample(layer, total, sampled);
             const int k = at / kMaxFastCells, line = dir & 1 ? kMaxFastCells - 1 - k : k, cell = at % kMaxFastCells;
             const int row = along_ == 0 ? line : cell, col = along_ == 0 ? cell : line;
             st_.branch_nodes += states.size();
@@ -242,8 +244,7 @@ public:
                     free_.push_back(s.frame);
                     continue;
                 }
-                const int id = static_cast<int>(lineage_.size());
-                lineage_.push_back(Ancestor{s.parent, s.weight});
+                const int id = descend(s.parent, s.weight);
                 unsigned char* const other = slot();
                 copy(frame_at(s.frame), frame_at(other), s.rg);
                 const unsigned ok = settle_both(settle_[0], frame_at(other), settle_[1], frame_at(s.frame), row, col, s.rg);
@@ -1161,13 +1162,25 @@ private:
     }
 
     // --- Estimates ---
-    static constexpr std::size_t kSampled = 32;
     static constexpr double kNear = 16;
-    struct Ancestor { int parent; double weight; };
+    static constexpr std::size_t kPartners = 32;
+    // jump: an ancestor further up, so that few steps lead to any (Myers' skew-binary list).
+    struct Ancestor { int parent, jump, depth; double weight; };
+    int descend(int parent, double weight) {
+        const Ancestor& p = lineage_[static_cast<std::size_t>(parent)];
+        const Ancestor& q = lineage_[static_cast<std::size_t>(p.jump)];
+        const int jump = p.depth - q.depth == q.depth - lineage_[static_cast<std::size_t>(q.jump)].depth ? q.jump : parent;
+        lineage_.push_back(Ancestor{parent, jump, p.depth + 1, weight});
+        return static_cast<int>(lineage_.size()) - 1;
+    }
     int common_ancestor(int a, int b) const {
+        const Ancestor* const l = lineage_.data();
+        if (l[a].depth < l[b].depth) std::swap(a, b);
+        while (l[a].depth > l[b].depth) a = l[l[a].jump].depth >= l[b].depth ? l[a].jump : l[a].parent;
         while (a != b) {
-            if (a < b) std::swap(a, b);
-            a = lineage_[static_cast<std::size_t>(a)].parent;
+            const bool far = l[a].jump != l[b].jump;
+            a = far ? l[a].jump : l[a].parent;
+            b = far ? l[b].jump : l[b].parent;
         }
         return a;
     }
@@ -1185,7 +1198,7 @@ private:
         return m;
     }
     // Joins the equal states of a layer, adds the number of states it is
-    // thought to have to `total` and keeps kSampled of them at most, each with
+    // thought to have to `total` and keeps `sampled` of them at most, each with
     // a chance by its weight.
     // Two samples of weights a and b whose last common ancestor has weight c
     // are both there with a chance of c / ab, so where they meet they stand
@@ -1193,21 +1206,30 @@ private:
     // its states shrink by them; far ones meet in a state that many paths
     // lead to, and only that state does. With every meeting taken for a chance
     // one hard/3867 was estimated 10 to 20 times too short in one direction.
-    std::vector<Sample> sample(std::vector<Sample> in, double& total) {
+    // With more samples near relatives are told apart well enough to shrink
+    // their own state only, which matters where few states have most of the
+    // paths: log2 of the error from 256 samples 1.7 to 1.0 on insane/7785's regions.
+    std::vector<Sample> sample(std::vector<Sample> in, double& total, std::size_t sampled) {
         std::sort(in.begin(), in.end(), [](const Sample& a, const Sample& b) { return a.key.a != b.key.a ? a.key.a < b.key.a : a.key.b < b.key.b; });
         std::vector<Sample> out;
         double paths = 0, meetings = 0, states = 0;
+        const double near = sampled > kSampled ? std::log2(static_cast<double>(sampled)) - 2 : 0;
         for (std::size_t i = 0, end; i < in.size(); i = end) {
             for (end = i + 1; end < in.size() && in[end].key.a == in[i].key.a && in[end].key.b == in[i].key.b; ++end) free_.push_back(in[end].frame);
             Sample s = in[i];
             s.weight = 0;
             for (std::size_t j = i; j < end; ++j) {
                 double popular = 1;
-                for (std::size_t k = i; k < end; ++k) {
-                    if (k == j) continue;
+                // Of many partners kPartners, evenly spread, stand for all.
+                const std::size_t others = end - i - 1, asked = std::min(others, kPartners);
+                const double each = asked == 0 ? 0 : static_cast<double>(others) / static_cast<double>(asked);
+                for (std::size_t t = 0; t < asked; ++t) {
+                    std::size_t k = j + 1 + t * others / asked;
+                    if (k >= end) k -= others + 1;
                     const double from = lineage_[static_cast<std::size_t>(common_ancestor(in[j].parent, in[k].parent))].weight;
-                    if (std::max(in[j].weight, in[k].weight) > kNear * from) popular += in[k].weight / from;
-                    else meetings += in[j].weight * in[k].weight / from;
+                    const double most = std::max(in[j].weight, in[k].weight);
+                    if (most > kNear * from || most < near * from) popular += each * in[k].weight / from;
+                    else meetings += each * in[j].weight * in[k].weight / from;
                 }
                 paths += in[j].weight;
                 s.weight += in[j].weight / popular;
@@ -1218,12 +1240,12 @@ private:
         const double shrink = std::max(static_cast<double>(out.size()) / states, 1 / (1 + meetings / paths));
         total += states * shrink;
         for (Sample& s : out) s.weight = std::max(1.0, s.weight * shrink);
-        if (out.size() > kSampled) {
+        if (out.size() > sampled) {
             const auto rank = [this](const Sample& s) { return s.weight / (static_cast<double>((s.key.a ^ s.key.b ^ salt_) * 0x9E3779B97F4A7C15ULL >> 11) + 1) * 0x1p53; };
-            std::nth_element(out.begin(), out.begin() + kSampled, out.end(), [&](const Sample& a, const Sample& b) { return rank(a) > rank(b); });
-            const double least = rank(out[kSampled]);
-            for (std::size_t i = kSampled; i < out.size(); ++i) free_.push_back(out[i].frame);
-            out.erase(out.begin() + kSampled, out.end());
+            std::nth_element(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(sampled), out.end(), [&](const Sample& a, const Sample& b) { return rank(a) > rank(b); });
+            const double least = rank(out[sampled]);
+            for (std::size_t i = sampled; i < out.size(); ++i) free_.push_back(out[i].frame);
+            out.erase(out.begin() + static_cast<std::ptrdiff_t>(sampled), out.end());
             for (Sample& s : out) s.weight = std::max(s.weight, least);
         }
         return out;
