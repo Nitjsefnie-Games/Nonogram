@@ -11,7 +11,9 @@
 // Used for the line-batch memoization cache in this file.
 #include "external/ankerl/unordered_dense.h"
 
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #include <x86intrin.h>
 
 #include <algorithm>
@@ -191,10 +193,26 @@ constexpr std::uint8_t kFlagSat = 1;
 constexpr std::uint8_t kFlagSpilled = 2;
 constexpr std::size_t kHugePage = 2u << 20;
 
+// Where the kernel gives huge pages unasked it is not asked: by its default
+// settings it then takes what it has at once, but for advised memory it first
+// moves pages about until one is free. With memory in fragments that took 12%
+// of hard/3867's cycles and 29% of medium/38332's.
+bool huge_unasked() {
+    static const bool always = [] {
+        char mode[16] = {};
+        const int fd = open("/sys/kernel/mm/transparent_hugepage/enabled", O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        const ssize_t n = read(fd, mode, sizeof mode - 1);
+        close(fd);
+        return n > 0 && std::strstr(mode, "[always]") != nullptr;
+    }();
+    return always;
+}
+
 // Zero-filled buffer for a hash table. Below one huge page it is ordinary
 // aligned heap memory cleared here. From one huge page up it is a fresh
-// anonymous mapping trimmed to a 2 MB boundary, advised for transparent
-// huge pages and prefaulted (MADV_POPULATE_WRITE): the kernel zeroes the
+// anonymous mapping trimmed to a 2 MB boundary for transparent huge pages
+// and prefaulted (MADV_POPULATE_WRITE): the kernel zeroes the
 // pages once as it faults them in, and the table needs no clearing pass
 // of its own -- the second zeroing of every grown table was 4% of a 90 x
 // 69 count run and 1.8% of easy_medium/108. Prefaulting keeps the faults
@@ -238,7 +256,7 @@ struct SlotBuf {
         if (end < lo + len + kHugePage) munmap(reinterpret_cast<void*>(end), lo + len + kHugePage - end);
         p = reinterpret_cast<unsigned char*>(start);
         bytes = len;
-        madvise(p, len, MADV_HUGEPAGE);        // advisory; failure is harmless
+        if (!huge_unasked()) madvise(p, len, MADV_HUGEPAGE);  // advisory; failure is harmless
         madvise(p, len, MADV_POPULATE_WRITE);  // prefault; on failure pages fault in on first touch
     }
     void swap(SlotBuf& o) { std::swap(p, o.p); std::swap(bytes, o.bytes); }
