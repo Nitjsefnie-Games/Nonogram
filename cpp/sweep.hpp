@@ -845,35 +845,18 @@ private:
 
     // What update_key() takes of a line's last lookup.
     struct Asked { __m128i key, lang; };
-    // A settle under way in frame f: it asks the table for all dirty lines of
-    // side s at once, by number in at[0..m), then takes the answers in turn.
+    // A settle under way in frame f, side by side in turn. A line is fetched
+    // from the table as soon as a cell of it is settled, for its side's next
+    // turn. With one more settled in the same turn that was in vain, but a loop
+    // over the dirty lines to fetch them ends after some four, mispredicted
+    // (hard/3867 +10% cycles, medium/18297 +3%).
     struct Settle {
         Frame f;
         Set dirty[2], touched[2];  // touched: the lines looked up so far
-        int s, m, at[kMaxFastCells];
         alignas(64) Asked asked[2][kMaxFastCells];
     };
-    __attribute__((always_inline)) void ask(Settle& x, int s) const {
-        const Set dirty = x.dirty[s];
-        x.dirty[s] = Set{};
-        ask(x, s, dirty);
-    }
-    __attribute__((always_inline)) void ask(Settle& x, int s, const Set& dirty) const {
-        x.touched[s] = x.touched[s] | dirty;
-        const Line* const own = x.f.line[s];
-        int m = 0;
-        for (int b = 0; b < LW; ++b) {
-            for (std::uint64_t d = dirty.w[b]; d != 0; d &= d - 1) {
-                const int i = 64 * b + __builtin_ctzll(d);
-                table_.prefetch(own[i].hash);
-                x.at[m++] = i;
-            }
-        }
-        x.s = s;
-        x.m = m;
-    }
-    // Settles what the lines asked for force and flags the lines crossing it.
-    // False on a contradiction. ALONG: the sweep goes along the lines of side s.
+    // Settles what the dirty lines of side s force and flags the lines crossing
+    // it. False on a contradiction. ALONG: the sweep goes along the lines of side s.
     // Not shipped, cycles level: taking first the lines with two or more new
     // cells, as one with a single new cell never contradicts (medium/18297 -7%
     // lookups), or first those in their key's first slot. Nor a memo of the
@@ -881,15 +864,18 @@ private:
     // can answer 36 to 60% of the lookups: the misses stay, and cycles grow by
     // 7 to 24% on four puzzles.
     template <bool ALONG>
-    __attribute__((always_inline)) bool answer(Settle& x) {
+    __attribute__((always_inline)) bool answer(Settle& x, int s) {
         const Frame f = x.f;
-        const int s = x.s, m = x.m;
+        const Set dirty = x.dirty[s];
+        x.dirty[s] = Set{};
+        x.touched[s] = x.touched[s] | dirty;
         Line* const own = f.line[s];
         Line* const other = f.line[1 - s];
         // In registers: a vector read of words just stored one by one waits for the store queue.
         std::uint64_t cross0 = 0, cross1 = 0;
-        for (int j = 0; j < m; ++j) {
-            const int i = x.at[j];
+        for (int b = 0; b < LW; ++b)
+        for (std::uint64_t d = dirty.w[b]; d != 0; d &= d - 1) {
+            const int i = 64 * b + __builtin_ctzll(d);
             Line& l = own[i];
             const SweepLine* e = table_.find(l.hash);
             if (__builtin_expect(e == nullptr, 0)) e = miss(s, i, cells(f, s, i), l.hash);
@@ -903,7 +889,9 @@ private:
             std::uint64_t settled[LW] = {}, filled[LW] = {};
             const auto take = [&](int p, std::uint64_t v) __attribute__((always_inline)) {
                 h = _mm_xor_si128(h, cell_[p][v]);
-                other[p].hash = _mm_xor_si128(other[p].hash, cell_[i][v]);
+                const __m128i crossing = _mm_xor_si128(other[p].hash, cell_[i][v]);
+                other[p].hash = crossing;
+                table_.prefetch(crossing);
                 if (!ALONG) {
                     f.open[iw * lines_ + p] ^= 1ULL << ib;
                     f.full[iw * lines_ + p] |= v << ib;
@@ -983,9 +971,9 @@ private:
     // hard/3867 +3%.
     bool settle(Settle& x, const Frame& f, int row, int col, std::int8_t val) {
         begin(x, f, row, col, val);
-        while (answer(x)) {
-            if (!x.dirty[1 - x.s].any()) return true;
-            ask(x, 1 - x.s);
+        for (int s = 0; s == along_ ? answer<true>(x, s) : answer<false>(x, s); ) {
+            s = 1 - s;
+            if (!x.dirty[s].any()) return true;
         }
         return false;
     }
@@ -1013,13 +1001,10 @@ private:
         for (unsigned bit = 1; bit <= 2; ++bit) {
             if (!(open & bit)) continue;
             Settle& z = bit == 1 ? x : y;
-            z.s = s;
-            if (!answer<ALONG>(z)) {
+            if (!answer<ALONG>(z, s)) {
                 open ^= bit;
                 if (bit == 1 && (ok & 2)) prefetch_next(y.f, rg);
-            } else if (z.dirty[1 - s].any()) {
-                ask(z, 1 - s);
-            } else {
+            } else if (!z.dirty[1 - s].any()) {
                 open ^= bit;
                 ok |= bit;
                 update_key(z);
@@ -1037,13 +1022,13 @@ private:
         f.open[w * lines_ + i] ^= 1ULL << (p & 63);
         f.full[w * lines_ + i] |= static_cast<std::uint64_t>(val) << (p & 63);
         x.f = f;
-        x.touched[0] = x.touched[1] = x.dirty[0] = Set{};
+        x.touched[0] = x.touched[1] = Set{};
+        x.dirty[0] = Set::only(row);
         x.dirty[1] = Set::only(col);
         // The row's own cells leave this column as it is.
         table_.prefetch(c.hash);
-        ask(x, 0, Set::only(row));
+        table_.prefetch(r.hash);
     }
-    bool answer(Settle& x) { return x.s == along_ ? answer<true>(x) : answer<false>(x); }
 
     Set open_cells(const Frame& f, int i) const {
         Set c;
