@@ -8,4 +8,5 @@ struct PuzzleClues {
 };
 
 PuzzleClues load_clues(const std::string& path);
-bool clues_valid(const PuzzleClues& clues);
+// What is wrong with the clues; empty when nothing is.
+std::string clues_error(const PuzzleClues& clues);
