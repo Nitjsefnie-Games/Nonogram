@@ -49,27 +49,17 @@ solver-stats: $(SRCS) $(wildcard *.hpp) Makefile
 # produced profiles the "solver" build never found -- and -Wmissing-profile
 # is only a warning, so the PGO build silently became a plain build.
 # -Werror=missing-profile makes that mismatch fail the build instead.
+# -fprofile-partial-training: without it whatever no training run reaches is
+# compiled for size, which cost partially_solved/30509, wider than any of the
+# puzzles trained on then, 62% more cycles than the plain build.
 pgo: pgo-clean
 	@echo "=== PGO Stage 1: build instrumented binary ==="
 	mkdir -p $(PGO_DIR)
-	$(CXX) $(CXXFLAGS) $(LDFLAGS) -fprofile-generate=$(PGO_DIR) $(SRCS) -o solver
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -fprofile-generate=$(PGO_DIR) -fprofile-update=atomic $(SRCS) -o solver
 	@echo "=== PGO Stage 2: train on the puzzles that carry the corpus wall ==="
-	# hard/3867 and hard/30532 are 80% of the corpus's summed solve time,
-	# easy_large/7382 and easy_medium/12130 the largest of the rest; the
-	# node caps keep the training under 15 s. The state cache's yield gate
-	# is held inert so the training tree, and with it the profile, is the
-	# same on every build. Not shipped: 2M nodes of hard/3867 and of
-	# medium/18297 and all of hard/23210 as well (cycles medium/18297 and
-	# easy_large/27174 -3%, easy_large/7382 +8%, three others within 2%).
-	NONOGRAM_STATE_CACHE_YIELD=0 NONOGRAM_MAX_NODES=150000 ./solver ../nonograms/hard/3867 > /dev/null
-	NONOGRAM_STATE_CACHE_YIELD=0 NONOGRAM_MAX_NODES=300000 ./solver ../nonograms/hard/30532 > /dev/null
-	NONOGRAM_STATE_CACHE_YIELD=0 ./solver ../nonograms/easy_large/7382 > /dev/null
-	NONOGRAM_STATE_CACHE_YIELD=0 ./solver ../nonograms/easy_medium/12130 > /dev/null
-	NONOGRAM_STATE_CACHE_YIELD=0 ./solver ../nonograms/easy_large/4 > /dev/null
-	NONOGRAM_STATE_CACHE_YIELD=0 ./solver ../nonograms/easy_medium/63 > /dev/null
-	NONOGRAM_STATE_CACHE_YIELD=0 ./solver ../nonograms/trivial/1 > /dev/null
+	bench/train.sh solver
 	@echo "=== PGO Stage 3: build optimized binary ==="
-	$(CXX) $(CXXFLAGS) $(LDFLAGS) -fprofile-use=$(PGO_DIR) -Werror=missing-profile $(SRCS) -o solver
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -fprofile-use=$(PGO_DIR) -Werror=missing-profile -fprofile-partial-training $(SRCS) -o solver
 
 pgo-clean:
 	rm -rf $(PGO_DIR) solver-instrumented
