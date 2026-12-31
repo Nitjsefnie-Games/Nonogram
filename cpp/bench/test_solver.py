@@ -35,6 +35,12 @@ def test_count_with_a_tuned_order_of_lines():
     assert "Found 3 solution" in run.stdout
 
 
+def test_count_where_a_sweep_runs_on_before_the_estimates():
+    """States are met again there, so the direction that won last gets more than its first nodes."""
+    run = subprocess.run(["cpp/solver", "nonograms/hard/23210"], cwd=ROOT, capture_output=True, text=True, check=True)
+    assert "Found 141,343,572 solution" in run.stdout
+
+
 def test_block_solver(tmp_path):
     binary = str(tmp_path / "blocks_test")
     assert passes("g++", "-O2", "-march=native", "-std=c++17", "cpp/bench/blocks_test.cpp", "-o", binary)
