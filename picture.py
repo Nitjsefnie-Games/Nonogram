@@ -134,7 +134,7 @@ class SolveState:
         self.depth += 1
         # Append a 0 at current depth (no action needed, bit is already 0)
 
-    def first_branch_failed(self):
+    def first_branch_done(self):
         # Set bit at current depth to 1
         bit_pos = self.depth - 1
         if not (self.progress_bits & (1 << bit_pos)):
