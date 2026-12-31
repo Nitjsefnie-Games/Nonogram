@@ -757,9 +757,13 @@ public:
         std::size_t want = std::max<std::size_t>(budget_bytes >> slot_shift_, kMinSlots);
         max_slots_ = kMinSlots;
         while (max_slots_ * 2 <= want) max_slots_ *= 2;
-        alloc(kMinSlots);
+        base_ = first_;
+        nslots_ = mask_ = 0;
         arena_.clear();
     }
+    // Until then nothing is kept: propagation alone meets few lines again (one
+    // lookup in 13 over 39 small puzzles), and nine in ten puzzles need no more.
+    void open() { alloc(kMinSlots); }
 
     int key_words() const { return kw_; }
     std::size_t header_offset() const { return hdr_; }
@@ -804,7 +808,7 @@ public:
         int shift;
         std::size_t hdr;
     };
-    View view() const { return View{buf_.p, mask_, static_cast<int>(slot_shift_), hdr_}; }
+    View view() const { return View{base_, mask_, static_cast<int>(slot_shift_), hdr_}; }
     template <int KW>
     static void prefetch(const View& v, std::uint64_t h) {
         const int shift = KW > 0 ? (KW <= 2 ? 5 : 6) : v.shift;
@@ -845,7 +849,11 @@ public:
         // was -3% for +1% instructions.
         // A table that a nearer cache holds has cheap extra steps, and one
         // that starts small spares a small puzzle most of its page faults.
-        if ((count_ + 1) * (nslots_ == kMinSlots ? 2 : 8) > nslots_) {
+        if (nslots_ == 0) {
+            s = first_;
+            ftag = kEmptyStored;
+            arena_.clear();
+        } else if ((count_ + 1) * (nslots_ == kMinSlots ? 2 : 8) > nslots_) {
             if (nslots_ >= max_slots_) {
                 clear_slots();  // OOM-safe generational eviction (cold path)
             } else {
@@ -952,7 +960,7 @@ public:
 private:
     static constexpr std::size_t kMinSlots = 1u << 10;  // 32 KiB at 32-byte slots
 
-    unsigned char* slot(std::size_t idx) const { return buf_.p + (idx << slot_shift_); }
+    unsigned char* slot(std::size_t idx) const { return base_ + (idx << slot_shift_); }
 
     unsigned char* free_slot(std::uint64_t h) {
         std::size_t idx = h & mask_;
@@ -962,6 +970,7 @@ private:
 
     void alloc(std::size_t n) {
         buf_.allocate(n << slot_shift_, true);  // zero-filled: every slot free
+        base_ = buf_.p;
         nslots_ = n;
         mask_ = n - 1;
         count_ = 0;
@@ -1016,6 +1025,8 @@ private:
     std::size_t count_ = 0;
     std::size_t max_slots_ = kMinSlots;
     SlotBuf buf_;
+    unsigned char* base_ = nullptr;             // the slots: buf_'s, or first_ before open()
+    alignas(64) unsigned char first_[64] = {};  // the last line solved, never found again
     std::vector<std::uint8_t> arena_;
 };
 
@@ -4446,9 +4457,11 @@ void solve(const std::vector<std::vector<int>>& rows,
     state.count_mode = count_mode;
     state.use_state_cache = count_mode && !g_no_state_cache && std::max(H, W) <= kMaxFastCells;
     // Nine in ten puzzles need no more than propagation, and take 5% fewer cycles
-    // from start to end of the process without this. Not shipped: the heap's first
-    // pages faulted in at once (level), and the program's code (+2%).
+    // from start to end of the process without this, and 16% without the line
+    // table. Not shipped: the heap's first pages faulted in at once (level), and
+    // the program's code (+2%).
     state.begin_search = [&] {
+        if (g_fast_mode) g_fast_cache.open();
         trail.row_unknown.assign(static_cast<std::size_t>(H), W);
         trail.col_unknown.assign(static_cast<std::size_t>(W), H);
         trail.counted = 0;
@@ -4604,6 +4617,7 @@ double estimate_solutions(const std::vector<std::vector<int>>& rows,
         catch (...) {}
     }
     reset_line_cache(static_cast<int>(rows.size()), static_cast<int>(cols.size()), budget, false);
+    if (g_fast_mode) g_fast_cache.open();
 
     const int H = static_cast<int>(rows.size());
     const int W = static_cast<int>(cols.size());
