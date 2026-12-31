@@ -32,3 +32,23 @@ def test_progress_is_half_when_the_first_branch_is_done():
 def test_help_prints_the_usage():
     run = subprocess.run([sys.executable, "solver.py", "--help"], cwd=ROOT, capture_output=True, text=True, check=False)
     assert run.stdout.startswith("Usage:"), run.stderr
+
+
+@pytest.fixture(name="two_ways")
+def fixture_two_ways(tmp_path):
+    """A 2x2 puzzle with two solutions."""
+    puzzle = tmp_path / "puzzle"
+    puzzle.write_text("1\n1\n---\n1\n1\n")
+    return str(puzzle)
+
+
+@pytest.mark.parametrize("options, found", [([], 2), (["--max", "1"], 1), (["--print"], 2)])
+def test_options_may_stand_before_the_file(two_ways, options, found):
+    run = subprocess.run([sys.executable, "solver.py", *options, two_ways], cwd=ROOT, capture_output=True, text=True, check=True)
+    assert f"Found {found} solution(s)" in run.stdout
+    assert ("#.\n.#" in run.stdout and ".#\n#." in run.stdout) == ("--print" in options)
+
+
+def test_benchmark_solves_as_often_as_asked(two_ways):
+    run = subprocess.run([sys.executable, "solver.py", two_ways, "--benchmark", "--runs", "3"], cwd=ROOT, capture_output=True, text=True, check=True)
+    assert "Run 3:" in run.stdout and "Run 4:" not in run.stdout and "Solutions: 2\n" in run.stdout
