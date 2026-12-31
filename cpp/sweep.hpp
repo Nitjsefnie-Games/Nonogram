@@ -185,8 +185,12 @@ public:
     // best of its time, is skipped: line propagation is monotone, so that
     // value is consistent and fills no more, and any fill below best stands
     // in for it. (next_row, next_col) is the cell probed after this one.
-    struct Fills { int full, empty; };
+    // agree: both values settle some other cell alike, see settle_agreed().
+    struct Fills { int full, empty; bool agree = false; };
     virtual Fills probe(int row, int col, int next_row, int next_col, int best) = 0;
+    // Settles on the picture the cells that both values of the last probe
+    // settled alike: whichever is right, they are.
+    virtual void settle_agreed(Picture& pic, Trail& trail) const = 0;
 };
 
 template <int KW>
@@ -385,10 +389,36 @@ public:
             if (x.open && !go_on(x)) f.full = end_probe(x, best);
             if (y.open && !go_on(y)) f.empty = end_probe(y, best);
         }
+        if (f.full > known_ + 1 && f.empty > known_ + 1 && (noted & 3) == 0) {
+            std::uint64_t any = 0;
+            for (int w = 0; w < KW; ++w)
+                for (int i = 0; i < span(0); ++i) any |= agreed(w, i);
+            f.agree = any != 0;
+        }
         return f;
     }
 
+    void settle_agreed(Picture& pic, Trail& trail) const override {
+        for (int w = 0; w < KW; ++w) {
+            for (int i = 0; i < n_[0]; ++i) {
+                for (std::uint64_t m = agreed(w, i); m != 0; m &= m - 1) {
+                    const int b = __builtin_ctzll(m), col = 32 * w + (b >> 1);
+                    pic.set_known(i, col, (probes_[0].board.k[0][w][i] >> (b - 1)) & 1 ? FULL : EMPTY);
+                    trail.changed_cell_indices.push_back(trail_pack(i, col));
+                    stamp_cell(i, col);
+                    pic.mark_row_dirty(i);
+                    pic.mark_col_dirty(col);
+                }
+            }
+        }
+    }
+
 private:
+    // The unknown cells of row i, word w, that both probes settled alike.
+    std::uint64_t agreed(int w, int i) const {
+        const std::uint64_t a = probes_[0].board.k[0][w][i], b = probes_[1].board.k[0][w][i];
+        return a & b & ~board_.k[0][w][i] & ~((a ^ b) << 1) & kUnknownBits;
+    }
     // --- Probes ---
     // A board as cell masks: per side and key word, one word per line with two
     // bits per cell, 0 unknown, 2 EMPTY, 3 FULL (a key xor the key of the
