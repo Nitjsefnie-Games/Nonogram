@@ -52,7 +52,9 @@ struct BlockSpec {
     static constexpr int kMaxBlocks = 64;
     static constexpr int words(int n) { return n <= 62 ? 1 : 2; }
     // The lengths, then zeros: a load of eight from any block on stays inside.
-    const std::uint64_t* len = nullptr;
+    // In bytes, and apart with those of the other clues: a page of memory less
+    // to fault in for every thirty lines.
+    const unsigned char* len = nullptr;
     int blocks = 0;
     int longest = 1;
     // solve() takes the clue: not one that fits no such line, nor one with
@@ -60,12 +62,11 @@ struct BlockSpec {
     // block a shift of one word cannot pass.
     bool usable = false;
 
-    struct alignas(64) Eight { std::uint64_t v[8]; };
-    // The zeroed room that a clue's lengths take.
-    static std::size_t room(const std::vector<int>& clue) { return clue.size() / 8 + 2; }
+    // The zeroed room that a clue takes for len and before_.
+    static std::size_t room(const std::vector<int>& clue) { return 2 * clue.size() + 9; }
 
     BlockSpec() = default;
-    BlockSpec(const std::vector<int>& clue, Eight* lengths) {
+    BlockSpec(const std::vector<int>& clue, unsigned char* room) : len(room), before_(room + clue.size() + 8) {
         if (clue.size() == 1 && clue[0] == 0) usable = true;
         if (usable || clue.size() >= kMaxBlocks) return;
         int at = 0;
@@ -73,10 +74,9 @@ struct BlockSpec {
             if (c <= 0 || c > 62 || at + c > kMaxCells) return;
             longest = std::max(longest, c);
             packed_ |= ((Bits{1} << c) - 1) << at;
-            before_[++blocks] = static_cast<unsigned char>(at += c + 1);
+            room[blocks] = static_cast<unsigned char>(c);
+            room[clue.size() + 8 + static_cast<std::size_t>(++blocks)] = static_cast<unsigned char>(at += c + 1);
         }
-        std::copy(clue.begin(), clue.end(), lengths->v);
-        len = lengths->v;
         usable = true;
     }
     bool takes(int n) const { return usable && n <= kMaxCells; }
@@ -113,7 +113,7 @@ private:
     };
     // What language() takes, of a line cut to W words.
     template <int W>
-    struct Choices { const std::uint64_t* len; int blocks; Cells<W> open, full; Column<W> starts; };
+    struct Choices { const unsigned char* len; int blocks; Cells<W> open, full; Column<W> starts; };
 
 public:
     // A solved line's language(), to be worked out if it is wanted.
@@ -182,8 +182,8 @@ public:
     }
 
 private:
-    Bits packed_ = 0;                             // the blocks as runs from cell 0 on, one blank apart
-    unsigned char before_[kMaxBlocks + 1] = {};  // the cells of packed_ before each block
+    Bits packed_ = 0;                         // the blocks as runs from cell 0 on, one blank apart
+    const unsigned char* before_ = nullptr;  // the cells of packed_ before each block
 
     template <int W>
     static int runs(const Cells<W>& x) { return x.minus(shl(x, 1)).count(); }
@@ -200,7 +200,7 @@ private:
 
     // solve() for the k blocks of `len`, the whole clue of a line of n cells.
     template <bool LANGUAGE, int W>
-    bool place(int n, const std::uint64_t* len, int k, const Cells<W>& unknown, const Cells<W>& known_full, Left<W>& left, Later* later) const {
+    bool place(int n, const unsigned char* len, int k, const Cells<W>& unknown, const Cells<W>& known_full, Left<W>& left, Later* later) const {
         const Cells<W> may_full = unknown | known_full, may_empty = Cells<W>::below(n).minus(known_full);
         // Boundary p lies before cell p; a blank is added at both ends.
         // up[j]: the boundaries that the first j blocks, each with the blank
@@ -282,7 +282,7 @@ private:
     // cells.
     template <int W>
     static __m128i language(const Choices<W>& c) {
-        const std::uint64_t* const len = c.len;
+        const unsigned char* const len = c.len;
         const int blocks = c.blocks;
         const Cells<W> open = c.open;
         Cells<W> full = c.full;
@@ -323,6 +323,13 @@ private:
     template <int W>
     static Wide<W> all(const Cells<W>& c) { Wide<W> v; for (int w = 0; w < W; ++w) v.w[w] = all(c.w[w]); return v; }
     static Lanes load(const std::uint64_t* p) { Lanes v; __builtin_memcpy(&v, p, 64); return v; }
+    static Lanes load(const unsigned char* p) {
+#ifdef __AVX512F__
+        return reinterpret_cast<Lanes>(_mm512_cvtepu8_epi64(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p))));  // g++ converts word by word
+#else
+        return Lanes{p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]};
+#endif
+    }
     static Lanes least(Lanes a, Lanes b) { return a < b ? a : b; }
     template <int W>
     static Wide<W> both(Wide<W> a, const Wide<W>& b) { for (int w = 0; w < W; ++w) a.w[w] &= b.w[w]; return a; }

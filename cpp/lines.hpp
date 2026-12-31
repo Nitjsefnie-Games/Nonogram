@@ -54,8 +54,8 @@ struct LineSpec {
     std::unique_ptr<LineAutomaton> automaton;  // unless every line of the clue is one for `blocks`
 };
 
-// longest: the cells of the longest line with this clue. lengths: its BlockSpec::room(), which outlives the spec.
-LineSpec make_line_spec(const std::vector<int>& clue, int longest, BlockSpec::Eight* lengths);
+// longest: the cells of the longest line with this clue. room: BlockSpec::room() bytes for it, which outlive the spec.
+LineSpec make_line_spec(const std::vector<int>& clue, int longest, unsigned char* room);
 
 // A line's last sweeps, so its next solve resumes them past the cells that
 // did not change (see solve_line_batch_1w): fwd is valid for positions

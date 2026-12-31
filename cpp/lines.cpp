@@ -129,9 +129,9 @@ LineAutomaton::LineAutomaton(const std::vector<int>& clue) {
     }
 }
 
-LineSpec make_line_spec(const std::vector<int>& clue, int longest, BlockSpec::Eight* lengths) {
+LineSpec make_line_spec(const std::vector<int>& clue, int longest, unsigned char* room) {
     LineSpec spec;
-    spec.blocks = BlockSpec(clue, lengths);
+    spec.blocks = BlockSpec(clue, room);
     if (!spec.blocks.takes(longest)) spec.automaton = std::make_unique<LineAutomaton>(clue);
     return spec;
 }
