@@ -29,9 +29,11 @@ def test_progress_is_half_when_the_first_branch_is_done():
     assert seen == [0.0, 50.0]
 
 
-def test_help_prints_the_usage():
-    run = subprocess.run([sys.executable, "solver.py", "--help"], cwd=ROOT, capture_output=True, text=True, check=False)
-    assert run.stdout.startswith("Usage:"), run.stderr
+@pytest.mark.parametrize("option", ["--help", "-h"])
+@pytest.mark.parametrize("solver", [[sys.executable, "solver.py"], ["cpp/solver"]], ids=["python", "cpp"])
+def test_help_prints_the_usage(solver, option):
+    run = subprocess.run([*solver, option], cwd=ROOT, capture_output=True, text=True, check=False)
+    assert run.returncode == 0 and run.stdout.startswith("Usage:"), run.stderr
 
 
 @pytest.fixture(name="two_ways")
