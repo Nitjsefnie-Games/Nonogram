@@ -99,10 +99,20 @@ private:
         return &slots_[i];
     }
     void alloc(std::size_t n) {
-        slots_.assign(n, true);
+        slots_.assign(n, true, max_slots_);
         mask_ = n - 1;
     }
     void grow() {
+        const std::size_t before = slots_.size();
+        if (slots_.extend(2 * before)) {
+            mask_ = 2 * before - 1;
+            for (std::size_t i = 0; i < before; i += 2) {
+                const Line line[2] = {slots_[i], slots_[i + 1]};
+                slots_[i] = slots_[i + 1] = Line{};
+                for (const Line& e : line) if (!none(e.key)) *make_room(e.key) = e;
+            }
+            return;
+        }
         HugeArray<Line> old;
         old.swap(slots_);
         alloc(old.size() == kMinSlots ? kMinSlots * 8 : old.size() * 2);
@@ -160,18 +170,25 @@ private:
         return e;
     }
     void alloc(std::size_t n) {
-        pairs_.assign(n, true);
+        pairs_.assign(n, true, max_pairs_);
         mask_ = n - 1;
     }
     void grow() {
+        const std::size_t before = pairs_.size();
+        if (pairs_.extend(2 * before)) {
+            mask_ = 2 * before - 1;
+            for (std::size_t i = 0; i < before; ++i) put(std::exchange(pairs_[i], Pair{}));
+            return;
+        }
         HugeArray<Pair> old;
         old.swap(pairs_);
         alloc(old.size() == kMinPairs ? kMinPairs * 8 : old.size() * 2);
-        for (const Pair& p : old) {
-            const bool many = p.e[0].state() & SweepLine::kMany;
-            if (!many && !none(p.e[1].a)) place(p.e[1], nullptr);
-            if (!none(p.e[0].a)) place(p.e[0], many ? &p.e[1] : nullptr);
-        }
+        for (const Pair& p : old) put(p);
+    }
+    void put(const Pair& p) {
+        const bool many = p.e[0].state() & SweepLine::kMany;
+        if (!many && !none(p.e[1].a)) place(p.e[1], nullptr);
+        if (!none(p.e[0].a)) place(p.e[0], many ? &p.e[1] : nullptr);
     }
     HugeArray<Pair> pairs_;
     std::size_t mask_ = 0, count_ = 0, max_pairs_ = 0;

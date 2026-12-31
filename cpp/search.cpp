@@ -220,20 +220,21 @@ bool huge_unasked() {
 // touched at random got 4 KB pages and 4.6x the kernel time).
 struct SlotBuf {
     unsigned char* p = nullptr;
-    std::size_t bytes = 0;
+    std::size_t bytes = 0, held = 0;  // held: the address space from p on that is its own
     SlotBuf() = default;
     SlotBuf(const SlotBuf&) = delete;
     SlotBuf& operator=(const SlotBuf&) = delete;
     ~SlotBuf() { release(); }
     void release() {
         if (p != nullptr) {
-            munmap(p, bytes);
+            munmap(p, held);
         }
         p = nullptr;
-        bytes = 0;
+        bytes = held = 0;
     }
-    // `whole`: all of a small buffer is going to be used.
-    void allocate(std::size_t n, bool whole = false) {
+    // `whole`: all of a small buffer is going to be used. most: what a large
+    // one is to have room for.
+    void allocate(std::size_t n, bool whole = false, std::size_t most = 0) {
         release();
         if (n < kHugePage) {
             // A 2 MB alignment on a small table faults in a whole zeroed
@@ -243,11 +244,11 @@ struct SlotBuf {
             void* mem = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | (whole ? MAP_POPULATE : 0), -1, 0);
             if (mem == MAP_FAILED) throw std::bad_alloc();
             p = static_cast<unsigned char*>(mem);
-            bytes = n;
+            bytes = held = n;
             return;
         }
-        const std::size_t len = (n + kHugePage - 1) / kHugePage * kHugePage;
-        void* raw = mmap(nullptr, len + kHugePage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        const std::size_t len = (std::max(n, most) + kHugePage - 1) / kHugePage * kHugePage;
+        void* raw = mmap(nullptr, len + kHugePage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (raw == MAP_FAILED) throw std::bad_alloc();
         const std::uintptr_t lo = reinterpret_cast<std::uintptr_t>(raw);
         const std::uintptr_t start = (lo + kHugePage - 1) / kHugePage * kHugePage;
@@ -255,11 +256,19 @@ struct SlotBuf {
         const std::uintptr_t end = start + len;
         if (end < lo + len + kHugePage) munmap(reinterpret_cast<void*>(end), lo + len + kHugePage - end);
         p = reinterpret_cast<unsigned char*>(start);
-        bytes = len;
+        held = len;
         if (!huge_unasked()) madvise(p, len, MADV_HUGEPAGE);  // advisory; failure is harmless
-        madvise(p, len, MADV_POPULATE_WRITE);  // prefault; on failure pages fault in on first touch
+        extend(n);
     }
-    void swap(SlotBuf& o) { std::swap(p, o.p); std::swap(bytes, o.bytes); }
+    // Adds zeroed memory in place, up to n bytes. False where there is no room.
+    bool extend(std::size_t n) {
+        const std::size_t len = (n + kHugePage - 1) / kHugePage * kHugePage;
+        if (len > held) return false;
+        madvise(p + bytes, len - bytes, MADV_POPULATE_WRITE);  // prefault; on failure pages fault in on first touch
+        bytes = len;
+        return true;
+    }
+    void swap(SlotBuf& o) { std::swap(p, o.p); std::swap(bytes, o.bytes); std::swap(held, o.held); }
 };
 
 // NONOGRAM_DEBUG_CACHE_STATS=1: count line-cache lookups / misses and histogram
@@ -1271,10 +1280,17 @@ public:
     HugeArray(const HugeArray&) = delete;
     HugeArray& operator=(const HugeArray&) = delete;
     // Zero-filled by SlotBuf (fresh prefaulted huge pages, no memset pass).
-    void assign(std::size_t n, bool whole = false) {
-        buf_.allocate(n * sizeof(T), whole);
+    void assign(std::size_t n, bool whole = false, std::size_t most = 0) {
+        buf_.allocate(n * sizeof(T), whole, most * sizeof(T));
         data_ = reinterpret_cast<T*>(buf_.p);
         n_ = n;
+    }
+    // To n elements in place, as SlotBuf::extend(). A table that grows so takes
+    // half the memory from the kernel: kernel cycles -8 to -31% on five puzzles.
+    bool extend(std::size_t n) {
+        if (!buf_.extend(n * sizeof(T))) return false;
+        n_ = n;
+        return true;
     }
     void swap(HugeArray& o) noexcept { buf_.swap(o.buf_); std::swap(data_, o.data_); std::swap(n_, o.n_); }
     T& operator[](std::size_t i) { return data_[i]; }
@@ -1424,6 +1440,10 @@ private:
     // since every growth re-places every entry (two window scans each) and
     // the re-placing was 2/3 of StateTable::insert on easy_medium/108.
     // Capped by the budget-derived max_slots_, which is a power of two.
+    // Not shipped: 2x from 8 MB on (hard/3867 and easy_large/7382 +5% cycles, two
+    // others level); growing in place, as an entry in its second line must go
+    // back to its first (medium/38332 and hard/3867 +0.7 and +0.9%
+    // instructions, cycles level).
     void grow() {
         HugeArray<Slot> old;
         old.swap(slots_);
