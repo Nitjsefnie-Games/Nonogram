@@ -2117,9 +2117,11 @@ inline __m128i unshared(__m128i seed, __m128i share) {
 constexpr int kKeyMemoBits = 10;
 struct FreeDeleter { void operator()(std::uint64_t* p) const { std::free(p); } };
 HugeArray<std::uint64_t> g_key_memo;
+bool g_key_memo_ready = false;  // since the search began
 std::uint64_t g_stat_key_memo_misses = 0;
 inline void reset_key_memo(int kw) {
-    g_key_memo.assign(static_cast<std::size_t>(kw + 3) << kKeyMemoBits);
+    g_key_memo.assign(static_cast<std::size_t>(kw + 3) << kKeyMemoBits, true);
+    g_key_memo_ready = true;
 }
 
 template <int KW>
@@ -3340,7 +3342,11 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
     // one binary. Node counts make the eviction order, and so the tree,
     // the same on every run.
     const std::uint64_t nodes_at_entry = state.branch_nodes;
-    if (cache_this_node) {
+    // No node comes to the root's state again. Nine in ten of the puzzles that
+    // propagation leaves open are solved there, by probes, and need no key at all.
+    const bool at_root = cache_this_node && state.branch_depth == 0 && region == nullptr;
+    const auto take_key = [&] {
+        if (!g_key_memo_ready) reset_key_memo(kw);
         // The key combines one 128-bit hash per line with unknowns (a sum,
         // so the order of lines does not matter). Each line's contribution (its hash, or zero once it has
         // no unknowns) and their whole-grid combination are kept in
@@ -3394,16 +3400,17 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
         // there and -3.3% on hard/30532, but cycles +1.4% and +1.2% by
         // paired rounds; the scan is what hides the table's latency.
         state.state_cache.prefetch(state_key);
-    }
+    };
+    if (cache_this_node && !at_root) take_key();
     // What a child's subtree records above this mark is undone after the
     // child's cells are reverted (see SolveState::key_undo). With the node's
     // lines all up to date here, the revert leaves nothing dirty; a node
     // gated off the cache leaves its dirty lines dirty, and a restored
     // value is then flagged again since it may predate them.
-    const std::size_t key_mark = state.key_undo.size();
-    const bool keys_clean = cache_this_node;
-    const StateTable::Key gk_at_mark = state.grid_key;
-    const StateTable::Key rgk_at_mark = state.region_key;
+    std::size_t key_mark = state.key_undo.size();
+    bool keys_clean = cache_this_node;
+    StateTable::Key gk_at_mark = state.grid_key;
+    StateTable::Key rgk_at_mark = state.region_key;
     auto restore_keys = [&]() {
         StateTable::Key* rh = state.row_hash.data();
         StateTable::Key* ch = state.col_hash.data();
@@ -3633,6 +3640,15 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
                 std::fprintf(stderr, " %d", cells);
             }
             std::fprintf(stderr, "\n");
+        }
+        if (at_root) {
+            // Its regions take their keys from its lines.
+            if (roots > 1) take_key();
+            keys_clean = roots > 1;
+            cache_this_node = false;
+            key_mark = state.key_undo.size();
+            gk_at_mark = state.grid_key;
+            rgk_at_mark = state.region_key;
         }
         if (cache_this_node) {
             ++state.state_lookups;
@@ -4490,7 +4506,7 @@ void solve(const std::vector<std::vector<int>>& rows,
             else state.state_cache.init(state_budget);
             state.row_seed.resize(static_cast<std::size_t>(H));
             state.col_seed.resize(static_cast<std::size_t>(W));
-            reset_key_memo(pic.key_words);
+            g_key_memo_ready = false;
             for (int r = 0; r < H; ++r) state.row_seed[static_cast<std::size_t>(r)] = line_seed(static_cast<std::uint64_t>(r) | (1ULL << 40));
             for (int c = 0; c < W; ++c) state.col_seed[static_cast<std::size_t>(c)] = line_seed(static_cast<std::uint64_t>(c) | (1ULL << 41));
             state.grid_key = StateTable::Key{0, 0};
