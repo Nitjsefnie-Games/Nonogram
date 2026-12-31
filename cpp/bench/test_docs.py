@@ -13,9 +13,18 @@ COMMANDS = [line for name in ("README.md", "CONTRIBUTING.md")
 
 
 def test_the_puzzles_the_documentation_solves_exist():
-    named = {word for line in COMMANDS if line.startswith("python solver.py")
+    named = {word for line in COMMANDS if line.startswith(("python solver.py", "cpp/solver"))
              for word in shlex.split(line, comments=True) if word.startswith("nonograms/")}
     assert named and [puzzle for puzzle in sorted(named) if not (ROOT / puzzle).is_file()] == []
+
+
+def test_the_example_puzzle_of_the_readme_has_the_solution_shown_below_it(tmp_path):
+    blocks = re.findall(r"```\n(.*?)```", (ROOT / "README.md").read_text(), re.DOTALL)
+    example = next(i for i, block in enumerate(blocks) if "\n---\n" in block)
+    puzzle = tmp_path / "puzzle"
+    puzzle.write_text(blocks[example])
+    run = subprocess.run([sys.executable, "solver.py", str(puzzle), "--print"], cwd=ROOT, capture_output=True, text=True, check=False)
+    assert "Found 1 solution(s)" in run.stdout and f"===\n{blocks[example + 1]}" in run.stdout, run.stdout + run.stderr
 
 
 def test_the_documented_sum_of_times_runs():

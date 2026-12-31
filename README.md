@@ -1,13 +1,32 @@
 # Nonogram
 
-A black-and-white nonogram (a.k.a. picross / griddler) solver written in Python,
-plus a harvester that pulls puzzles from [webpbn.com](https://webpbn.com) and
-categorizes them by difficulty and the strategy needed to solve them.
+Two solvers of black-and-white nonograms (a.k.a. picross / griddlers), one in
+Python and a faster one in C++, plus a harvester that pulls puzzles from
+[webpbn.com](https://webpbn.com) and categorizes them by difficulty and the
+strategy needed to solve them.
 
-The solver hot path is JIT-compiled with [numba](https://numba.pydata.org/) and
-runs forward/backward DP over each line; it falls back to two-valued probing
-(contradiction search) and finally to depth-first backtracking when local
-constraint propagation stalls.
+```
+$ cpp/solver nonograms/trivial/1 --print
+Puzzle size: 10 rows x 5 cols
+Solving...
+
+=== Solution 1 found (29,440/s, elapsed 0.0s) ===
+.##..
+.##.#
+..#.#
+.###.
+#.#..
+#.#..
+..##.
+.#.#.
+.#.##
+##...
+```
+
+Both run forward/backward DP over each line, fall back to two-valued probing
+(contradiction search) when local constraint propagation stalls, and finally to
+depth-first backtracking. The Python solver's hot path is JIT-compiled with
+[numba](https://numba.pydata.org/).
 
 ## Layout
 
@@ -19,6 +38,7 @@ constraint propagation stalls.
 ├── puzzle_io.py          # puzzle-file parser + clue validation
 ├── webpbn.py             # webpbn.com fetcher (library + CLI)
 ├── solver.py             # CLI: solve a single puzzle file
+├── cpp/                  # the C++ solver, its tests and its benchmarks
 ├── categorize.py         # CLI: harvest webpbn → solve → categorize
 ├── webpbn_progress.txt   # ID of the last puzzle `categorize.py` found
 └── nonograms/            # categorized puzzle corpus
@@ -52,41 +72,71 @@ Each puzzle file is plain text:
 ```
 # <optional comment, e.g. solve time in seconds>
 2
-2 1
 1 1
 3
----
-1 1
-2 2
-1 1
 2
+---
+2
+1 1
+1 2
+1 1
 ```
 
 Row clues come first, then `---`, then column clues. Empty lines = empty
-clue (`0`). Lines starting with `#` are ignored.
+clue (`0`). Lines starting with `#` are ignored. This one's solution:
+
+```
+.##.
+#..#
+###.
+..##
+```
 
 ## Install
 
-Requires Python 3.14+ and:
+A clone takes about 70 MiB, most of it the puzzles.
+
+The C++ solver needs `make` and g++, and nothing at run time. It is linked
+statically: Fedora has the static libraries in packages of their own
+(`dnf install gcc-c++ make glibc-static libstdc++-static`).
 
 ```
+make -C cpp
+```
+
+The Python solver and the harvester require Python 3.14+ and about 280 MiB of
+packages, here in a virtual environment:
+
+```
+python3 -m venv .venv
+. .venv/bin/activate
 pip install -r requirements.txt
 ```
 
 ## Solve a single puzzle
 
+Without `--print` a solver says only how many solutions there are.
+
 ```
-python solver.py nonograms/trivial/1
-python solver.py path/to/puzzle --print          # stream progress + grids
+cpp/solver nonograms/trivial/1 --print
+cpp/solver path/to/puzzle                        # count all solutions
+cpp/solver path/to/puzzle --max 1 --print        # stop after the first solution
+cpp/solver path/to/puzzle --threads 4            # count a long puzzle on four threads
+cpp/solver --help                                # every option
+```
+
+```
+python solver.py nonograms/trivial/1 --print     # stream progress + grids
+python solver.py path/to/puzzle                  # count all solutions
 python solver.py path/to/puzzle --max 1          # stop after the first solution
 python solver.py path/to/puzzle --benchmark      # time five full solves
 python solver.py path/to/puzzle --benchmark --runs 10
 ```
 
-By default the solver enumerates **all** solutions (so the time printed for
-puzzles with many solutions includes the full enumeration). Pass `--max N` to
-stop after the Nth one. Use `--print` to watch the grid fill in; `.` = empty,
-`#` = filled, `?` = unknown.
+By default both count **all** solutions, and the time printed is that of the
+whole count; `--max N` stops after the Nth solution. In a grid `.` is
+empty and `#` filled; the Python solver's `--print` also shows it filling in, with
+`?` for unknown.
 
 ## Fetch from webpbn
 
@@ -141,7 +191,7 @@ Set by which technique the solver actually had to reach for:
 - `contra` — needed contradiction probing (try a value, propagate, reject if it kills the puzzle).
 - `backtrack` — needed full DFS backtracking with copy-on-branch.
 
-## Solver internals
+## Python solver internals
 
 - `lines.solve_line_batch` (numba) — forward DP from `(0, start_state)` and
   backward DP from the two accepting end states gives, for each cell, whether
@@ -164,7 +214,7 @@ Set by which technique the solver actually had to reach for:
 
 ## Notes
 
-- First run pays a numba compilation cost; subsequent runs hit the on-disk
+- The Python solver's first run pays a numba compilation cost; subsequent runs hit the on-disk
   cache (`__pycache__/`).
 - `search.py` calls `setrecursionlimit(100000)` at import time; deep backtrack
   chains rely on it.
