@@ -162,7 +162,8 @@ the C++ solver should come with these numbers, measured this way:
 cd cpp
 bench/shield.sh                      # reserve one core (undo: bench/unshield.sh)
 make                                 # development build: plain -O3, what a change is counted on
-make pgo                             # the binary that ships (see below on PGO)
+make pgo-clang                       # the binary that ships (see below on PGO)
+make pgo                             # the same with g++, for want of clang
 python3 bench/harness.py gate        # solution count + strategy vs golden
 python3 bench/harness.py gate-anytime   # same puzzles with --anytime (count only)
                                      # add --unshielded to either gate where
@@ -172,20 +173,15 @@ bench/run.sh ./solver ../nonograms/partially_solved/pikachu --anytime --max 3000
 ```
 
 The last line is the headline anytime benchmark (time to 300k solutions
-on a puzzle that never finishes). `make pgo` builds the profile-guided
-binary that ships: it trains on the puzzles that carry the corpus wall
-(hard/3867 and hard/30532 at node caps, easy_large/7382,
-easy_medium/12130, three small ones), with the state cache's yield gate
-inert so the profile is the same on every build. Measured against the
-plain build of the same source (b64f6aebe, interleaved rounds on the
-shielded core, cycles medians of 3): hard/30532 at 150k nodes -13%,
-easy_large/7382 -4.6%, easy_medium/12130 -2%, hard/3867 at 150k and
-1.5M nodes within noise (-0.5%), the anytime benchmark unchanged
-(5.18 s both); instructions -5.1% / -8.9% / -6.6% / -2.8% on 3867 /
-30532 / 7382 / 12130. An earlier training set (2026-09-18: easy_medium/108
-and a --max run of it, pikachu --anytime, partially_solved/3867) measured
-slower than the plain build on count mode, whichever variant was tried;
-what changed is the training set and the code since. Count a change on
+on a puzzle that never finishes). `make pgo-clang` builds the
+profile-guided binary that ships, with clang and `llvm-profdata`; `make
+pgo` does the same with g++. Both train on `bench/train.sh`: the puzzles
+that carry the corpus wall, mostly at node caps, and a board wider than 96
+cells, with the state cache's yield gate inert so the profile is the same
+on every build. Against the plain build, instructions on the six puzzles
+with the most cycles: -7% (hard/3867) to -14% (easy_large/27174) with
+clang, -3% to -9% with g++; clang's takes 2 to 10% fewer cycles than g++'s.
+Count a change on
 the plain build (instructions repeat to 7 digits there, and PGO's
 inlining decisions move with the profile); ship and rebench the PGO one,
 re-checking `bench/harness.py gate` on it. A change to per-node work is
