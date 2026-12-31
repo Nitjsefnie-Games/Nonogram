@@ -314,6 +314,9 @@ public:
     // What sweeps alone use, made for the first: most puzzles that need probes need no more.
     __attribute__((noinline)) void init_sweeps() {
         table_.init(budget_);
+        ::new (static_cast<void*>(&order_)) Order;
+        ::new (static_cast<void*>(settle_)) Settle[2];
+        ::new (static_cast<void*>(root_cells_)) LineCells<LW>[2][kMaxFastCells];
         all_ends_ = std::make_unique<Ends[]>(4 * kMaxFastCells);
         unasked_.reset(new Unasked[kUnaskedKept]);  // not zeroed: some pages
         for (int s = 0; s < 2; ++s) {
@@ -1988,25 +1991,19 @@ private:
     struct End { int row, col; std::int8_t likely; };  // likely: the value that lived last
     std::unique_ptr<Ends[]> all_ends_;  // by direction and line
     Ends* ends_ = nullptr;              // of the direction under way
-    int orders_[4][kMaxFastCells];     // the board's lines by direction, as a sweep takes them
-    Order order_;                      // of the direction under way
     bool tuned_ = false;                // whether that is not the lines as they lie
     std::uint64_t asked_ = 0;          // the lines looked up in settles
     End last_end_{-1, -1, FULL};  // by the board's lines
     int credit_ = 0;
     unsigned untested_ = 0;
 
-    alignas(64) std::uint64_t open_[64];  // the lines component() has gone over, by their open cells (AVX-512 alone)
-    __m128i place_[2][kMaxFastCells];     // a line's part in shape_key(), by its place
     int shape_step_ = 1;                  // see shape_asked()
     double shape_lines_ = 0, shape_saved_ = 0;
 
-    Settle settle_[2];
     // The last lines solved, for their languages.
     static constexpr std::uint64_t kUnaskedKept = 8;
     struct Unasked { std::uint64_t closed[KW]; BlockSpec::Later later; };
     std::unique_ptr<Unasked[]> unasked_;
-    __m128i unasked_key_[kUnaskedKept] = {};
     std::uint64_t last_unasked_ = kUnaskedKept;
     static __m128i unasked() { return _mm_set_epi32(0, 0, 1, 0); }
     static bool same(__m128i a, __m128i b) { const __m128i d = _mm_xor_si128(a, b); return _mm_testz_si128(d, d); }
@@ -2017,15 +2014,11 @@ private:
     std::vector<Mark> marks_;  // the states passed on the path that the table gets once counted
     const std::vector<const LineSpec*>* specs_[2];
     int n_[2], base_[2] = {}, span_[2] = {};  // the region's numbers begin at line base_ of the board, its lines are below span_
-    __m128i tag_[2][kMaxFastCells], seed_[2][kMaxFastCells];
-    alignas(64) __m128i cell_[kMaxFastCells][2];  // by position and value
-    Line here_[MOVED ? 2 : 1][64 * W][2];         // what a cell settled so xors onto its line, from the region's first on
-    __m128i seed_here_[2][MOVED ? 64 * W : 1];
+    __m128i tag_[2][kMaxFastCells];
     std::uint64_t twice_[2] = {};                 // 2 * base_ in each byte of SweepLine::cells()
     int along_ = 0;  // along_: the sweep goes along rows (0) or columns (1)
     // The root, by the board's lines, to be laid out for a direction.
-    LineCells<LW> root_cells_[2][kMaxFastCells];
-    __m128i root_hash_[2][kMaxFastCells], root_con_[2][kMaxFastCells], root_key_;
+    __m128i root_key_;
     std::size_t frames_ = 0;
     std::size_t off_[4] = {}, frame_bytes_ = 0, most_bytes_ = 0, mem_bytes_ = 0;  // most_bytes_: the largest frame's
     std::unique_ptr<unsigned char, void (*)(void*)> mem_{nullptr, std::free};
@@ -2059,4 +2052,19 @@ private:
     std::vector<Fixpoint> fixpoints_;     // by fixpoint()
     std::unique_ptr<std::uint64_t[], FreeDeleter> kept_;  // their boards, fixpoint_words_ each
     std::size_t fixpoint_words_ = 0;
+
+    // What sweeps alone use of a size, behind the rest: puzzles that never sweep
+    // take no pages for it. In a union, what init_sweeps() makes.
+    int orders_[4][kMaxFastCells];     // the board's lines by direction, as a sweep takes them
+    union { Order order_; };                      // of the direction under way
+    alignas(64) std::uint64_t open_[64];  // the lines component() has gone over, by their open cells (AVX-512 alone)
+    __m128i place_[2][kMaxFastCells];     // a line's part in shape_key(), by its place
+    union { Settle settle_[2]; };
+    __m128i unasked_key_[kUnaskedKept] = {};
+    alignas(64) __m128i cell_[kMaxFastCells][2];  // by position and value
+    Line here_[MOVED ? 2 : 1][64 * W][2];         // what a cell settled so xors onto its line, from the region's first on
+    __m128i seed_here_[2][MOVED ? 64 * W : 1];
+    union { LineCells<LW> root_cells_[2][kMaxFastCells]; };
+    __m128i seed_[2][kMaxFastCells];
+    __m128i root_hash_[2][kMaxFastCells], root_con_[2][kMaxFastCells];
 };
