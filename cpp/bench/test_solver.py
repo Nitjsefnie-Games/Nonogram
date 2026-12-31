@@ -87,6 +87,15 @@ def test_probe_order(tmp_path):
     assert passes(binary)
 
 
+def test_start_order():
+    """The functions a run comes to, by first use, and none that it does not."""
+    run = subprocess.run([sys.executable, "cpp/bench/start_order.py", "cpp/solver", "nonograms/trivial/1", "nonograms/easy_large/36917"],
+                         cwd=ROOT, capture_output=True, text=True, check=True)
+    order = run.stdout.split()
+    assert order.index("_start") < order.index("main") < order.index("exit")
+    assert "abort" not in order
+
+
 def test_env_knobs():
     assert passes("bash", "cpp/bench/test_env.sh")
 

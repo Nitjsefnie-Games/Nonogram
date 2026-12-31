@@ -61,7 +61,8 @@ pgo: pgo-clean
 	@echo "=== PGO Stage 3: build optimized binary ==="
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -fprofile-use=$(PGO_DIR) -Werror=missing-profile -fprofile-partial-training $(SRCS) -o solver
 
-# The same with clang, which needs clang++ and llvm-profdata of one version.
+# The same with clang, which needs clang++ and llvm-profdata of one version, and
+# ld.lld.
 # Against `make pgo` as it was with g++ 14, cycles over 4 to 7 rounds:
 # medium/38332 -10%, easy_large/27174 -6%, medium/18297 -5%, hard/23210 -4%,
 # hard/3867 -3%, easy_large/7382 -2%.
@@ -71,13 +72,22 @@ pgo: pgo-clean
 # context-sensitive profile (-2% to level). Nor BOLT 19 behind it, on the solver's
 # own functions (a seventh fewer branches taken, but the cycles of four puzzles
 # within 5% either way).
+# Linked twice: what a small puzzle runs, the C library's part included, is
+# 140 KB of functions, spread over 2 MB and faulted in from 17 places. Side by
+# side they take 16% off a small puzzle's cycles, those of the kernel for the
+# process included. The puzzles are one of each width the solver has code for.
+SMALL = trivial/1 easy_medium/63 easy_large/4737 easy_large/36917
+CLANG_LINK = clang++ $(LDFLAGS) -fuse-ld=lld -Wl,--no-rosegment $(addprefix $(PGO_DIR)/,$(OBJS)) -o solver
 CLANG_FLAGS = -O3 -march=native -std=c++17 -Wall -Wextra -pedantic -funroll-loops -DNDEBUG
 pgo-clang: pgo-clean
 	mkdir -p $(PGO_DIR)
 	clang++ $(CLANG_FLAGS) $(LDFLAGS) -fprofile-generate -fprofile-update=atomic $(SRCS) -o solver
 	LLVM_PROFILE_FILE=$(CURDIR)/$(PGO_DIR)/%p.profraw bench/train.sh solver
 	llvm-profdata merge -o $(PGO_DIR)/solver.profdata $(PGO_DIR)/*.profraw
-	clang++ $(CLANG_FLAGS) $(LDFLAGS) -fprofile-use=$(PGO_DIR)/solver.profdata $(SRCS) -o solver
+	for f in $(SRCS:.cpp=); do clang++ $(CLANG_FLAGS) -ffunction-sections -fprofile-use=$(PGO_DIR)/solver.profdata -c $$f.cpp -o $(PGO_DIR)/$$f.o || exit; done
+	$(CLANG_LINK)
+	bench/start_order.py ./solver $(SMALL:%=../nonograms/%) > $(PGO_DIR)/order
+	$(CLANG_LINK) -Wl,--symbol-ordering-file=$(PGO_DIR)/order
 
 pgo-clean:
 	rm -rf $(PGO_DIR) solver-instrumented
