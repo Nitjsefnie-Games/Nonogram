@@ -130,7 +130,10 @@ int main(int argc, char** argv) {
 
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
-        if (std::strcmp(a, "--print") == 0) {
+        if (std::strcmp(a, "--help") == 0 || std::strcmp(a, "-h") == 0) {
+            print_usage(stdout);
+            return 0;
+        } else if (std::strcmp(a, "--print") == 0) {
             print_progress = true;
         } else if (std::strcmp(a, "--anytime") == 0) {
             anytime = true;
