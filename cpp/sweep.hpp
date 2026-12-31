@@ -227,6 +227,10 @@ public:
     // best of its time, is skipped: line propagation is monotone, so that
     // value is consistent and fills no more, and any fill below best stands
     // in for it. (next_row, next_col) is the cell probed after this one.
+    // Not shipped: leaving out the probe of a value that any probe of this board
+    // has settled once the other value fills less than best or contradicts
+    // (easy_large/27174 -0.2% instructions, medium/18297 and hard/23210 level),
+    // as the value probed first mostly fills more than best.
     // agree: both values settle some other cell alike, see settle_agreed().
     struct Fills { int full, empty; bool agree = false; };
     virtual Fills probe(int row, int col, int next_row, int next_col, int best) = 0;
@@ -574,7 +578,10 @@ private:
     // it, so a probe at that node or below starts from there, and one that
     // settles the cell to the value takes all of it at once. Not shipped: two or
     // four a value by the node's depth, so that a node's do not replace its
-    // parent's (easy_large/27174: 8 and 14% fewer lookups, cycles +1 and +8%).
+    // parent's (easy_large/27174: 8 and 14% fewer lookups, cycles +1 and +8%);
+    // joining the longest one of a cell just settled during a probe too, as few
+    // are longer than what the probe has by then (4% fewer lookups, instructions
+    // easy_large/27174 +19%, medium/18297 +1%).
     struct Fixpoint { std::uint64_t node = 0; int depth = 0, fill = 0; };
     static constexpr int kLongProbe = 8;  // lookups from which a probe is kept
 
