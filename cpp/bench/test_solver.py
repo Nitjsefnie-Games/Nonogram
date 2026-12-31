@@ -1,4 +1,5 @@
 """The solver's CI checks, after `make -C cpp`; CI has no core for run.sh."""
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -20,6 +21,12 @@ def test_gate_anytime():
 
 def test_count_mode_matches_enumeration():
     assert passes(sys.executable, "cpp/bench/count_test.py", "cpp/solver")
+
+
+def test_count_with_a_state_table_that_overflows():
+    env = {**os.environ, "NONOGRAM_STATE_CACHE_MB": "0"}  # 4096 entries
+    run = subprocess.run(["cpp/solver", "nonograms/trivial/35648"], cwd=ROOT, env=env, capture_output=True, text=True, check=True)
+    assert "Found 2,378,430 solution" in run.stdout
 
 
 def test_block_solver(tmp_path):

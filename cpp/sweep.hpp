@@ -995,6 +995,7 @@ private:
         ++st_.state_lookups;
         if (const u128* hit = st_.state_cache.find(key)) {
             ++st_.state_hits;
+            st_.state_cache.used(hit);
             st_.result = *hit;
             return true;
         }
@@ -1063,6 +1064,7 @@ private:
                 ++st_.state_lookups;
                 if (const u128* hit = st_.state_cache.find(k)) {
                     ++st_.state_hits;
+                    st_.state_cache.used(hit);
                     explored(st_.branch_depth);
                     total = *hit;
                     break;

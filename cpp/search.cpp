@@ -1232,6 +1232,13 @@ private:
 // lookup probes a window of kWindow slots; an insert into a full window
 // evicts the entry with the least work, since an entry's value is the
 // search it saves. The budget is NONOGRAM_STATE_CACHE_MB (default 512).
+// Once the whole budget is full, every other eviction takes a quarter of a
+// doubling off the work of the entries in its windows, and a hit adds
+// kHitWorth quarters: without that the large entries of searches long over
+// were never evicted. Instructions at 4 and 16 MB: medium/38332 -40% and
+// -37%, hard/3867 -30% and -6%. Not shipped: a hit worth 1, 6 or 15
+// doublings, ageing at every eviction or every fourth (up to 1.7 times the
+// instructions of medium/38332).
 // A filter of one bit per key in front of the table (one to eight bits
 // per slot, rebuilt as evictions accumulate), so that a miss skips the
 // window scan, was measured 2026-09-26: 61% of hard/3867's lookups at
@@ -1252,6 +1259,7 @@ public:
     struct Key { std::uint64_t a, b; };
     static constexpr int kWindow = 8;
     static constexpr std::uint64_t kWorkMask = 0xFFULL << 56;
+    static constexpr std::uint64_t kHitWorth = 12;
 
     // Starts at kMinSlots and grows when three quarters full up to the budget,
     // so a puzzle with a few hundred nodes never touches (or zeroes) the
@@ -1301,6 +1309,8 @@ public:
         return nullptr;
     }
     void prefetch(Key k) const { __builtin_prefetch(&slots_[slot_of(k.a, 0)]); }
+    // To be called with what find() returned, once the search has used it.
+    void used(const u128* hit) { if (__builtin_expect(crowded_, 0)) promote(hit); }
 
     // Returns true when an occupied slot was overwritten.
     bool insert(Key k, u128 count, std::uint64_t work_nodes) {
@@ -1344,6 +1354,20 @@ private:
         }
     }
 
+    __attribute__((noinline)) void promote(const u128* hit) {
+        const std::size_t at = static_cast<std::size_t>(reinterpret_cast<const char*>(hit) - reinterpret_cast<const char*>(&slots_[0]));
+        Slot& s = slots_[at / sizeof(Slot)];
+        s.b += std::min(kHitWorth, 255 - (s.b >> 56)) << 56;
+    }
+    __attribute__((noinline)) void age(std::uint64_t a, std::uint64_t b) {
+        for (const std::uint64_t h : {a, b}) {
+            for (int p = 0; p < kWindow; ++p) {
+                Slot& s = slots_[slot_of(h, p)];
+                if (s.b >> 56 != 0) s.b -= 1ULL << 56;
+            }
+        }
+    }
+
     // b carries the work byte. Returns true when an occupied slot was overwritten.
     bool place(std::uint64_t a, std::uint64_t b, u128 count) {
         std::size_t victim = 0;
@@ -1360,6 +1384,8 @@ private:
                 if (s.b >> 56 < victim_work) { victim_work = s.b >> 56; victim = i; }
             }
         }
+        crowded_ = nslots_ == max_slots_;
+        if (crowded_ && (a >> 40 & 1) == 0) age(a, b & ~kWorkMask);
         // Both windows full: the entry with the least work goes.
         Slot& s = slots_[victim];
         s.a = a; s.b = b; copy_words(s.count, count);
@@ -1368,6 +1394,7 @@ private:
 
     HugeArray<Slot> slots_;
     std::size_t nslots_ = 0, mask_ = 0, count_ = 0, max_slots_ = 0;
+    bool crowded_ = false;  // has evicted at its full size
 };
 
 // One line's 128-bit seed for the state cache: depends on the line's tag
@@ -3337,6 +3364,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
             const u128* hit = state.state_cache.find(state_key, &hit_work);
             if (hit) {
                 ++state.state_hits;
+                state.state_cache.used(hit);
                 const std::uint64_t saved = StateTable::decode_work(hit_work);
                 state.sc_saved[nb] += saved;
                 if (g_debug_stats) { ++g_stat_sc_hits[nb]; g_stat_sc_saved[nb] += saved; }
