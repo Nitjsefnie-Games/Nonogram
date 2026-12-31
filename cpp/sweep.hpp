@@ -122,7 +122,11 @@ private:
 // with the non-temporal hint, to leave the nearer caches to the frames (cycles
 // hard/3867 +1%, medium/18297 +2%). Not built: entries of 16 bytes. 97% of
 // hard/3867's misses are contents never met before, and its cycles are level
-// from 16 to 64 MB but for the lines solved again.
+// from 16 to 64 MB but for the lines solved again. Nor a table of the last 8k
+// to 16k entries in front, which would answer 82 to 86% of the lookups: cycles
+// +28 to +49% on hard/3867 and medium/18297 when the far entry was fetched only
+// once missed, +15 to +19% when fetched along, +20 to +36% when the near one
+// lacked it.
 class SweepTable {
 public:
     void init(std::size_t budget_bytes) {
@@ -973,7 +977,9 @@ private:
     // from the table as soon as a cell of it is settled, for its side's next
     // turn. With one more settled in the same turn that was in vain, but a loop
     // over the dirty lines to fetch them ends after some four, mispredicted
-    // (hard/3867 +10% cycles, medium/18297 +3%).
+    // (hard/3867 +10% cycles, medium/18297 +3%), and in groups of four or eight,
+    // which end alike, it fetches too late: a third fewer page walks, but
+    // medium/18297 +18 to +25% cycles, medium/38332 +9 to +13%.
     struct Settle {
         Frame f;
         Set dirty[2], touched[2];  // touched: the lines looked up so far
@@ -994,7 +1000,8 @@ private:
     // cycles, hard/3867 level). Nor taking first the lines within two or four of
     // the sweep's own (medium/18297 -16% lookups, but in more turns: cycles
     // level, hard/3867 +6 to +12%), nor leaving the others until its line is
-    // done (medium/38332 +50% lookups).
+    // done (medium/38332 +50% lookups). Nor a function of its own for each side,
+    // for fewer spills (+1 to +5% instructions, cycles level).
     template <bool ALONG>
     __attribute__((always_inline)) bool answer(Settle& x, int s) {
         const Frame f = x.f;
@@ -1232,7 +1239,8 @@ private:
 
     // Splits off `left`, lines the sweep goes along, their first independent
     // region: those joined to the first of them by unknown cells, and the
-    // lines crossing them there.
+    // lines crossing them there. Not shipped: beginning at the line with the
+    // most open cells (instructions and cycles level).
     Region component(const Frame& f, Set& left) const {
         const int first = left.first();
         const Set start = Set::only(first), start_cross = open_cells(f, first);
@@ -1327,7 +1335,10 @@ private:
     // to know another state by them alone (32 of medium/18297's 54 lines: 9% of
     // the states found, at best 10% fewer nodes for +59% instructions), nor
     // skipping a branch's other value when the first died without its cell (1%
-    // fewer nodes).
+    // fewer nodes). Nor remembering of each cell's value the lines its last proof
+    // of death went by and what they had left, the last four times: that knows
+    // again 18% of medium/18297's dead values and 6% of hard/3867's, for +1% and
+    // +9% instructions.
     bool node(int at, int spare, int free, const Region& rg, int from = -1) {
         Frame f = frame(at), g = frame(spare);
         Set left = f.h->live[along_] & rg.lines[along_];
