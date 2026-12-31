@@ -1470,16 +1470,18 @@ private:
     // branch (medium/18297 11% fewer of them, nodes level). Nor one in 4 of the
     // rest instead of 16 (cycles over two sets of eight sampling seeds: hard/3867
     // -4% and +6%, extreme/30254 -5% and level, easy_large/7382 +7%).
-    // What is left behind a line often comes to a subproblem counted before
-    // but on other lines, so there a state is also looked up and stored by its
-    // shape_key(), some 540 instructions for 14 lines. Over eight
-    // sampling seeds, instructions: hard/3867 -15%, easy_large/36950 -32%,
-    // hard/23210 -10%, medium/38332 -5%, medium/18297 level, easy_large/40244
-    // +3%; over four, insane/7785 +14 to +19%. Not shipped: states of up to 48
-    // lines (hard/3867 +1%); the shape alone where a line begins, without the
-    // state's own key (easy_large/36950 +37%, medium/38332 +16%); also within a
-    // row of values that leave one alive (level); mirrored shapes too, counted
-    // alone (easy_medium/12130 19% of its nodes, medium/38332 7%, others none).
+    // What is left behind a line often comes to a subproblem counted before but on
+    // other lines, so there a state is also looked up and stored by its shape_key(),
+    // some 540 instructions for 14 lines. Over eight sampling seeds, instructions:
+    // hard/3867 -15%, easy_large/36950 -32%, hard/23210 -10%, medium/38332 -5%,
+    // medium/18297 level, easy_large/40244 +3%. A table that evicts takes none of
+    // them: a state had two entries there, and the work of an entry, which each hit
+    // raises, told shape_asked() nothing (medium/38332 with a table of 4 MB:
+    // instructions +1%, cycles +4%). Not shipped: states of up to 48 lines
+    // (hard/3867 +1%); the shape alone where a line begins, without the state's own
+    // key (easy_large/36950 +37%, medium/38332 +16%); also within a row of values
+    // that leave one alive (level); mirrored shapes too, counted alone
+    // (easy_medium/12130 19% of its nodes, medium/38332 7%, others none).
     static constexpr int kShapeLines = 32;
     static constexpr double kShapeWorth = 64;  // lines of a key that one branch node saved pays for
     static constexpr double kShapeWindow = 1 << 17;
@@ -1518,7 +1520,7 @@ private:
         Set rest = left;
         const Region first = component(f, rest, rg);
         const int lines = left.count() + (f.h->live[1 - along_] & rg.lines[1 - along_]).count();
-        const bool shaped = lines <= kShapeLines && !rest.any() && (left.count() & (shape_step_ - 1)) == 0 && first_line(st_.sweep_dir, left) != from;
+        const bool shaped = lines <= kShapeLines && !st_.state_cache.crowded() && !rest.any() && (left.count() & (shape_step_ - 1)) == 0 && first_line(st_.sweep_dir, left) != from;
         StateTable::Key shape{};
         if (shaped) {
             shape = shape_key(f, rg);
