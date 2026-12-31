@@ -312,7 +312,9 @@ public:
         for (int p = 0; p < kMaxFastCells; ++p) {
             for (int v = 0; v < 2; ++v) {
                 const StateTable::Key z = line_seed(static_cast<std::uint64_t>(2 * p + v) | (1ULL << 43));
+                const StateTable::Key y = line_seed(static_cast<std::uint64_t>(2 * p + v) | (1ULL << 44));
                 cell_[p][v] = load128(&z);
+                place_[v][p] = load128(&y);
             }
         }
         if (!MOVED) lay_constants(0, 0);
@@ -1354,7 +1356,7 @@ private:
     // cells, and the lines crossing them there. Not shipped: beginning at the
     // line with the most open cells; not looking for a split until the sweep
     // is through with a line (instructions and cycles level).
-    Region component(const Frame& f, Set& left, [[maybe_unused]] const Region& rg) const {
+    Region component(const Frame& f, Set& left, [[maybe_unused]] const Region& rg) {
         const int first = left.first();
         const Set start = Set::only(first), start_cross = open_cells(f, first);
 #ifdef __AVX512F__
@@ -1364,7 +1366,6 @@ private:
         if constexpr (W == 1) {
             const int from = first & ~7, to = left.last() + 1;
             const Line* const lines = f.along;
-            alignas(64) std::uint64_t open_[64];
             const __m512i odd = _mm512_set_epi64(0, 0, 0, 0, 14, 10, 6, 2);
             for (int i = from; i < to; i += 8) {
                 const __m512i a = _mm512_permutex2var_epi64(_mm512_load_si512(lines + i), odd, _mm512_load_si512(lines + i + 2));
@@ -1468,6 +1469,29 @@ private:
     // branch (medium/18297 11% fewer of them, nodes level). Nor one in 4 of the
     // rest instead of 16 (cycles over two sets of eight sampling seeds: hard/3867
     // -4% and +6%, extreme/30254 -5% and level, easy_large/7382 +7%).
+    // What is left behind a line often comes to a subproblem counted before
+    // but on other lines, so there a state is also looked up and stored by its
+    // shape_key(), some 540 instructions for 14 lines. Over eight
+    // sampling seeds, instructions: hard/3867 -15%, easy_large/36950 -32%,
+    // hard/23210 -10%, medium/38332 -5%, medium/18297 level, easy_large/40244
+    // +3%; over four, insane/7785 +14 to +19%. Not shipped: states of up to 48
+    // lines (hard/3867 +1%); the shape alone where a line begins, without the
+    // state's own key (easy_large/36950 +37%, medium/38332 +16%); also within a
+    // row of values that leave one alive (level); mirrored shapes too, counted
+    // alone (easy_medium/12130 19% of its nodes, medium/38332 7%, others none).
+    static constexpr int kShapeLines = 32;
+    static constexpr double kShapeWorth = 64;  // lines of a key that one branch node saved pays for
+    static constexpr double kShapeWindow = 1 << 17;
+    // While the keys cost more than they save, only one number of lines along
+    // the sweep in so many is tried: twins have the same.
+    void shape_asked(int lines) {
+        shape_lines_ += lines;
+        if (shape_lines_ < kShapeWindow) return;
+        const double pays = shape_saved_ * kShapeWorth / shape_lines_;
+        if (pays < 1) shape_step_ = std::min(2 * shape_step_, 16);
+        else if (pays > 3) shape_step_ = std::max(shape_step_ / 2, 1);
+        shape_lines_ = shape_saved_ = 0;
+    }
     template <bool CREW>
     bool node(int at, int spare, int free, const Region& rg, int from = -1) {
         Frame f = frame(at), g = frame(spare);
@@ -1492,6 +1516,21 @@ private:
         u128 total = 0;
         Set rest = left;
         const Region first = component(f, rest, rg);
+        const int lines = left.count() + (f.h->live[1 - along_] & rg.lines[1 - along_]).count();
+        const bool shaped = lines <= kShapeLines && !rest.any() && (left.count() & (shape_step_ - 1)) == 0 && first_line(st_.sweep_dir, left) != from;
+        StateTable::Key shape{};
+        if (shaped) {
+            shape = shape_key(f, rg);
+            shape_asked(lines);
+            if (const StateTable::Slot* const hit = CREW ? st_.state_cache.find_shared(shape) : st_.state_cache.find(shape)) {
+                st_.state_cache.used(hit);
+                const std::uint64_t work = StateTable::decode_work(StateTable::work(hit));
+                shape_saved_ += static_cast<double>(work);
+                st_.result = st_.state_cache.count(hit);
+                st_.state_evictions += insert<CREW>(key, st_.result, work);
+                return true;
+            }
+        }
         if (rest.any()) {
             if (!split<CREW>(at, spare, free, first, rest, total, rg)) return false;
         } else {
@@ -1584,6 +1623,7 @@ private:
         }
         copy_words(st_.result, total);
         st_.state_evictions += insert<CREW>(key, total, st_.branch_nodes - nodes_at_entry);
+        if (shaped) st_.state_evictions += insert<CREW>(shape, total, st_.branch_nodes - nodes_at_entry);
         return true;
     }
     template <bool CREW>
@@ -1852,6 +1892,46 @@ private:
         return out;
     }
 
+    // The key of what a state comes to: its lines and their open cells go by
+    // their places among each other alone, so that it is the same wherever on
+    // the board they lie. component() has just gone over the frame.
+    StateTable::Key shape_key(const Frame& f, const Region& rg) const {
+        const Set lines[2] = {f.h->live[0] & rg.lines[0], f.h->live[1] & rg.lines[1]};
+        __m128i sum = _mm_setzero_si128();
+        for (int s = 0; s < 2; ++s) {
+            const __m128i* place = place_[s];
+            for (int b = 0; b < W; ++b) {
+                for (std::uint64_t m = lines[s].w[b]; m != 0; m &= m - 1, ++place) {
+                    const int i = 64 * b + __builtin_ctzll(m);
+                    const Set open = s == along_ ? open_cells(f, i) : open_across(f, i, lines[along_]);
+                    const Set cells = BlockSpec::ranks(open, lines[1 - s]);
+                    const BoardSet there = widen(open, 1 - s);
+                    __m128i x = _mm_xor_si128(unshared(MOVED ? seed_here_[s][i] : seed_[s][i], f.con[s][i]), high96(cells_hash(there.w[0], LW == 2 ? there.w[LW - 1] : 0)));
+                    x = _mm_aesenc_si128(x, W == 1 ? _mm_cvtsi64_si128(static_cast<long long>(cells.w[0])) : _mm_set_epi64x(static_cast<long long>(cells.w[W - 1]), static_cast<long long>(cells.w[0])));
+                    x = _mm_aesenc_si128(_mm_aesenc_si128(_mm_aesenc_si128(x, *place), *place), *place);
+                    sum = _mm_add_epi64(sum, x);
+                }
+            }
+        }
+        return StateTable::normalize(static_cast<std::uint64_t>(_mm_cvtsi128_si64(sum)), static_cast<std::uint64_t>(_mm_extract_epi64(sum, 1)));
+    }
+    // The open cells that a line the sweep crosses has in `lines`.
+    Set open_across(const Frame& f, int i, const Set& lines) const {
+        Set open;
+#ifdef __AVX512F__
+        if constexpr (W == 1) {
+            const __m512i cell = _mm512_set1_epi64(static_cast<long long>(1ULL << i));
+            for (int p = lines.first() & ~7, last = lines.last(); p <= last; p += 8)
+                open.w[0] |= static_cast<std::uint64_t>(_mm512_test_epi64_mask(_mm512_load_si512(open_ + p), cell)) << p;
+            return open;
+        }
+#endif
+        for (int b = 0; b < W; ++b)
+            for (std::uint64_t m = lines.w[b]; m != 0; m &= m - 1)
+                if (open_cells(f, 64 * b + __builtin_ctzll(m)).has(i)) open.w[b] |= m & -m;
+        return open;
+    }
+
     static StateTable::Key state_key(const Frame& f, const Region& rg) {
         const __m128i k = _mm_sub_epi64(f.h->key, rg.base);
         return StateTable::normalize(static_cast<std::uint64_t>(_mm_cvtsi128_si64(k)), static_cast<std::uint64_t>(_mm_extract_epi64(k, 1)));
@@ -1889,6 +1969,11 @@ private:
     End last_end_{-1, -1, FULL};  // by the board's lines
     int credit_ = 0;
     unsigned untested_ = 0;
+
+    alignas(64) std::uint64_t open_[64];  // the lines component() has gone over, by their open cells (AVX-512 alone)
+    __m128i place_[2][kMaxFastCells];     // a line's part in shape_key(), by its place
+    int shape_step_ = 1;                  // see shape_asked()
+    double shape_lines_ = 0, shape_saved_ = 0;
 
     Settle settle_[2];
     // The last lines solved, for their languages.

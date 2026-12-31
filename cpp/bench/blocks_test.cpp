@@ -1,6 +1,6 @@
 // BlockSpec against every filling of random lines with few unknown cells: the
 // cells it settles, and a language hash that is the same exactly when the
-// choices left are. The cells come in two groups with known EMPTY cells before,
+// choices left are, by the places of the open cells among each other. The cells come in two groups with known EMPTY cells before,
 // between and behind them, so that both widths and the cut to the open part of
 // a long line are met.
 #include "../blocks.hpp"
@@ -39,8 +39,8 @@ struct Line {
 
 template <int W>
 const char* check(const BlockSpec& spec, const Line& l, int total) {
-    static std::map<std::pair<std::uint64_t, Set>, Hash> hash_of[128];  // by the gap, the open cells and their choices
-    static std::map<std::pair<std::uint64_t, Hash>, Set> choices_of[128];
+    static std::map<Set, Hash> hash_of;
+    static std::map<Hash, Set> choices_of;
     BlockSpec::Left<W> left;
     BlockSpec::Later later;
     if (spec.solve<true>(total, l.placed<W>(l.unknown), l.placed<W>(l.known_full), left, &later) == l.fillings.empty()) return "fits";
@@ -49,12 +49,10 @@ const char* check(const BlockSpec& spec, const Line& l, int total) {
     if ((left.full ^ l.placed<W>(l.unknown & l.full)).any() || (left.open ^ l.placed<W>(open)).any()) return "cells";
     if (open == 0) return nullptr;
     Set choices;
-    for (const std::uint64_t x : l.fillings) choices.insert(x & open);
+    for (const std::uint64_t x : l.fillings) choices.insert(_pext_u64(x, open));
     const __m128i lang = later.language();
     const Hash h(_mm_extract_epi64(lang, 0), _mm_extract_epi64(lang, 1));
-    const std::uint64_t cells = open << 6 | static_cast<std::uint64_t>(l.split);
-    return hash_of[l.gap].emplace(std::pair(cells, choices), h).first->second != h
-        || choices_of[l.gap].emplace(std::pair(cells, h), choices).first->second != choices ? "hash" : nullptr;
+    return hash_of.emplace(choices, h).first->second != h || choices_of.emplace(h, choices).first->second != choices ? "hash" : nullptr;
 }
 
 int main() {
