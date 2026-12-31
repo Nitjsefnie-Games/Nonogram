@@ -223,8 +223,8 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (!clues_valid(clues)) {
-        std::fprintf(stderr, "Invalid clues: %s\n", filename.c_str());
+    if (const std::string error = clues_error(clues); !error.empty()) {
+        std::fprintf(stderr, "Invalid clues: %s: %s\n", filename.c_str(), error.c_str());
         return 1;
     }
 

@@ -5,7 +5,7 @@ import sys
 from os import listdir
 from os.path import isfile, join
 
-from puzzle_io import load_clues, clues_valid
+from puzzle_io import load_clues, clues_error
 from search import solve
 
 
@@ -18,8 +18,9 @@ def solve_folder(loc):
 
 def solve_file(location, number=-1):
     rows, cols = load_clues(location)
-    if not clues_valid(rows, cols):
-        print(f"Invalid clues: {location}")
+    error = clues_error(rows, cols)
+    if error:
+        print(f"Invalid clues: {location}: {error}")
         return -1
     start = time.time()
     i = 0
@@ -91,11 +92,16 @@ def main():
         sys.exit(0 if args.help else 1)
     filename, print_progress, max_solutions = args.puzzle_file, args.print_progress, args.max
 
-    rows, cols = load_clues(filename)
+    try:
+        rows, cols = load_clues(filename)
+    except OSError as error:
+        sys.exit(f"{filename}: {error.strerror}")
+    except ValueError as error:
+        sys.exit(f"{filename}: {error}")
 
-    if not clues_valid(rows, cols):
-        print(f"Invalid clues: {filename}")
-        sys.exit(1)
+    invalid = clues_error(rows, cols)
+    if invalid:
+        sys.exit(f"Invalid clues: {filename}: {invalid}")
 
     if args.benchmark:
         pic = benchmark(rows, cols, args.runs, max_solutions=max_solutions)

@@ -1,4 +1,4 @@
-"""The Python solver and its command line."""
+"""The Python solver and its command line, and what the C++ solver shares of it."""
 import os
 import subprocess
 import sys
@@ -20,6 +20,23 @@ def test_an_empty_file_is_not_a_solved_puzzle(tmp_path, solver):
     puzzle.write_text("")
     run = subprocess.run([*solver, str(puzzle)], cwd=ROOT, capture_output=True, text=True, check=False)
     assert run.returncode != 0 and "Found" not in run.stdout, run.stdout
+
+
+@pytest.mark.parametrize("solver", [[sys.executable, "solver.py"], ["cpp/solver"]], ids=["python", "cpp"])
+@pytest.mark.parametrize("text, error", [
+    (None, "No such file or directory"), ("", "Is a directory"), ("1\n1,1\n---\n1\n0\n1\n", "line 2: "),
+    ("1\n0\n2 2\n---\n1\n2\n1\n1\n", "row 3 (2 2) does not fit in 4 cells"), ("1\n---\n1\n1\n", "the rows fill 1 cells, the columns 2"),
+    ("1\n1\n", "expected row clues, a line '---' and column clues"),
+], ids=["missing", "directory", "commas", "misfit", "sums", "no separator"])
+def test_an_unusable_puzzle_ends_in_one_line_that_says_why(tmp_path, solver, text, error):
+    puzzle = tmp_path / "puzzle"
+    if text:
+        puzzle.write_text(text)
+    elif text is not None:
+        puzzle.mkdir()
+    run = subprocess.run([*solver, str(puzzle)], cwd=ROOT, capture_output=True, text=True, check=False)
+    assert run.returncode == 1 and run.stdout == "" and run.stderr.count("\n") == 1
+    assert f"{puzzle}: {error}" in run.stderr
 
 
 def test_progress_is_half_when_the_first_branch_is_done():

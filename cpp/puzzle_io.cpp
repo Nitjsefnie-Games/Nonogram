@@ -1,8 +1,10 @@
 #include "puzzle_io.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <cstdio>
+#include <cstring>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -49,7 +51,7 @@ std::vector<int> parse_ints(std::string_view line) {
         const char* const end = tok.data() + tok.size();
         const std::from_chars_result res = std::from_chars(tok.data() + plus, end, v);
         if (res.ec != std::errc() || res.ptr != end)
-            throw std::runtime_error("puzzle_io: invalid integer token '" + std::string(tok) + "'");
+            throw std::runtime_error("invalid integer token '" + std::string(tok) + "'");
         out.push_back(v);
     }
     return out;
@@ -59,11 +61,13 @@ std::vector<int> parse_ints(std::string_view line) {
 // size and sets up its locales at every start, an eighth of a small puzzle's run.
 std::string read_file(const std::string& path) {
     std::FILE* const f = std::fopen(path.c_str(), "rb");
-    if (f == nullptr) throw std::runtime_error("puzzle_io: cannot open '" + path + "'");
+    if (f == nullptr) throw std::runtime_error(path + ": " + std::strerror(errno));
     std::string text;
     char buf[4096];
     for (std::size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) text.append(buf, n);
+    const int error = std::ferror(f) != 0 ? errno : 0;  // a directory opens, and fails here
     std::fclose(f);
+    if (error != 0) throw std::runtime_error(path + ": " + std::strerror(error));
     return text;
 }
 
@@ -83,6 +87,16 @@ bool clue_fits(const std::vector<int>& clue, std::size_t size) {
     for (int v : clue) total += v;
     total += static_cast<long long>(clue.size()) - 1;
     return total >= 0 && static_cast<unsigned long long>(total) <= size;
+}
+
+std::string misfit(const char* kind, const std::vector<std::vector<int>>& clues, std::size_t size) {
+    for (std::size_t i = 0; i < clues.size(); ++i) {
+        if (clue_fits(clues[i], size)) continue;
+        std::string numbers;
+        for (int v : clues[i]) numbers += (numbers.empty() ? "" : " ") + std::to_string(v);
+        return std::string(kind) + " " + std::to_string(i + 1) + " (" + numbers + ") does not fit in " + std::to_string(size) + " cells";
+    }
+    return {};
 }
 
 }  // namespace
@@ -106,7 +120,12 @@ PuzzleClues load_clues(const std::string& path) {
         } else if (line == "---") {
             std::swap(rows, cols);
         } else {
-            cols.push_back(parse_ints(line));
+            try {
+                cols.push_back(parse_ints(line));
+            } catch (const std::runtime_error& e) {
+                const auto number = 1 + std::count(text.begin(), text.begin() + static_cast<std::ptrdiff_t>(at), '\n');
+                throw std::runtime_error(path + ": line " + std::to_string(number) + ": " + e.what());
+            }
         }
     }
 
@@ -116,26 +135,16 @@ PuzzleClues load_clues(const std::string& path) {
     return clues;
 }
 
-bool clues_valid(const PuzzleClues& clues) {
-    if (clues.rows.empty() || clues.cols.empty()) return false;
+std::string clues_error(const PuzzleClues& clues) {
+    if (clues.rows.empty() || clues.cols.empty()) return "expected row clues, a line '---' and column clues";
+    std::string error = misfit("row", clues.rows, clues.cols.size());
+    if (error.empty()) error = misfit("column", clues.cols, clues.rows.size());
+    if (!error.empty()) return error;
     long long row_sum = 0;
-    for (const auto& r : clues.rows) {
-        row_sum += std::accumulate(r.begin(), r.end(), 0LL);
-    }
+    for (const auto& r : clues.rows) row_sum += std::accumulate(r.begin(), r.end(), 0LL);
     long long col_sum = 0;
-    for (const auto& c : clues.cols) {
-        col_sum += std::accumulate(c.begin(), c.end(), 0LL);
-    }
-    if (row_sum != col_sum) {
-        return false;
-    }
-    const std::size_t n_cols = clues.cols.size();
-    for (const auto& r : clues.rows) {
-        if (!clue_fits(r, n_cols)) return false;
-    }
-    const std::size_t n_rows = clues.rows.size();
-    for (const auto& c : clues.cols) {
-        if (!clue_fits(c, n_rows)) return false;
-    }
-    return true;
+    for (const auto& c : clues.cols) col_sum += std::accumulate(c.begin(), c.end(), 0LL);
+    if (row_sum != col_sum)
+        return "the rows fill " + std::to_string(row_sum) + " cells, the columns " + std::to_string(col_sum);
+    return {};
 }
