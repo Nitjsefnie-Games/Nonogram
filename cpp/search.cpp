@@ -4353,6 +4353,10 @@ public:
         : longest_(g_fast_mode ? static_cast<int>(std::max(rows.size(), cols.size())) : INT_MAX) {
         specs_.reserve(rows.size() + cols.size());
         seen_.reserve(rows.size() + cols.size());
+        std::size_t room = 0;
+        for (const Clues* clues : {&rows, &cols})
+            for (const std::vector<int>& clue : *clues) room += BlockSpec::room(clue);
+        lengths_.reset(new BlockSpec::Eight[room]());
     }
     // The lines' specs.
     std::vector<const LineSpec*> map(const Clues& lines) {
@@ -4370,7 +4374,8 @@ private:
         for (std::size_t i = 0; i < seen_.size(); ++i)
             if (seen_[i].hash == h && *seen_[i].clue == clue) return &specs_[i];
         seen_.push_back(Seen{h, &clue});
-        specs_.push_back(make_line_spec(clue, longest_));
+        specs_.push_back(make_line_spec(clue, longest_, &lengths_[used_]));
+        used_ += BlockSpec::room(clue);
         specs_.back().id = static_cast<int>(specs_.size()) - 1;
         return &specs_.back();
     }
@@ -4378,6 +4383,8 @@ private:
     int longest_;
     std::vector<LineSpec> specs_;
     std::vector<Seen> seen_;
+    std::unique_ptr<BlockSpec::Eight[]> lengths_;  // of all clues, as an allocation for each takes longer than the rest of its spec
+    std::size_t used_ = 0;
 };
 }  // namespace
 

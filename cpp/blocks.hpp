@@ -60,8 +60,12 @@ struct BlockSpec {
     // block a shift of one word cannot pass.
     bool usable = false;
 
+    struct alignas(64) Eight { std::uint64_t v[8]; };
+    // The zeroed room that a clue's lengths take.
+    static std::size_t room(const std::vector<int>& clue) { return clue.size() / 8 + 2; }
+
     BlockSpec() = default;
-    explicit BlockSpec(const std::vector<int>& clue) {
+    BlockSpec(const std::vector<int>& clue, Eight* lengths) {
         if (clue.size() == 1 && clue[0] == 0) usable = true;
         if (usable || clue.size() >= kMaxBlocks) return;
         int at = 0;
@@ -71,9 +75,8 @@ struct BlockSpec {
             packed_ |= ((Bits{1} << c) - 1) << at;
             before_[++blocks] = static_cast<unsigned char>(at += c + 1);
         }
-        eights_.reset(new Eight[clue.size() / 8 + 2]());
-        std::copy(clue.begin(), clue.end(), eights_[0].v);
-        len = eights_[0].v;
+        std::copy(clue.begin(), clue.end(), lengths->v);
+        len = lengths->v;
         usable = true;
     }
     bool takes(int n) const { return usable && n <= kMaxCells; }
@@ -165,8 +168,6 @@ public:
     }
 
 private:
-    struct alignas(64) Eight { std::uint64_t v[8]; };
-    std::unique_ptr<Eight[]> eights_;
     __extension__ typedef unsigned __int128 Bits;
     Bits packed_ = 0;                             // the blocks as runs from cell 0 on, one blank apart
     unsigned char before_[kMaxBlocks + 1] = {};  // the cells of packed_ before each block
