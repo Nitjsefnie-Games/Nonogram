@@ -88,11 +88,11 @@ def test_probe_order(tmp_path):
 
 
 def test_start_order():
-    """The functions a run comes to, by first use, and none that it does not."""
+    """The functions a run comes to, by first use, and none that it does not, then the variables, those it changes first."""
     run = subprocess.run([sys.executable, "cpp/bench/start_order.py", "cpp/solver", "nonograms/trivial/1", "nonograms/easy_large/36917"],
                          cwd=ROOT, capture_output=True, text=True, check=True)
     order = run.stdout.split()
-    assert order.index("_start") < order.index("main") < order.index("exit")
+    assert order.index("_start") < order.index("main") < order.index("exit") < order.index("main_arena") < order.index("__pthread_keys")
     assert "abort" not in order
 
 

@@ -75,8 +75,10 @@ pgo: pgo-clean
 # Linked twice: what a small puzzle runs, the C library's part included, is
 # 140 KB of functions, spread over 2 MB and faulted in from 17 places. Side by
 # side they take 16% off a small puzzle's cycles, those of the kernel for the
-# process included. The puzzles are one of each width the solver has code for.
-SMALL = trivial/1 easy_medium/63 easy_large/4737 easy_large/36917
+# process included. The variables they change, 17 KB in 8 of 15 pages, come
+# together as well (4 pages fewer). The puzzles are one of each width the solver
+# has code for and two that take probes.
+SMALL = trivial/1 easy_medium/63 easy_large/4737 easy_large/36917 easy_medium/16875 easy_large/10123
 CLANG_LINK = clang++ $(LDFLAGS) -fuse-ld=lld -Wl,--no-rosegment $(addprefix $(PGO_DIR)/,$(OBJS)) -o solver
 CLANG_FLAGS = -O3 -march=native -std=c++17 -Wall -Wextra -pedantic -funroll-loops -DNDEBUG
 pgo-clang: pgo-clean
@@ -84,7 +86,7 @@ pgo-clang: pgo-clean
 	clang++ $(CLANG_FLAGS) $(LDFLAGS) -fprofile-generate -fprofile-update=atomic $(SRCS) -o solver
 	LLVM_PROFILE_FILE=$(CURDIR)/$(PGO_DIR)/%p.profraw bench/train.sh solver
 	llvm-profdata merge -o $(PGO_DIR)/solver.profdata $(PGO_DIR)/*.profraw
-	for f in $(SRCS:.cpp=); do clang++ $(CLANG_FLAGS) -ffunction-sections -fprofile-use=$(PGO_DIR)/solver.profdata -c $$f.cpp -o $(PGO_DIR)/$$f.o || exit; done
+	for f in $(SRCS:.cpp=); do clang++ $(CLANG_FLAGS) -ffunction-sections -fdata-sections -fprofile-use=$(PGO_DIR)/solver.profdata -c $$f.cpp -o $(PGO_DIR)/$$f.o || exit; done
 	$(CLANG_LINK)
 	bench/start_order.py ./solver $(SMALL:%=../nonograms/%) > $(PGO_DIR)/order
 	$(CLANG_LINK) -Wl,--symbol-ordering-file=$(PGO_DIR)/order
