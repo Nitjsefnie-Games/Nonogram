@@ -80,7 +80,8 @@ int main() {
             l.full |= x;
             l.empty |= all & ~x;
         }
-        const BlockSpec spec(clue);
+        const std::unique_ptr<BlockSpec::Eight[]> lengths(new BlockSpec::Eight[BlockSpec::room(clue)]());
+        const BlockSpec spec(clue, lengths.get());
         if (const char* wrong = wide ? check<2>(spec, l, total) : check<1>(spec, l, total)) {
             std::printf("line %d: %s differ\n", it, wrong);
             return 1;
