@@ -349,6 +349,21 @@ prints `Stopped by signal after Xs; explored Y% of the search space` and no
 and two binaries can be compared on a puzzle that neither finishes by the
 fraction each reaches in the same time.
 
+`--threads N` counts a long puzzle on N threads (`cpp/crew.hpp`): once a
+sweep has taken a few thousand branch nodes the others join it, each taking
+the branch values in an order of its own, and all share the state table, so
+what one has counted the others look up. The four directions are estimated
+side by side too; probing stays on one thread. Counts and strategies are the
+same, while the tree, and with it the time, differs from run to run. Wall
+time on a machine with other work, one run on one and on two threads and the
+mean of two on four: extreme/2712 47, 31 and 17 s, insane/7785 44, 27 and
+18 s, extreme/30254 22, 11 and 7.5 s. The processor time of all four threads
+together is 30%, 27% and 6% more than that of one. Puzzles of a second or two
+gain less: over eight sampling seeds a prototype on four threads took
+hard/3867 2.1 times as fast and medium/18297 1.35 times. Published times, the
+corpus headers among them, are of one thread, and so is every comparison of
+two builds: without the option a sweep's code is compiled without any of this.
+
 ## House style
 
 - **Python** — numpy arrays over Python lists in anything the solver
