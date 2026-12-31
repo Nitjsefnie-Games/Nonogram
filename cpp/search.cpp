@@ -3955,6 +3955,8 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
         // key & kUnknownBits is an unknown cell at column 32*w + bit/2.
         unknown_coords.clear();
         enc.clear();
+        unknown_coords.reserve(static_cast<std::size_t>(n_unknown));
+        enc.reserve(static_cast<std::size_t>(n_unknown));
         int max_enc = 0;
         // The rows in ascending order from the region's bitset (a search
         // without regions: every row), less the rows without unknowns.

@@ -232,7 +232,7 @@ public:
     // (easy_large/27174 -0.2% instructions, medium/18297 and hard/23210 level),
     // as the value probed first mostly fills more than best.
     // agree: both values settle some other cell alike, see settle_agreed().
-    struct Fills { int full, empty; bool agree = false; };
+    struct Fills { std::int16_t full, empty; bool agree = false; };
     virtual Fills probe(int row, int col, int next_row, int next_col, int best) = 0;
     // What the last probe of the cell came to.
     virtual Fills probed(int row, int col) const = 0;
@@ -502,7 +502,15 @@ public:
         known_ = n_[0] * n_[1] - pic.unknown_count;
         opened_row_ = -1;
         depth_ = depth;
-        if (!grown) node_at_[static_cast<std::size_t>(depth)] = ++last_node_;
+        if (static_cast<std::size_t>(depth) >= node_at_.size()) node_at_.resize(static_cast<std::size_t>(depth) + 1);
+        if (!grown) {
+            if (++last_node_ == 0) {  // all numbers used: none of the kept ones holds
+                std::fill(fixpoints_.begin(), fixpoints_.end(), Fixpoint{});
+                std::fill(node_at_.begin(), node_at_.end(), 0);
+                last_node_ = 1;
+            }
+            node_at_[static_cast<std::size_t>(depth)] = last_node_;
+        }
         return true;
     }
 
@@ -516,18 +524,19 @@ public:
         prefetch_fixpoint(fixpoint(next_row, next_col, FULL));
         prefetch_fixpoint(fixpoint(next_row, next_col, EMPTY));
         const std::uint64_t noted = noted_[Board::place(col >> 5, row)] >> (2 * (col & 31));
-        Fills f{known_, known_};
+        int full = known_, empty = known_;
         // Turn by turn, as settle_both() does.
         Probe &x = probes_[0], &y = probes_[1];
         if (noted & 1) { g_stat_probe_skips += g_debug_stats; x.open = false; }
-        else f.full = begin_probe(x, row, col, FULL, h);
+        else full = begin_probe(x, row, col, FULL, h);
         if (noted & 2) { g_stat_probe_skips += g_debug_stats; y.open = false; }
-        else f.empty = begin_probe(y, row, col, EMPTY, h + 2);
+        else empty = begin_probe(y, row, col, EMPTY, h + 2);
         while (x.open || y.open) {
-            if (x.open && !go_on(x)) f.full = end_probe(x, best);
-            if (y.open && !go_on(y)) f.empty = end_probe(y, best);
+            if (x.open && !go_on(x)) full = end_probe(x, best);
+            if (y.open && !go_on(y)) empty = end_probe(y, best);
         }
-        if (f.full > known_ + 1 && f.empty > known_ + 1 && (noted & 3) == 0) {
+        Fills f{static_cast<std::int16_t>(full), static_cast<std::int16_t>(empty)};
+        if (full > known_ + 1 && empty > known_ + 1 && (noted & 3) == 0) {
             std::uint64_t any = 0;
             for (int w = 0; w < kPlanes; ++w)
                 for (int i = 0; i < wide(0); ++i) any |= agreed(w * kLines + i);
@@ -584,13 +593,12 @@ private:
     // joining the longest one of a cell just settled during a probe too, as few
     // are longer than what the probe has by then (4% fewer lookups, instructions
     // easy_large/27174 +19%, medium/18297 +1%).
-    struct Fixpoint { std::uint64_t node = 0; int depth = 0, fill = 0; };
+    struct Fixpoint { std::uint32_t node = 0; std::int16_t depth = 0, fill = 0; };  // a board has at most 2^14 cells
     static constexpr int kLongProbe = 8;  // lookups from which a probe is kept
 
     __attribute__((noinline)) void init_probes() {
         const std::size_t cells = static_cast<std::size_t>(n_[0]) * static_cast<std::size_t>(n_[1]);
         fixpoints_.resize(2 * cells);
-        node_at_.assign(cells + 2, 0);
         probed_.resize(cells);
         fixpoint_words_ = static_cast<std::size_t>(KW * (span(0) + span(1)));
         kept_.reset(static_cast<std::uint64_t*>(std::aligned_alloc(64, 2 * cells * fixpoint_words_ * 8)));
@@ -770,7 +778,7 @@ private:
             }
         }
         if (x.lookups >= kLongProbe) {
-            fixpoints_[x.self] = Fixpoint{node_at_[static_cast<std::size_t>(depth_)], depth_, filled};
+            fixpoints_[x.self] = Fixpoint{node_at_[static_cast<std::size_t>(depth_)], static_cast<std::int16_t>(depth_), static_cast<std::int16_t>(filled)};
             std::uint64_t* to = kept_.get() + x.self * fixpoint_words_;
             for (int s = 0; s < 2; ++s)
                 for (int w = 0; w < kPlanes; ++w, to += wide(s))
@@ -2031,8 +2039,8 @@ private:
     int opened_row_ = -1, opened_col_ = -1, known_ = 0;
     int depth_ = 0;
     std::vector<Fills> probed_;  // by cell
-    std::uint64_t last_node_ = 0;
-    std::vector<std::uint64_t> node_at_;  // by depth, on the path to this node
+    std::uint32_t last_node_ = 0;
+    std::vector<std::uint32_t> node_at_;  // by depth, on the path to this node
     std::vector<Fixpoint> fixpoints_;     // by fixpoint()
     std::unique_ptr<std::uint64_t[], FreeDeleter> kept_;  // their boards, fixpoint_words_ each
     std::size_t fixpoint_words_ = 0;
