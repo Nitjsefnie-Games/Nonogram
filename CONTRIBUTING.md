@@ -181,33 +181,36 @@ bench/run.sh ./solver ../nonograms/partially_solved/pikachu --anytime --max 3000
 
 The last line is the headline anytime benchmark (time to 300k solutions
 on a puzzle that never finishes). `make pgo-clang` builds the
-profile-guided binary that ships, with clang and `llvm-profdata`; `make
-pgo` does the same with g++. Both train on `bench/train.sh`: the puzzles
-that carry the corpus wall, mostly at node caps, and a board wider than 96
-cells, with the state cache's yield gate inert so the profile is the same
-on every build. Against the plain build, instructions on the six puzzles
-with the most cycles: -7% (hard/3867) to -14% (easy_large/27174) with
-clang, -3% to -9% with g++; clang's takes 2 to 10% fewer cycles than g++'s.
-Count a change on
-the plain build (instructions repeat to 7 digits there, and PGO's
-inlining decisions move with the profile); ship and rebench the PGO one,
-re-checking `bench/harness.py gate` on it. A change to per-node work is
-also counted at `NONOGRAM_MAX_NODES=1500000` on hard/3867: the first
-150k nodes are the top of the tree, large propagations and hardly any
-region searches, while the deep tree is mostly small region-search nodes,
-and a per-node cost weighs two to three times more there (the region key
-kept incrementally: -1.2% at 150k nodes, -2.7% at 1.5M). `./solver <puzzle> --balance 6` switches
-the branch score to `6*min - max` of the two probe fills, which shrinks
-exhaustive trees on hard unique puzzles several-fold (11-Dom 217k -> 28k
-nodes) but changes where a `--max N` run on a many-solution puzzle stops;
-it is off by default, and `bench/survey/` holds the puzzles that show
-both effects. With it, `bench/survey/22336 --max 2` (Gettys, 99x59, which
-no probing solver in the webpbn survey finishes) reaches a second solution
-in 11 minutes on a loaded core; the default order was stopped at 15. Compare binaries **interleaved** on the
-shielded core, several rounds each, and read best-of-N and medians; on a
-shared machine a single pair of runs is noise. For a behavior-preserving
-change, `bench/diff_test.py <old> <new>` runs the whole corpus through
-both binaries and fails on any difference in solution count or strategy.
+profile-guided binary that ships, with clang, `llvm-profdata` and
+`ld.lld`, and lays what a small puzzle runs side by side in it
+(`bench/start_order.py`); `make pgo` builds one with g++, without that
+order. Both train on `bench/train.sh`: the puzzles that carry the corpus
+wall, mostly at node caps, and a board wider than 96 cells, with the
+state cache's yield gate inert so the profile is the same on every
+build. Against the plain build, instructions on the six puzzles with the
+most cycles: -7% (hard/3867) to -14% (easy_large/27174) with clang, -3%
+to -9% with g++; clang's takes 2 to 10% fewer cycles than g++'s. Count a
+change on the plain build (instructions repeat to 7 digits there, and
+PGO's inlining decisions move with the profile); ship and rebench the
+PGO one, re-checking `bench/harness.py gate` on it. A change to per-node
+work is also counted at `NONOGRAM_MAX_NODES=1500000` on hard/3867: the
+first 150k nodes are the top of the tree, large propagations and hardly
+any region searches, while the deep tree is mostly small region-search
+nodes, and a per-node cost weighs two to three times more there (the
+region key kept incrementally: -1.2% at 150k nodes, -2.7% at 1.5M).
+`./solver <puzzle> --balance 6` switches the branch score to `6*min -
+max` of the two probe fills, which shrinks exhaustive trees on hard
+unique puzzles several-fold (11-Dom 217k -> 28k nodes) but changes where
+a `--max N` run on a many-solution puzzle stops; it is off by default,
+and `bench/survey/` holds the puzzles that show both effects. With it,
+`bench/survey/22336 --max 2` (Gettys, 99x59, which no probing solver in
+the webpbn survey finishes) reaches a second solution in 11 minutes on a
+loaded core; the default order was stopped at 15. Compare binaries
+**interleaved** on the shielded core, several rounds each, and read
+best-of-N and medians; on a shared machine a single pair of runs is
+noise. For a behavior-preserving change, `bench/diff_test.py <old>
+<new>` runs the whole corpus through both binaries and fails on any
+difference in solution count or strategy.
 
 Two counters are far less noisy than wall time and settle most decisions:
 
