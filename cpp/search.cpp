@@ -1383,6 +1383,7 @@ public:
     }
     std::size_t size() const { return count_; }
     std::size_t slots() const { return nslots_; }
+    bool crowded() const { return crowded_; }
 
     static Key normalize(std::uint64_t a, std::uint64_t b) { return Key{a + (a == 0), b & ~kWorkMask}; }
 
@@ -2009,18 +2010,6 @@ inline __m128i language_hash(const LineAutomaton& spec, const std::int8_t* cells
     return kDead;
 }
 
-// A language hash with the unknown cells it speaks of.
-template <int KW>
-inline __m128i with_unknowns(__m128i x, const std::uint64_t* words) {
-    const __m128i sd = _mm_set_epi64x(0x3F84D5B5B5470917LL, static_cast<long long>(0x9216D5D98979FB1BULL));
-    x = _mm_xor_si128(x, sd);
-    for (int w = 0; w < KW; w += 2) {
-        const std::uint64_t v0 = words[w] & kUnknownBits, v1 = w + 1 < KW ? words[w + 1] & kUnknownBits : 0;
-        x = _mm_aesenc_si128(x, _mm_set_epi64x(static_cast<long long>(v1), static_cast<long long>(v0)));
-    }
-    return _mm_aesenc_si128(_mm_aesenc_si128(_mm_aesenc_si128(x, sd), sd), sd);
-}
-
 // The cells of a line that BlockSpec takes as sets, from its key.
 template <int W>
 struct LineCells { Cells<W> unknown, full; };
@@ -2033,6 +2022,21 @@ inline LineCells<W> line_cells(const std::uint64_t* words) {
     }
     return c;
 }
+inline __m128i cells_hash(std::uint64_t lo, std::uint64_t hi) {
+    const __m128i sd = _mm_set_epi64x(0x3F84D5B5B5470917LL, static_cast<long long>(0x9216D5D98979FB1BULL));
+    const __m128i x = _mm_xor_si128(_mm_set_epi64x(static_cast<long long>(hi), static_cast<long long>(lo)), sd);
+    return _mm_aesenc_si128(_mm_aesenc_si128(_mm_aesenc_si128(_mm_aesenc_si128(x, sd), sd), sd), sd);
+}
+// A language hash with the unknown cells it speaks of. Their cells_hash() can
+// be taken off again, which leaves what the line's choices are wherever it lies.
+template <int KW>
+inline __m128i with_unknowns(__m128i x, const std::uint64_t* words) {
+    const __m128i sd = _mm_set_epi64x(static_cast<long long>(0xD1310BA698DFB5ACULL), 0x2FFD72DBD01ADFB7LL);
+    const Cells<(KW + 1) / 2> open = line_cells<(KW + 1) / 2, KW>(words).unknown;
+    x = _mm_aesenc_si128(_mm_aesenc_si128(_mm_aesenc_si128(_mm_xor_si128(x, sd), sd), sd), sd);
+    return _mm_xor_si128(x, cells_hash(open.w[0], KW > 2 ? open.w[(KW - 1) / 2] : 0));
+}
+
 // residual_key_miss for such a line.
 template <int W, int KW>
 inline __m128i block_key(const BlockSpec& spec, int n, const std::uint64_t* words) {
@@ -2082,6 +2086,13 @@ inline __m128i load128(const void* p) { return _mm_loadu_si128(static_cast<const
 // What a line adds to the state key: residual_key_miss with the line folded in.
 inline __m128i line_share(__m128i seed, __m128i residual) {
     return _mm_aesenc_si128(_mm_aesenc_si128(_mm_xor_si128(residual, seed), seed), seed);
+}
+
+// The residual of a line_share.
+inline __m128i unshared(__m128i seed, __m128i share) {
+    for (int round = 0; round < 2; ++round)
+        share = _mm_aesdeclast_si128(_mm_aesimc_si128(_mm_xor_si128(share, seed)), _mm_setzero_si128());
+    return _mm_xor_si128(share, seed);
 }
 
 // Memo of residual_key_miss by line and content, direct-mapped: a sweep meets

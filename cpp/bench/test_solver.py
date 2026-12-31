@@ -42,6 +42,12 @@ def test_count_where_a_sweep_runs_on_before_the_estimates():
     assert "Found 141,343,572 solution" in run.stdout
 
 
+def test_count_where_states_recur_elsewhere_on_the_board():
+    """Half of the search is saved by counts of the same subproblem on other lines."""
+    run = subprocess.run(["cpp/solver", "nonograms/easy_large/36950"], cwd=ROOT, capture_output=True, text=True, check=True)
+    assert "Found 3,399,038 solution" in run.stdout
+
+
 def test_clue_numbers(tmp_path):
     """A sign, leading zeros and any blank between are read; what is no number is refused."""
     puzzle = tmp_path / "puzzle"

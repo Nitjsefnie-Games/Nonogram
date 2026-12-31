@@ -87,6 +87,7 @@ struct BlockSpec {
     struct Left { Cells<W> open, full; };
 
 private:
+    __extension__ typedef unsigned __int128 Bits;
     // A set for each of eight blocks.
     typedef std::uint64_t Lanes __attribute__((vector_size(64)));
     template <int W>
@@ -129,6 +130,19 @@ public:
         Choices<2> two_;
     };
 
+    // The members of x, a part of `of`, by their places in it.
+    template <int W>
+    static Cells<W> ranks(const Cells<W>& x, const Cells<W>& of) {
+        Cells<W> c;
+        c.w[0] = _pext_u64(x.w[0], of.w[0]);
+        if (W == 2) {
+            const Bits far = Bits{_pext_u64(x.w[W - 1], of.w[W - 1])} << __builtin_popcountll(of.w[0]);
+            c.w[0] |= static_cast<std::uint64_t>(far);
+            c.w[W - 1] = static_cast<std::uint64_t>(far >> 64);
+        }
+        return c;
+    }
+
     // n: the line's cells. False when no filling fits. With LANGUAGE, `later`
     // is set when a cell is open.
     template <bool LANGUAGE, int W>
@@ -168,7 +182,6 @@ public:
     }
 
 private:
-    __extension__ typedef unsigned __int128 Bits;
     Bits packed_ = 0;                             // the blocks as runs from cell 0 on, one blank apart
     unsigned char before_[kMaxBlocks + 1] = {};  // the cells of packed_ before each block
 
@@ -263,8 +276,8 @@ private:
     // what every member holds is xored on, and the hash of two such parts is
     // the later one's xor a mix of the other's. Neither blocks nor known cells
     // enter it: contents that leave the unknown cells the same choices hash
-    // the same (language_hash in search.cpp does this for any line). Cells
-    // count from the first open one, wherever the line was cut.
+    // the same (language_hash in search.cpp does this for any line). A cell
+    // goes by its place among the open ones, wherever the line was cut or lies.
     // starts: where each block starts in some filling; full: the known FULL
     // cells.
     template <int W>
@@ -273,7 +286,6 @@ private:
         const int blocks = c.blocks;
         const Cells<W> open = c.open;
         Cells<W> full = c.full;
-        const int origin = open.first();
         const __m128i k0 = _mm_set_epi64x(0x452821E638D01377LL, static_cast<long long>(0xBE5466CF34E90C6CULL));
         const __m128i k1 = _mm_set_epi64x(static_cast<long long>(0xC0AC29B7C97C50DDULL), 0x3F84D5B5B5470917LL);
         __m128i h[2][64 * W];  // by start, for this block and the one behind it
@@ -292,7 +304,7 @@ private:
                 for (std::uint64_t m = starts.w[w]; m != 0;) {
                     const unsigned bit = 63 - static_cast<unsigned>(__builtin_clzll(m)), t = 64 * static_cast<unsigned>(w) + bit;
                     m = _bzhi_u64(m, bit);
-                    const Cells<W> run = shr(open.below_only(t + l) ^ open.below_only(t), origin);
+                    const Cells<W> run = ranks(open.below_only(t + l) ^ open.below_only(t), open);
                     const __m128i here = _mm_xor_si128(from[behind.below_only(t + l + 1).count()],
                                                        W == 1 ? _mm_cvtsi64_si128(static_cast<long long>(run.w[0]))
                                                               : _mm_set_epi64x(static_cast<long long>(run.w[W - 1]), static_cast<long long>(run.w[0])));
