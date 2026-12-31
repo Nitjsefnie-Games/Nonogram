@@ -19,6 +19,7 @@ def load_clues(filename):
 
 
 def clues_valid(rows, cols):
-    return (sum(map(sum, rows)) == sum(map(sum, cols))
+    return (bool(rows) and bool(cols)
+            and sum(map(sum, rows)) == sum(map(sum, cols))
             and all(check_line(r, len(cols)) for r in rows)
             and all(check_line(c, len(rows)) for c in cols))
