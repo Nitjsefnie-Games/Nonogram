@@ -68,7 +68,9 @@ pgo: pgo-clean
 # Not shipped (instructions on the same six): -O2 (0 to +5%), no unrolling and no
 # SLP vectorising (+6 to +25%), vectors of 512 bits (the same code); with clang 21,
 # which is level with 17, link-time optimisation (level) and a second,
-# context-sensitive profile (-2% to level).
+# context-sensitive profile (-2% to level). Nor BOLT 19 behind it, on the solver's
+# own functions (a seventh fewer branches taken, but the cycles of four puzzles
+# within 5% either way).
 CLANG_FLAGS = -O3 -march=native -std=c++17 -Wall -Wextra -pedantic -funroll-loops -DNDEBUG
 pgo-clang: pgo-clean
 	mkdir -p $(PGO_DIR)
