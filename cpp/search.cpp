@@ -3782,9 +3782,11 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
             // contradicting FULL never lets EMPTY be assumed consistent --
             // that would mark a contradiction on a node that is merely dead.
             ProbeResult full_res, empty_res;
+            bool agree = false;
             if (engine) {
                 const auto& nx = unknown_coords[static_cast<std::size_t>(order[std::min(oi + 1, order.size() - 1)])];
                 const SweeperBase::Fills fills = state.sweeper->probe(row, col, nx.first, nx.second, skip_ok ? best_pixels : INT_MIN);
+                agree = fills.agree && state.count_mode && state.used_backtrack;
                 full_res = ProbeResult{fills.full >= 0, fills.full};
                 empty_res = ProbeResult{fills.empty >= 0, fills.empty};
             } else {
@@ -3830,6 +3832,18 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
                 // The board grew: earlier bounds no longer hold.
                 if (engine) state.sweeper->load_probes(pic, state.branch_depth, true);
                 else bounds.invalidate();
+                committed = true;
+                continue;
+            }
+
+            // Past the first branch only, where the strategy label no longer
+            // depends on it. Instructions over eight sampling seeds:
+            // medium/18297 -4.4%, hard/23210 level.
+            if (agree) {
+                state.sweeper->settle_agreed(pic, trail);
+                if (!propagate(mapped_rows, mapped_cols, pic, trail)) return true;  // dead branch
+                if (pic.is_solved()) return solve_real(mapped_rows, mapped_cols, pic, state, on_solution, trail);
+                state.sweeper->load_probes(pic, state.branch_depth, true);
                 committed = true;
                 continue;
             }
