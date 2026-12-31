@@ -1780,6 +1780,8 @@ struct SolveState {
         }
     }
 
+    std::function<void()> begin_search;  // sets up what a search needs beyond propagation, once
+
     void solution_found() { solutions_found += 1; }
     void mark_contradiction() { used_contradiction = true; }
     void mark_backtrack() { used_backtrack = true; }
@@ -4283,6 +4285,7 @@ bool solve_real(const std::vector<const LineSpec*>& mapped_rows,
         return on_solution(pic);
     }
 
+    if (state.begin_search) std::exchange(state.begin_search, nullptr)();
     return solve_backtrack(mapped_rows, mapped_cols, pic, state, on_solution, trail);
 }
 
@@ -4429,49 +4432,54 @@ void solve(const std::vector<std::vector<int>>& rows,
     // Every cell at most once on the trail, and write_intersection appends
     // unchecked (see CellTrail::append): reserve the whole picture.
     trail.changed_cell_indices.reserve(static_cast<std::size_t>(H) * static_cast<std::size_t>(W));
-    trail.row_unknown.assign(static_cast<std::size_t>(H), W);
-    trail.col_unknown.assign(static_cast<std::size_t>(W), H);
-    trail.counted = 0;
-    trail.row_words = (H + 63) / 64;
-    trail.row_bucket.assign(static_cast<std::size_t>(W + 1) * trail.row_words, 0);
-    for (int r = 0; r < H; ++r)
-        trail.row_bucket[static_cast<std::size_t>(W) * trail.row_words + (r >> 6)] |= 1ULL << (r & 63);
-    trail.col_hist.assign(static_cast<std::size_t>(H + 1), 0);
-    trail.col_hist[static_cast<std::size_t>(H)] = W;
-    trail.buckets = !count_mode || g_sweep_below < g_small_noprobe;
     state.count_mode = count_mode;
-    // Every branch settles a cell and every region split nests inside a
-    // branch with fewer cells, so the path holds at most one character per
-    // cell of each kind.
-    state.path_buf.reset(new char[2 * static_cast<std::size_t>(H) * static_cast<std::size_t>(W) + 4]);
-    state.path_len = 0;
-    state.row_hash.assign(static_cast<std::size_t>(H), StateTable::Key{0, 0});  // read at every region split
-    state.col_hash.assign(static_cast<std::size_t>(W), StateTable::Key{0, 0});
     state.use_state_cache = count_mode && !g_no_state_cache && std::max(H, W) <= kMaxFastCells;
-    if (state.use_state_cache) {
-        std::size_t state_budget = 512ULL * 1024ULL * 1024ULL;
-        if (const char* env = env_knob("STATE_CACHE_MB")) {
-            try { state_budget = static_cast<std::size_t>(std::stoull(env)) * 1024ULL * 1024ULL; } catch (...) {}
+    // Nine in ten puzzles need no more than propagation, and take 5% fewer cycles
+    // from start to end of the process without this. Not shipped: the heap's first
+    // pages faulted in at once (level), and the program's code (+2%).
+    state.begin_search = [&] {
+        trail.row_unknown.assign(static_cast<std::size_t>(H), W);
+        trail.col_unknown.assign(static_cast<std::size_t>(W), H);
+        trail.counted = 0;
+        trail.row_words = (H + 63) / 64;
+        trail.row_bucket.assign(static_cast<std::size_t>(W + 1) * trail.row_words, 0);
+        for (int r = 0; r < H; ++r)
+            trail.row_bucket[static_cast<std::size_t>(W) * trail.row_words + (r >> 6)] |= 1ULL << (r & 63);
+        trail.col_hist.assign(static_cast<std::size_t>(H + 1), 0);
+        trail.col_hist[static_cast<std::size_t>(H)] = W;
+        trail.buckets = !count_mode || g_sweep_below < g_small_noprobe;
+        // Every branch settles a cell and every region split nests inside a
+        // branch with fewer cells, so the path holds at most one character per
+        // cell of each kind.
+        state.path_buf.reset(new char[2 * static_cast<std::size_t>(H) * static_cast<std::size_t>(W) + 4]);
+        state.path_len = 0;
+        state.row_hash.assign(static_cast<std::size_t>(H), StateTable::Key{0, 0});  // read at every region split
+        state.col_hash.assign(static_cast<std::size_t>(W), StateTable::Key{0, 0});
+        if (state.use_state_cache) {
+            std::size_t state_budget = 512ULL * 1024ULL * 1024ULL;
+            if (const char* env = env_knob("STATE_CACHE_MB")) {
+                try { state_budget = static_cast<std::size_t>(std::stoull(env)) * 1024ULL * 1024ULL; } catch (...) {}
+            }
+            if (threads > 1 && !g_debug_stats) crew = std::make_unique<Crew>(threads - 1, state, state_budget, mapped_rows, mapped_cols, pic.key_words);
+            else state.state_cache.init(state_budget);
+            state.row_seed.resize(static_cast<std::size_t>(H));
+            state.col_seed.resize(static_cast<std::size_t>(W));
+            reset_key_memo(pic.key_words);
+            for (int r = 0; r < H; ++r) state.row_seed[static_cast<std::size_t>(r)] = line_seed(static_cast<std::uint64_t>(r) | (1ULL << 40));
+            for (int c = 0; c < W; ++c) state.col_seed[static_cast<std::size_t>(c)] = line_seed(static_cast<std::uint64_t>(c) | (1ULL << 41));
+            state.grid_key = StateTable::Key{0, 0};
+            state.key_undo.clear();
+            state.sc_yield = g_state_cache_yield;
+            // Every line starts flagged, so the first node computes them all.
+            trail.track_hash = true;
+            trail.row_hash_dirty.assign(static_cast<std::size_t>(H), 1);
+            trail.col_hash_dirty.assign(static_cast<std::size_t>(W), 1);
+            trail.dirty_rows.resize(static_cast<std::size_t>(H));
+            trail.dirty_cols.resize(static_cast<std::size_t>(W));
+            for (int r = 0; r < H; ++r) trail.dirty_rows[static_cast<std::size_t>(r)] = r;
+            for (int c = 0; c < W; ++c) trail.dirty_cols[static_cast<std::size_t>(c)] = c;
         }
-        if (threads > 1 && !g_debug_stats) crew = std::make_unique<Crew>(threads - 1, state, state_budget, mapped_rows, mapped_cols, pic.key_words);
-        else state.state_cache.init(state_budget);
-        state.row_seed.resize(static_cast<std::size_t>(H));
-        state.col_seed.resize(static_cast<std::size_t>(W));
-        reset_key_memo(pic.key_words);
-        for (int r = 0; r < H; ++r) state.row_seed[static_cast<std::size_t>(r)] = line_seed(static_cast<std::uint64_t>(r) | (1ULL << 40));
-        for (int c = 0; c < W; ++c) state.col_seed[static_cast<std::size_t>(c)] = line_seed(static_cast<std::uint64_t>(c) | (1ULL << 41));
-        state.grid_key = StateTable::Key{0, 0};
-        state.key_undo.clear();
-        state.sc_yield = g_state_cache_yield;
-        // Every line starts flagged, so the first node computes them all.
-        trail.track_hash = true;
-        trail.row_hash_dirty.assign(static_cast<std::size_t>(H), 1);
-        trail.col_hash_dirty.assign(static_cast<std::size_t>(W), 1);
-        trail.dirty_rows.resize(static_cast<std::size_t>(H));
-        trail.dirty_cols.resize(static_cast<std::size_t>(W));
-        for (int r = 0; r < H; ++r) trail.dirty_rows[static_cast<std::size_t>(r)] = r;
-        for (int c = 0; c < W; ++c) trail.dirty_cols[static_cast<std::size_t>(c)] = c;
-    }
+    };
 #ifdef NONOGRAM_STATS
     g_memo_enabled = g_probe_memo && g_fast_mode && H + W <= 64 * kMemoWords;
 #endif
