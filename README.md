@@ -76,10 +76,10 @@ pip install -r requirements.txt
 ## Solve a single puzzle
 
 ```
-python solver.py nonograms/trivial/basic/1
+python solver.py nonograms/trivial/1
 python solver.py path/to/puzzle --print          # stream progress + grids
 python solver.py path/to/puzzle --max 1          # stop after the first solution
-python solver.py path/to/puzzle --benchmark      # measure first-solution time
+python solver.py path/to/puzzle --benchmark      # time five full solves
 python solver.py path/to/puzzle --benchmark --runs 10
 ```
 
@@ -100,7 +100,7 @@ python webpbn.py 1 -o nonograms/foo      # save to file
 ## Harvest from webpbn
 
 `categorize.py` walks puzzle IDs on webpbn.com, downloads each one, solves it,
-and files it under `nonograms/<difficulty>/<strategy>/<id>`.
+and files it under `nonograms/<difficulty>/<id>`.
 
 ```
 python categorize.py                       # resume from webpbn_progress.txt
@@ -134,7 +134,7 @@ puzzles:
 
 ### Strategy categories
 
-Recorded in each puzzle file as a `# strategy=<name>` header (first line).
+Recorded in each puzzle file as a `# strategy=<name>` header.
 Set by which technique the solver actually had to reach for:
 
 - `basic` — solved by line-level constraint propagation alone.
@@ -159,7 +159,7 @@ Set by which technique the solver actually had to reach for:
   - otherwise picks the cell whose better-branch fills the most cells and
     recurses, larger branch first.
 - `picture.SolveState.progress_bits` — packs the DFS progress into a 64-bit
-  integer (`first_branch_failed` carries upward), so `--print` shows a
+  integer (`first_branch_done` carries upward), so `--print` shows a
   percentage of the search tree explored.
 
 ## Notes
