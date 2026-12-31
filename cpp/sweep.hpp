@@ -1164,7 +1164,7 @@ private:
     }
 
     // --- Estimates ---
-    static constexpr double kNear = 16;
+    static constexpr double kNear = 16, kApart = 6;
     static constexpr std::size_t kPartners = 32;
     // jump: an ancestor further up, so that few steps lead to any (Myers' skew-binary list).
     struct Ancestor { int parent, jump, depth; double weight; };
@@ -1211,11 +1211,13 @@ private:
     // With more samples near relatives are told apart well enough to shrink
     // their own state only, which matters where few states have most of the
     // paths: log2 of the error from 256 samples 1.7 to 1.0 on insane/7785's regions.
+    // Not shipped: kApart growing with the samples, to 9 at 2048
+    // (extreme/2712 +18% instructions over three sampling seeds).
     std::vector<Sample> sample(std::vector<Sample> in, double& total, std::size_t sampled) {
         std::sort(in.begin(), in.end(), [](const Sample& a, const Sample& b) { return a.key.a != b.key.a ? a.key.a < b.key.a : a.key.b < b.key.b; });
         std::vector<Sample> out;
         double paths = 0, meetings = 0, states = 0;
-        const double near = sampled > kSampled ? std::log2(static_cast<double>(sampled)) - 2 : 0;
+        const double near = sampled > kSampled ? kApart : 0;
         for (std::size_t i = 0, end; i < in.size(); i = end) {
             for (end = i + 1; end < in.size() && in[end].key.a == in[i].key.a && in[end].key.b == in[i].key.b; ++end) free_.push_back(in[end].frame);
             Sample s = in[i];
