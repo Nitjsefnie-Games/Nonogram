@@ -42,6 +42,15 @@ def test_count_where_a_sweep_runs_on_before_the_estimates():
     assert "Found 141,343,572 solution" in run.stdout
 
 
+def test_clue_numbers(tmp_path):
+    """A sign, leading zeros and any blank between are read; what is no number is refused."""
+    puzzle = tmp_path / "puzzle"
+    for line, found in ("+1\t0000000001 ", True), ("1  1", True), ("1a 1", False), ("1 99999999999", False), ("1 +", False):
+        puzzle.write_text(f"{line}\n---\n1\n0\n1\n")
+        run = subprocess.run(["cpp/solver", str(puzzle)], cwd=ROOT, capture_output=True, text=True, check=False)
+        assert ("Found 1 solution" in run.stdout, "invalid integer token" in run.stderr) == (found, not found)
+
+
 def test_threads_count_the_same(tmp_path):
     """On threads the tree is another each time. ThreadSanitizer exits with 66 on a race."""
     binary = str(tmp_path / "solver")

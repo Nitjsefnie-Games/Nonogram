@@ -26,8 +26,20 @@ std::string_view strip(std::string_view s) {
 std::vector<int> parse_ints(std::string_view line) {
     std::vector<int> out;
     out.reserve(line.size() / 2 + 1);
-    for (line = strip(line); !line.empty(); line = strip(line)) {
+    line = strip(line);
+    while (!line.empty()) {
+        if (is_space(line.front())) {
+            line.remove_prefix(1);
+            continue;
+        }
         std::size_t n = 0;
+        int plain = 0;  // of up to nine digits
+        while (n < line.size() && n < 9 && line[n] >= '0' && line[n] <= '9') plain = 10 * plain + (line[n++] - '0');
+        if (n > 0 && (n == line.size() || is_space(line[n]))) {
+            out.push_back(plain);
+            line.remove_prefix(n);
+            continue;
+        }
         while (n < line.size() && !is_space(line[n])) ++n;
         const std::string_view tok = line.substr(0, n);
         line.remove_prefix(n);
