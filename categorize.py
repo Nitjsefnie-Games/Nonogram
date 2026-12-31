@@ -1,14 +1,16 @@
 import re
 import subprocess
+import sys
 import time
 import os
 from datetime import datetime
 from functools import partial
 from pathlib import Path
 
+import requests
 from cpuinfo import get_cpu_info
 
-from picture import SolveStrategy
+from picture import SolverTimeout, SolveStrategy
 from puzzle_io import clues_valid, load_clues
 from search import solve_with_strategy, __version__ as SOLVER_VERSION
 from webpbn import fetch_webpbn
@@ -177,7 +179,7 @@ def categorize_and_save(puzzle_id, clue_text, rows, cols, solution_count, strate
     return f"{time_cat}/{strat_cat}"
 
 
-def solve_puzzle_text(clue_text):
+def solve_puzzle_text(clue_text, timeout_s=None):
     lines = clue_text.strip().split('\n')
 
     cols = []
@@ -196,7 +198,7 @@ def solve_puzzle_text(clue_text):
         return None, None, None, None, None
 
     start = time.perf_counter()
-    solution_count, strategy = solve_with_strategy(rows, cols)
+    solution_count, strategy = solve_with_strategy(rows, cols, timeout=timeout_s)
     elapsed = time.perf_counter() - start
 
     return solution_count, strategy, elapsed, rows, cols
@@ -207,11 +209,6 @@ _STRATEGY_NAME_TO_ENUM = {
     "contra": SolveStrategy.CONTRA,
     "backtrack": SolveStrategy.BACKTRACK,
 }
-
-
-class ExternalSolverTimeout(Exception):
-    """Raised when the external solver exceeds the configured timeout."""
-    found_solution = False  # set from the solver's partial output
 
 
 def _has_a_solution(cmd, puzzle_path, timeout_s):
@@ -239,7 +236,7 @@ def _solve_via_external(cmd, puzzle_path, timeout_s=None):
         Strategy: basic|contra|backtrack
 
     Returns (n_solutions, strategy_enum, elapsed). Raises RuntimeError on
-    non-zero exit or unparseable output. Raises ExternalSolverTimeout if
+    non-zero exit or unparseable output. Raises SolverTimeout if
     the subprocess exceeds `timeout_s` seconds (when not None).
     """
     try:
@@ -255,7 +252,7 @@ def _solve_via_external(cmd, puzzle_path, timeout_s=None):
         partial = exc.stdout or b""
         if isinstance(partial, bytes):
             partial = partial.decode(errors="replace")
-        err = ExternalSolverTimeout(
+        err = SolverTimeout(
             f"external solver {cmd!r} exceeded {timeout_s}s on {puzzle_path!r}"
         )
         # An enumerating run announces the first solution and then progress
@@ -307,7 +304,7 @@ def solve_puzzle_text_external(clue_text, puzzle_id, solver_cmd, timeout_s=None)
     by the caller — we read the rows/cols from clue_text but invoke the
     external solver on the saved file path.
 
-    Propagates `ExternalSolverTimeout` from `_solve_via_external` so the
+    Propagates `SolverTimeout` from `_solve_via_external` so the
     caller can distinguish timeout from other failures.
     """
     lines = clue_text.strip().split('\n')
@@ -599,6 +596,10 @@ def main():
         record_file(args.record[0], args.record[1])
         return
 
+    if not args.solver_cmd:
+        # numba compiles the line kernels in the first solve after an install.
+        solve_puzzle_text("1\n1\n---\n1\n1")
+
     if args.rebench:
         rebench_folder(args.rebench, set(args.exclude), solver_cmd=args.solver_cmd, repeat=args.repeat)
         return
@@ -622,13 +623,16 @@ def main():
 
         print(f"#{current_id}: ", end='', flush=True)
 
-        clue_text = fetch_webpbn(current_id)
+        try:
+            clue_text = fetch_webpbn(current_id)
+        except requests.RequestException as exc:
+            sys.exit(f"webpbn does not answer ({exc}); the next harvest asks for it again")
 
         if clue_text is None:
-            print("not found / colored")
+            # Not saved: ids past the last puzzle found may get one later.
+            print("not found / colored / hidden clue numbers")
             not_found_streak += 1
             current_id += 1
-            save_progress(current_id - 1)
             continue
 
         not_found_streak = 0
@@ -637,42 +641,33 @@ def main():
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-1]
         print(f"found [{timestamp}], solving... ", end='', flush=True)
 
-        if args.solver_cmd:
-            try:
-                solution_count, strategy, solve_time, rows, cols = (
-                    solve_puzzle_text_external(
-                        clue_text, current_id, args.solver_cmd, timeout_s=args.timeout
-                    )
+        try:
+            if args.solver_cmd:
+                solution_count, strategy, solve_time, rows, cols = solve_puzzle_text_external(
+                    clue_text, current_id, args.solver_cmd, timeout_s=args.timeout
                 )
-            except ExternalSolverTimeout as exc:
-                if getattr(exc, "found_solution", False):
-                    # Solutions exist but the enumeration did not finish:
-                    # a partially solved puzzle, kept without a header.
-                    os.makedirs(PARTIALLY_SOLVED_DIR, exist_ok=True)
-                    os.replace(f"{IN_PROGRESS_DIR}/{current_id}", f"{PARTIALLY_SOLVED_DIR}/{current_id}")
-                    print(f"timeout (>{args.timeout}s) with solutions -> partially_solved")
-                else:
-                    # No solution within the timeout: left in in_progress.
-                    print(f"timeout (>{args.timeout}s), no solution yet -> in_progress")
-                current_id += 1
-                save_progress(current_id - 1)
-                puzzles_processed += 1
-                continue
-        else:
-            solution_count, strategy, solve_time, rows, cols = solve_puzzle_text(clue_text)
+            else:
+                solution_count, strategy, solve_time, rows, cols = solve_puzzle_text(clue_text, args.timeout)
+        except SolverTimeout as exc:
+            if exc.found_solution:
+                # Solutions exist but the enumeration did not finish:
+                # a partially solved puzzle, kept without a header.
+                os.makedirs(PARTIALLY_SOLVED_DIR, exist_ok=True)
+                os.replace(f"{IN_PROGRESS_DIR}/{current_id}", f"{PARTIALLY_SOLVED_DIR}/{current_id}")
+                print(f"timeout (>{args.timeout}s) with solutions -> partially_solved")
+            else:
+                # No solution within the timeout: left in in_progress.
+                print(f"timeout (>{args.timeout}s), no solution yet -> in_progress")
+            current_id += 1
+            save_progress(current_id - 1)
+            puzzles_processed += 1
+            continue
 
         if solution_count is None:
             print("invalid clues")
             clear_in_progress(current_id)
             current_id += 1
             save_progress(current_id - 1)
-            continue
-
-        if args.timeout and solve_time > args.timeout:
-            print(f"timeout ({solve_time:.1f}s > {args.timeout}s)")
-            current_id += 1
-            save_progress(current_id - 1)
-            puzzles_processed += 1
             continue
 
         category = categorize_and_save(current_id, clue_text, rows, cols, solution_count, strategy, solve_time)

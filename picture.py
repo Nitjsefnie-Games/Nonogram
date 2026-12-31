@@ -1,4 +1,5 @@
 import os
+import time
 from collections import deque
 from enum import Enum
 
@@ -82,6 +83,14 @@ class SolveStrategy(Enum):
     BACKTRACK = "backtrack"
 
 
+class SolverTimeout(Exception):
+    """Raised when a solver exceeds the configured timeout."""
+
+    def __init__(self, message, found_solution=False):
+        super().__init__(message)
+        self.found_solution = found_solution
+
+
 class SolveState:
     PROBING_WINDOW = 100        # how many recent probes feed the yield estimate
     PROBING_THRESHOLD = 0.01    # disable probing once yield drops below this
@@ -89,7 +98,8 @@ class SolveState:
         'NONOGRAM_PROBING_MIN_SOLUTIONS',
         os.environ.get('PROBING_MIN_SOLUTIONS', '2')))
 
-    def __init__(self, print_progress=False):
+    def __init__(self, print_progress=False, timeout=None):
+        self.deadline = None if timeout is None else time.perf_counter() + timeout
         self.print_progress = print_progress
         self.depth = 0
         self.progress_bits = 0  # binary representation of progress
@@ -98,6 +108,10 @@ class SolveState:
         self.used_backtrack = False
         self.skip_probing = False
         self._probe_outcomes = deque(maxlen=self.PROBING_WINDOW)
+
+    def check_time(self):
+        if self.deadline is not None and time.perf_counter() > self.deadline:
+            raise SolverTimeout("the solve exceeded its timeout", self.solutions_found > 0)
 
     def record_probe(self, found_contradiction):
         if self.skip_probing:
