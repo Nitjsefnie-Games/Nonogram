@@ -271,13 +271,13 @@ class Sweeper final : public SweeperBase {
 #endif
             if constexpr (W == 1) return reinterpret_cast<Words>(_mm256_zextsi128_si256(hash));
             Words v{};
-            std::memcpy(&v, &hash, 16);
+            v[0] = _mm_cvtsi128_si64(hash);
+            v[1] = _mm_extract_epi64(hash, 1);
             return v;
         }
 #pragma GCC diagnostic pop
         static Line of(__m128i hash, const Set& open, const Set& full) {
-            Line l{};
-            std::memcpy(&l, &hash, 16);
+            Line l{of(hash)};
             for (int w = 0; w < W; ++w) { l.v[2 + w] = static_cast<long long>(open.w[w]); l.v[2 + W + w] = static_cast<long long>(full.w[w]); }
             return l;
         }
