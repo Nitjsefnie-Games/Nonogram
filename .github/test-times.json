@@ -2,8 +2,14 @@
   "schema_version": 2,
   "cells": {
     "ubuntu-latest-py3.15": {
+      "cpp/bench/test_docs.py": [
+        0.36
+      ],
       "cpp/bench/test_harvest.py": [
         16.62
+      ],
+      "cpp/bench/test_python_solver.py": [
+        5.7
       ],
       "cpp/bench/test_solver.py": [
         10.43,
