@@ -1,4 +1,5 @@
 import argparse
+import os
 import time
 import sys
 from os import listdir
@@ -133,4 +134,12 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        try:
+            main()
+        finally:
+            sys.stdout.flush()
+    except BrokenPipeError:
+        # The reader has gone; the flush at exit must not fail on the pipe again.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)

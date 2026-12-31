@@ -1,4 +1,5 @@
 """The Python solver and its command line."""
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -54,3 +55,13 @@ def test_options_may_stand_before_the_file(two_ways, options, found):
 def test_benchmark_solves_as_often_as_asked(two_ways):
     run = subprocess.run([sys.executable, "solver.py", two_ways, "--benchmark", "--runs", "3"], cwd=ROOT, capture_output=True, text=True, check=True)
     assert "Run 3:" in run.stdout and "Run 4:" not in run.stdout and "Solutions: 2\n" in run.stdout
+
+
+@pytest.mark.parametrize("options", [["--print"], ["--help"]])
+def test_a_reader_that_has_seen_enough_ends_the_solver_quietly(two_ways, options):
+    """`solver.py puzzle --print | head`"""
+    read, write = os.pipe()
+    os.close(read)
+    run = subprocess.run([sys.executable, "solver.py", two_ways, *options], cwd=ROOT, stdout=write, stderr=subprocess.PIPE, text=True, check=False)
+    os.close(write)
+    assert run.stderr == ""
