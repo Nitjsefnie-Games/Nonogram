@@ -375,7 +375,10 @@ constexpr double kSweepHopeless = 2.0;
 // short from 32 samples. Not shipped: more samples before any run
 // (hard/30532 eight times the instructions); only once one outran its estimate
 // (extreme/30254 193G instructions against 102G, medium/18297 20.7G against
-// 19.3G, but hard/3867 16.7G against 18.4G and extreme/2712 553G against 705G).
+// 19.3G, but hard/3867 16.7G against 18.4G and extreme/2712 553G against 705G);
+// the coarser estimate averaged into the finer one (hard/3867 +4%, four others
+// level, 8 seeds); more samples before a trial is given up (five corpus
+// puzzles level over 8 seeds, extreme/2712 and extreme/30254 over 4).
 constexpr std::size_t kFiner = 8;
 constexpr double kFinerPays = 3.0, kFinerWorth = 10.0, kSweepOutran = 1.5, kSweepFar = 8.0;
 // The deviation of log2(nodes / estimate) at 32, 256 and 2048 samples.
