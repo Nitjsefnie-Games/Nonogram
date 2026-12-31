@@ -862,7 +862,9 @@ private:
     // lookups), or first those in their key's first slot. Nor a memo of the
     // cells that force nothing in a line as it was before the settle, which
     // can answer 36 to 60% of the lookups: the misses stay, and cycles grow by
-    // 7 to 24% on four puzzles.
+    // 7 to 24% on four puzzles. Nor settling a line's first cell without a
+    // branch, as half of the lookups force nothing (a seventh fewer mispredicted
+    // branches, but medium/18297 +5% cycles, hard/3867 +8%).
     template <bool ALONG>
     __attribute__((always_inline)) bool answer(Settle& x, int s) {
         const Frame f = x.f;
@@ -1037,7 +1039,10 @@ private:
     }
 
     // The first line, then its first open cell. Not shipped: first the cells of
-    // the line that last had a dead value (lookups: medium/18297 +7%, hard/3867 level).
+    // the line that last had a dead value (lookups: medium/18297 +7%, hard/3867
+    // level); the cell or the line whose lines ended the most settles lately,
+    // though medium/18297 finds only 2% of its states in the table (instructions
+    // 1.8 to 6.7 times).
     static int first_line(int dir, const Set& lines) { return dir & 1 ? lines.last() : lines.first(); }
 
     // Splits off `left`, lines the sweep goes along, their first independent

@@ -373,7 +373,9 @@ constexpr double kSpread[] = {2.0, 1.4, 0.9};
 // Measured on the corpus: racing two directions to the end instead of one,
 // hard/3867 slower and medium/18297 1.5x the nodes; no size limit,
 // easy_large/27174 -33% instructions but medium/18297 2.5x, easy_large/32291 7x
-// and hard/30532 60x.
+// and hard/30532 60x. Sweeping the root in its best direction would save
+// hard/3867 a third of its instructions and insane/7785 a fifth, but from 2048
+// samples hard/3867's second best, four times as long, is thought the best.
 constexpr int kTrialBelow = 800;
 constexpr double kTrialCap = 3.0;
 constexpr std::uint64_t kTrialStart = 10000;
