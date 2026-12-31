@@ -1173,6 +1173,41 @@ private:
         std::uint64_t own[LW], rest[LW], cross[LW];
 #pragma GCC unroll 2
         for (int w = 0; w < LW; ++w) { own[w] = start.w[w]; rest[w] = left.w[w] ^ start.w[w]; cross[w] = start_cross.w[w]; }
+#ifdef __AVX512F__
+        // Eight lines at a time, as whether a line is joined is hard to predict:
+        // cycles hard/3867 -3%, medium/38332 -3%, medium/18297, hard/23210 and
+        // easy_large/7382 -1 to +2%.
+        __m512i joined[LW];
+#pragma GCC unroll 2
+        for (int w = 0; w < LW; ++w) joined[w] = _mm512_set1_epi64(static_cast<long long>(cross[w]));
+        for (bool grew = true; grew;) {
+            grew = false;
+#pragma GCC unroll 2
+            for (int b = 0; b < LW; ++b) {
+                for (std::uint64_t m = rest[b]; m != 0;) {
+                    const int at = __builtin_ctzll(m) & ~7;
+                    const __mmask8 here = static_cast<__mmask8>(rest[b] >> at);
+                    m &= ~(std::uint64_t{0xFF} << at);
+                    __m512i open[LW];
+                    __mmask8 meets = 0;
+#pragma GCC unroll 2
+                    for (int w = 0; w < LW; ++w) {
+                        open[w] = _mm512_load_si512(f.open + w * lines_ + 64 * b + at);
+                        meets = static_cast<__mmask8>(meets | _mm512_test_epi64_mask(open[w], joined[w]));
+                    }
+                    meets &= here;
+                    if (meets == 0) continue;
+#pragma GCC unroll 2
+                    for (int w = 0; w < LW; ++w) joined[w] = _mm512_or_si512(joined[w], _mm512_set1_epi64(_mm512_mask_reduce_or_epi64(meets, open[w])));
+                    own[b] |= static_cast<std::uint64_t>(meets) << at;
+                    rest[b] ^= static_cast<std::uint64_t>(meets) << at;
+                    grew = true;
+                }
+            }
+        }
+#pragma GCC unroll 2
+        for (int w = 0; w < LW; ++w) cross[w] = static_cast<std::uint64_t>(_mm_cvtsi128_si64(_mm512_castsi512_si128(joined[w])));
+#else
         for (bool grew = true; grew;) {
             grew = false;
 #pragma GCC unroll 2
@@ -1191,6 +1226,7 @@ private:
                 }
             }
         }
+#endif
         Region c{};
 #pragma GCC unroll 2
         for (int w = 0; w < LW; ++w) { c.lines[along_].w[w] = own[w]; c.lines[1 - along_].w[w] = cross[w]; left.w[w] = rest[w]; }
