@@ -42,6 +42,18 @@ def test_count_where_a_sweep_runs_on_before_the_estimates():
     assert "Found 141,343,572 solution" in run.stdout
 
 
+def test_threads_count_the_same(tmp_path):
+    """On threads the tree is another each time. ThreadSanitizer exits with 66 on a race."""
+    binary = str(tmp_path / "solver")
+    sources = [f"cpp/{name}.cpp" for name in ("main", "lines", "picture", "puzzle_io", "search")]
+    assert passes("g++", "-O1", "-fsanitize=thread", "-march=native", "-std=c++17", *sources, "-o", binary)
+    for puzzle, count, megabytes in (("trivial/35648", "2,378,430", "0"), ("hard/30532", "2,241,231,360,000", "0"), ("hard/30532", "2,241,231,360,000", "512")):
+        env = {**os.environ, "NONOGRAM_STATE_CACHE_MB": megabytes}
+        run = subprocess.run([binary, f"nonograms/{puzzle}", "--threads", "4"], cwd=ROOT, env=env, capture_output=True, text=True, check=False)
+        assert run.returncode == 0, run.stderr
+        assert f"Found {count} solution" in run.stdout
+
+
 def test_block_solver(tmp_path):
     binary = str(tmp_path / "blocks_test")
     assert passes("g++", "-O2", "-march=native", "-std=c++17", "cpp/bench/blocks_test.cpp", "-o", binary)

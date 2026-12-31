@@ -16,7 +16,7 @@
 namespace {
 
 void print_usage(std::FILE* stream) {
-    std::fprintf(stream, "Usage: solver <puzzle_file> [--print] [--max N] [--print-every N]\n");
+    std::fprintf(stream, "Usage: solver <puzzle_file> [--print] [--max N] [--print-every N] [--threads N]\n");
     std::fprintf(stream, "\n");
     std::fprintf(stream, "Puzzle file format:\n");
     std::fprintf(stream, "  Row clues (one per line, space-separated numbers)\n");
@@ -34,6 +34,9 @@ void print_usage(std::FILE* stream) {
     std::fprintf(stream, "                   puzzles stop at a different point. Ignored by --anytime\n");
     std::fprintf(stream, "  --print-every N  Log count + rate + elapsed every N solutions\n");
     std::fprintf(stream, "                   (default: progressive batches starting at 10, x1.1)\n");
+    std::fprintf(stream, "  --threads N      Count long puzzles on N threads (default 1): sooner, for\n");
+    std::fprintf(stream, "                   more processor time in all. No use with --print, --max\n");
+    std::fprintf(stream, "                   and --anytime, which visit the solutions one by one\n");
 }
 
 // Format an integer with comma thousands separators (e.g. 30000 -> "30,000").
@@ -122,6 +125,7 @@ int main(int argc, char** argv) {
     long long print_every = 0;     // 0 = use progressive default
     bool anytime = false;          // keep lookahead probing on for whole search
     double balance_k = 0.0;        // --balance K: K*min - max branch score
+    int threads = 1;               // --threads N: of count mode
     long long estimate_dives = 0;  // >0: Knuth-estimate solution count, don't solve
 
     for (int i = 1; i < argc; ++i) {
@@ -156,6 +160,14 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "--balance: invalid number: %s\n", e.what());
                 return 1;
             }
+        } else if (std::strcmp(a, "--threads") == 0) {
+            char* end = nullptr;
+            const long n = i + 1 < argc ? std::strtol(argv[++i], &end, 10) : 0;
+            if (end == nullptr || *end != '\0' || n < 1 || n > 256) {
+                std::fprintf(stderr, "--threads requires a number from 1 to 256\n");
+                return 1;
+            }
+            threads = static_cast<int>(n);
         } else if (std::strcmp(a, "--max") == 0) {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "--max requires a value\n");
@@ -356,7 +368,7 @@ int main(int argc, char** argv) {
     const bool count_mode = !print_progress && !have_max && !anytime;
     std::string count_str;
     if (count_mode) set_progress_interval(60.0);
-    solve(clues.rows, clues.cols, callback, &strategy, anytime, balance_k, count_mode, &count_str);
+    solve(clues.rows, clues.cols, callback, &strategy, anytime, balance_k, count_mode, &count_str, threads);
 
     auto end = std::chrono::steady_clock::now();
     double elapsed = std::chrono::duration<double>(end - start).count();

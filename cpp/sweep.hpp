@@ -211,6 +211,8 @@ public:
     // each two neighbours that take fewer states the other way round, for this
     // sweep and those after it. True when it swapped any.
     virtual bool tune(int dir, std::size_t sampled) = 0;
+    // Takes over the orders of another sweeper of the same picture.
+    virtual void follow(const SweeperBase& other) = 0;
     // Back to the lines as they lie, in every direction.
     virtual void untune() = 0;
 
@@ -345,7 +347,7 @@ public:
         if (wide_) return wider_->run();
         start(st_.sweep_dir);
         copy(frame(0), frame(1), root_);
-        return node(1, 2, 3, root_);
+        return st_.crew != nullptr ? node<true>(1, 2, 3, root_) : node<false>(1, 2, 3, root_);
     }
 
     // A sweep's nodes come in layers, by their first unknown cell. Of each
@@ -408,6 +410,16 @@ public:
         drop(first);
         drop(second);
         return swapped;
+    }
+    void follow(const SweeperBase& other) override {
+        const Sweeper& o = static_cast<const Sweeper&>(other);
+        std::memcpy(orders_, o.orders_, sizeof orders_);
+        std::copy_n(o.all_ends_[0], 4 * kMaxFastCells, all_ends_[0]);
+        if constexpr (W < LW) {
+            if (!o.wider_) return;
+            if (!wider_) wider_ = std::make_unique<Sweeper<KW, LW>>(st_, *specs_[0], *specs_[1], budget_);
+            wider_->follow(*o.wider_);
+        }
     }
     void untune() override {
         for (int dir = 0; dir < 4; ++dir) {
@@ -886,7 +898,7 @@ private:
         std::uint64_t unknown = 0;
         for (int w = 0; w < KW; ++w) unknown |= k[w] & kUnknownBits;
         unpack(k, static_cast<std::size_t>(n), cells);
-        solve_line_batch(cells, 1, static_cast<std::size_t>(n), k, *spec.automaton, res_, unknown != 0, &g_line_memo[static_cast<std::size_t>(s == 0 ? i : n_[0] + i)]);
+        solve_line_batch(cells, 1, static_cast<std::size_t>(n), k, *spec.automaton, res_, unknown != 0, &st_.line_memo[s == 0 ? i : n_[0] + i]);
         for (const int enc : res_.deductions) {
             const int p = deduce_pos(enc);
             e.delta[p >> 5] ^= static_cast<std::uint64_t>(UNKNOWN ^ deduce_val(enc)) << (2 * (p & 31));
@@ -1364,6 +1376,7 @@ private:
     // value medium/18297, hard/3867 and hard/23210 +40 to +70%, from one in 16 or
     // 64 level). Nor such clauses for whole dead subtrees, resolved back to the
     // branch (medium/18297 11% fewer of them, nodes level).
+    template <bool CREW>
     bool node(int at, int spare, int free, const Region& rg, int from = -1) {
         Frame f = frame(at), g = frame(spare);
         Set left = f.h->live[along_] & rg.lines[along_];
@@ -1378,7 +1391,7 @@ private:
         const std::size_t path_at_entry = st_.path_len, marks_at_entry = marks_.size();
         const bool latched = st_.skip_probing;
         ++st_.state_lookups;
-        if (const StateTable::Slot* const hit = st_.state_cache.find(key)) {
+        if (const StateTable::Slot* const hit = CREW ? st_.state_cache.find_shared(key) : st_.state_cache.find(key)) {
             ++st_.state_hits;
             st_.state_cache.used(hit);
             st_.result = st_.state_cache.count(hit);
@@ -1388,7 +1401,7 @@ private:
         Set rest = left;
         const Region first = component(f, rest, rg);
         if (rest.any()) {
-            if (!split(at, spare, free, first, rest, total, rg)) return false;
+            if (!split<CREW>(at, spare, free, first, rest, total, rg)) return false;
         } else {
             bool open = outlives_last_end(f, g, at, spare, rg);
             if (open) {
@@ -1403,10 +1416,10 @@ private:
             while (open) {
                 if (st_.node_limit && ++st_.nodes > st_.node_limit) return false;
                 if (g_stop_requested) {
-                    g_stop_path = st_.path_string();
+                    if (!CREW || st_.helper == 0) g_stop_path = st_.path_string();
                     return false;
                 }
-                if (st_.branch_nodes > st_.race_limit) {
+                if (st_.branch_nodes > st_.race_limit.load(std::memory_order_relaxed) && !(CREW && goes_on(st_))) {
                     st_.race_abort = true;
                     return false;
                 }
@@ -1416,7 +1429,7 @@ private:
                 const int cell = first_cell(f, line);
                 const int row = along_ == 0 ? line : cell, col = along_ == 0 ? cell : line;
                 if (g_debug_stats) ++g_stat_nodes;
-                if ((++st_.branch_nodes & 0xFFFF) == 0 && g_progress_interval > 0.0) maybe_print_progress();
+                if ((++st_.branch_nodes & 0xFFFF) == 0 && g_progress_interval > 0.0 && !(CREW && st_.helper != 0)) maybe_print_progress();
                 // Both values are settled before either is searched, the second
                 // in this node's frame: their entries of the state table,
                 // mostly in no cache, arrive meanwhile.
@@ -1427,7 +1440,7 @@ private:
                 const bool full = ok & 1, empty = ok & 2;
                 if (full && empty) {
                     prefetch_state(f, rg);
-                    if (!branch(spare, at, free, rg, total, line)) return false;
+                    if (!branch<CREW>(spare, at, free, rg, total, line)) return false;
                     break;
                 }
                 if (!full && !empty) {
@@ -1452,7 +1465,7 @@ private:
                 const StateTable::Key k = state_key(f, rg);
                 if (st_.branch_depth - depth_at_entry > 3 && (k.b >> 32 & 15) != 0) continue;
                 ++st_.state_lookups;
-                if (const StateTable::Slot* const hit = st_.state_cache.find(k)) {
+                if (const StateTable::Slot* const hit = CREW ? st_.state_cache.find_shared(k) : st_.state_cache.find(k)) {
                     ++st_.state_hits;
                     st_.state_cache.used(hit);
                     explored(st_.branch_depth);
@@ -1462,7 +1475,7 @@ private:
                 marks_.push_back(Mark{k, st_.branch_nodes});
             }
             for (; marks_.size() > marks_at_entry; marks_.pop_back())
-                st_.state_evictions += st_.state_cache.insert(marks_.back().key, total, st_.branch_nodes - marks_.back().nodes);
+                st_.state_evictions += insert<CREW>(marks_.back().key, total, st_.branch_nodes - marks_.back().nodes);
             if (latched) {
                 for (std::uint64_t n = st_.branch_depth - depth_at_entry; ; --n) {
                     st_.note_latched_subtree(total == 0);
@@ -1478,9 +1491,11 @@ private:
             st_.path_len = path_at_entry;
         }
         copy_words(st_.result, total);
-        st_.state_evictions += st_.state_cache.insert(key, total, st_.branch_nodes - nodes_at_entry);
+        st_.state_evictions += insert<CREW>(key, total, st_.branch_nodes - nodes_at_entry);
         return true;
     }
+    template <bool CREW>
+    bool insert(StateTable::Key k, u128 count, std::uint64_t nodes) { return CREW ? st_.state_cache.insert_shared(k, count, nodes) : st_.state_cache.insert(k, count, nodes); }
     // The cell where a search last ended, both its values dead, often ends the
     // next one too, before the sweep gets there. False when it ends the search
     // of frame f; with one value dead f goes on with the other. A test that
@@ -1491,7 +1506,7 @@ private:
     // (medium/18297 -14%, -11%, -7%); branching on the cell instead of testing
     // it (hard/3867 seven times the instructions).
     static constexpr int kEndPays = 5;
-    bool outlives_last_end(Frame& f, Frame& g, int& at, int& spare, const Region& rg) {
+    __attribute__((always_inline)) bool outlives_last_end(Frame& f, Frame& g, int& at, int& spare, const Region& rg) {
         if (credit_ < 0 && (++untested_ & 63) != 0) return true;
         const End e{last_end_.row - base_[0], last_end_.col - base_[1], last_end_.likely};
         if (e.row < 0 || e.col < 0 || e.row >= span_[0] || e.col >= span_[1]) return true;
@@ -1513,12 +1528,19 @@ private:
     }
 
     // The two searches below a node that branched on a cell of `line`, in frames `full` and `empty`.
+    // The threads of a crew part here, each taking the values its own way round.
+    template <bool CREW>
     bool branch(int full, int empty, int free, const Region& rg, u128& total, int line) {
+        int first = 0;
+        if (CREW && st_.helper != 0) {
+            first = st_.helper == 1 ? 1 : static_cast<int>(_mm_cvtsi128_si64(frame(full).h->key) >> st_.helper) & 1;
+            if (first == 1) std::swap(full, empty);
+        }
         for (int i = 0; i < 2; ++i) {
             const double mass = g_explored_mass;
             ++st_.branch_depth;
-            st_.path_push(i == 0 ? '0' : '1');
-            if (!(i == 0 ? node(full, free, free + 1, rg, line) : node(empty, full, free, rg, line))) return false;
+            st_.path_push(i == first ? '0' : '1');
+            if (!(i == 0 ? node<CREW>(full, free, free + 1, rg, line) : node<CREW>(empty, full, free, rg, line))) return false;
             st_.path_pop();
             if (g_explored_mass == mass) explored(st_.branch_depth);
             --st_.branch_depth;
@@ -1530,6 +1552,7 @@ private:
     }
 
     // Counts the regions of a node one by one: `first`, and those of the rows in `rest`.
+    template <bool CREW>
     __attribute__((noinline)) bool split(int at, int spare, int free, const Region& first, Set rest, u128& total, const Region& rg) {
         const Frame f = frame(at);
         ++st_.regions_split;
@@ -1538,13 +1561,14 @@ private:
         const double mass = g_explored_mass, scale = g_mass_scale;
         g_mass_scale = scale / static_cast<double>(parts.size());
         total = 1;
+        if (CREW && st_.helper != 0) std::rotate(parts.begin(), parts.begin() + st_.helper % static_cast<int>(parts.size()), parts.end());
         for (std::size_t i = 0; i < parts.size() && total != 0; ++i) {
             ++st_.region_calls;
             st_.path_push(static_cast<char>('a' + (i & 15)));
             // The regions share no line, so each is searched on the frame the
             // one before it left.
             parts[i].base = _mm_sub_epi64(f.h->key, region_key(f, parts[i]));
-            if (!node(at, spare, free, parts[i])) return false;
+            if (!node<CREW>(at, spare, free, parts[i])) return false;
             st_.path_pop();
             total *= st_.result;
         }
@@ -1625,7 +1649,7 @@ private:
             st_.branch_nodes += states.size();
             if (g_debug_stats) g_stat_nodes += states.size();
             for (const Sample& s : states) {
-                if (st_.state_cache.find(s.key)) {
+                if (st_.state_cache.find_any(s.key)) {
                     free_.push_back(s.frame);
                     continue;
                 }

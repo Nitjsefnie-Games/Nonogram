@@ -17,8 +17,10 @@
 #include <x86intrin.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -32,10 +34,12 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <random>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -619,8 +623,8 @@ inline void stamp_cell(int row, int col) {
     }
 }
 // Fraction of the search space completed so far; see SolveState::branch_depth.
-double g_explored_mass = 0.0;
-volatile std::sig_atomic_t g_stop_requested = 0;
+thread_local double g_explored_mass = 0.0;  // a helper's (see crew.hpp) is of no use
+std::atomic<int> g_stop_requested{0};
 std::string g_stop_path;  // SolveState::path_string() when the stop was taken
 // Periodic progress line (see set_progress_interval).
 double g_progress_interval = 0.0;
@@ -630,7 +634,7 @@ std::chrono::steady_clock::time_point g_progress_start, g_progress_next;
 // children summed (a node adds each child's count as it returns and takes
 // its own total back when it returns to its parent, so nothing is counted
 // twice; a region split's product joins only once the split is complete).
-u128 g_counted_so_far = 0;
+thread_local u128 g_counted_so_far = 0;
 bool g_first_solution_printed = false;
 
 std::string u128_str(u128 v) {
@@ -686,7 +690,7 @@ inline double half_pow(std::uint64_t d) {
 // Leaf mass is scaled by 1/k inside a k-region split (each region search
 // sums to the split node's whole share on its own), so the fraction reads
 // right mid-search too.
-double g_mass_scale = 1.0;
+thread_local double g_mass_scale = 1.0;
 
 // Clues of the puzzle being solved (stats build: search-area report).
 const std::vector<std::vector<int>>* g_row_clues = nullptr;
@@ -1050,6 +1054,27 @@ std::vector<std::uint64_t> g_line_memo_arena;
 // of shifting, so its loop holds no shift count.
 std::vector<std::uint64_t> g_cross_xor;
 
+// The sweep memos: a row has W cells, a column H, n + 1 words of forward and of
+// backward states each. Invalid until the line's first solve; content-checked
+// against the key after that. Only lines with an automaton have a use for them.
+LineSweepMemo* lay_out_memos(const std::vector<const LineSpec*>& mapped_rows, const std::vector<const LineSpec*>& mapped_cols,
+                             std::vector<LineSweepMemo>& memo, std::vector<std::uint64_t>& arena) {
+    const std::size_t H = mapped_rows.size(), W = mapped_cols.size();
+    memo.assign(H + W, LineSweepMemo{});
+    std::size_t words = 0;
+    for (const LineSpec* s : mapped_rows) if (s->automaton) words += 2 * (W + 1);
+    for (const LineSpec* s : mapped_cols) if (s->automaton) words += 2 * (H + 1);
+    arena.assign(words, 0);
+    std::uint64_t* p = arena.data();
+    for (std::size_t i = 0; i < H + W; ++i) {
+        if (!(i < H ? mapped_rows[i] : mapped_cols[i - H])->automaton) continue;
+        const std::size_t n = (i < H ? W : H) + 1;
+        memo[i].fwd = p; p += n;
+        memo[i].bwd = p; p += n;
+    }
+    return memo.data();
+}
+
 // Each line's tag (its spec id, columns flagged) and the tag's hash multiply.
 void set_line_tags(const std::vector<const LineSpec*>& mapped_rows, const std::vector<const LineSpec*>& mapped_cols) {
     g_row_tag.resize(mapped_rows.size());
@@ -1058,23 +1083,7 @@ void set_line_tags(const std::vector<const LineSpec*>& mapped_rows, const std::v
     g_col_tag.resize(mapped_cols.size());
     for (std::size_t i = 0; i < mapped_cols.size(); ++i)
         g_col_tag[i] = FastLineCache::tag_mul(static_cast<std::uint16_t>(mapped_cols[i]->id * 2 + g_tag_col_bit));
-    // The sweep memos: a row has W cells, a column H, n + 1 words of
-    // forward and of backward states each. Invalid until the line's first
-    // solve; content-checked against the key after that.
-    // Only lines with an automaton have a use for them.
-    const std::size_t H = mapped_rows.size(), W = mapped_cols.size();
-    g_line_memo.assign(H + W, LineSweepMemo{});
-    std::size_t words = 0;
-    for (const LineSpec* s : mapped_rows) if (s->automaton) words += 2 * (W + 1);
-    for (const LineSpec* s : mapped_cols) if (s->automaton) words += 2 * (H + 1);
-    g_line_memo_arena.assign(words, 0);
-    std::uint64_t* p = g_line_memo_arena.data();
-    for (std::size_t i = 0; i < H + W; ++i) {
-        if (!(i < H ? mapped_rows[i] : mapped_cols[i - H])->automaton) continue;
-        const std::size_t n = (i < H ? W : H) + 1;
-        g_line_memo[i].fwd = p; p += n;
-        g_line_memo[i].bwd = p; p += n;
-    }
+    lay_out_memos(mapped_rows, mapped_cols, g_line_memo, g_line_memo_arena);
     const std::size_t lines = std::max(mapped_rows.size(), mapped_cols.size());
     g_cross_xor.resize(2 * lines);
     for (std::size_t i = 0; i < lines; ++i) {
@@ -1348,6 +1357,18 @@ public:
     static constexpr std::uint64_t kWorkMask = 0xFFULL << 56, kKeyMask = 0xFFFFFFULL << 32, kFar = 1ULL << 31;
     static constexpr std::uint64_t kAge = 2, kHitWorth = 12;
 
+    // From now on the table is one that other threads use too (see crew.hpp).
+    struct Shared;
+    void share(Shared& table);
+    __attribute__((noinline)) const Slot* find_shared(Key k);
+    __attribute__((noinline)) bool insert_shared(Key k, u128 count, std::uint64_t work_nodes);
+    // For either kind of table.
+    const Slot* find_any(Key k) { return shared_ != nullptr ? find_shared(k) : find(k); }
+    bool insert_any(Key k, u128 count, std::uint64_t work_nodes) { return shared_ != nullptr ? insert_shared(k, count, work_nodes) : insert(k, count, work_nodes); }
+    void look_again();  // once it has grown
+    bool wants_growth = false;
+    std::atomic<std::uint64_t>* on_growth = nullptr;  // set to zero when it does
+
     // Starts at kMinSlots and grows when three quarters full up to the budget,
     // so a puzzle with a few hundred nodes never touches (or zeroes) the
     // budget. Growing when half full, medium/38332 took 6% more cycles.
@@ -1357,6 +1378,7 @@ public:
         while (max_slots_ * 2 <= want) max_slots_ *= 2;
         nslots_ = kMinSlots;
         slots_.assign(nslots_);
+        base_ = &slots_[0];
         mask_ = nslots_ / kWindow - 1;
         count_ = 0;
     }
@@ -1447,8 +1469,10 @@ private:
     static constexpr std::size_t kCheapSlots = std::size_t{1} << 19;  // 8 MB
     static constexpr std::uint64_t kHitPays = 16;
 
-    Slot* line(std::uint64_t h) { return &slots_[(static_cast<std::size_t>(h) & mask_) * kWindow]; }
-    const Slot* line(std::uint64_t h) const { return &slots_[(static_cast<std::size_t>(h) & mask_) * kWindow]; }
+    Slot* line(std::uint64_t h) { return &base_[(static_cast<std::size_t>(h) & mask_) * kWindow]; }
+    const Slot* line(std::uint64_t h) const { return &base_[(static_cast<std::size_t>(h) & mask_) * kWindow]; }
+
+    std::uint64_t far_place();
 
     // A full table grows past kCheapSlots only while enough of what it stores is
     // asked for again: medium/18297 hits 2% of its states, the others 10 to 50%.
@@ -1478,6 +1502,7 @@ private:
         crowded_ = false;
         mask_ = nslots_ / kWindow - 1;
         slots_.assign(nslots_);
+        base_ = &slots_[0];
         count_ = 0;
         for (const Slot& s : old) if (s.key != 0) place(s);
     }
@@ -1509,6 +1534,10 @@ private:
     }
 
     HugeArray<Slot> slots_;
+    Slot* base_ = nullptr;      // slots_, or those of shared_
+    Shared* shared_ = nullptr;
+    Slot found_{};              // what find_shared() found, its count in far_[0] if kFar
+    std::uint64_t uncounted_ = 0;  // entries shared_ has not been told of
     std::vector<u128> far_;                // the counts of kFar and more
     std::vector<std::uint64_t> free_far_;  // the places in it not in use
     std::size_t nslots_ = 0, mask_ = 0, count_ = 0, max_slots_ = 0;
@@ -1532,6 +1561,10 @@ inline StateTable::Key line_seed(std::uint64_t tag) {
 // ---------------------------------------------------------------------------
 
 class SweeperBase;
+
+class Crew;
+struct SolveState;
+bool goes_on(SolveState& st);
 
 struct SolveState {
 
@@ -1645,7 +1678,11 @@ struct SolveState {
     int sweep_dir = -1;
     std::shared_ptr<SweeperBase> sweeper;  // made at the first sweep, on lines the state cache takes
     int sweep_pref = 0;             // the direction that won last
-    std::uint64_t race_limit = ~0ULL;  // branch_nodes past which a sweep on trial gives up
+    std::atomic<std::uint64_t> race_limit{~0ULL};  // branch_nodes past which a sweep on trial gives up unless goes_on()
+    Crew* crew = nullptr;            // with --threads
+    int helper = 0;                  // which of its helpers this is the state of, 0 for none
+    std::uint64_t last_node = ~0ULL;  // with a crew: race_limit but for its calls
+    LineSweepMemo* line_memo = g_line_memo.data();
     bool race_abort = false;
     double last_sweep = 0;           // branch nodes of the last region that a sweep finished, its race included
     bool on_trial = false;           // in the sweep of a region past kSweepBelow
@@ -2932,6 +2969,8 @@ void make_sweeper(SolveState& state, int key_words, const std::vector<const Line
     }
 }
 
+#include "crew.hpp"
+
 // Counts the current region by a row or column sweep. The direction that won
 // last goes first (see kSweepAgain); a region that takes more is estimated in
 // all four, and they take turns (see kSweepLoyal). With `trial` the sweep itself
@@ -2975,7 +3014,7 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
         const std::uint64_t left = stop_at - std::min(stop_at, state.branch_nodes);
         state.race_limit = budget < static_cast<double>(left) ? state.branch_nodes + static_cast<std::uint64_t>(budget) : stop_at;
         state.sweep_dir = dir;
-        const bool done = sweeper ? sweeper->run() : solve_backtrack(mapped_rows, mapped_cols, pic, state, on_solution, trail);
+        const bool done = sweeper ? (state.crew ? state.crew->run(*sweeper, pic) : sweeper->run()) : solve_backtrack(mapped_rows, mapped_cols, pic, state, on_solution, trail);
         state.sweep_dir = -1;
         state.race_limit = ~0ULL;
         if (done) {
@@ -3024,7 +3063,11 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
         double least = trial ? static_cast<double>(stop_at - std::min(stop_at, state.branch_nodes)) / kSweepHopeless : HUGE_VAL;
         double best = HUGE_VAL;
         const std::uint64_t before = state.branch_nodes;
-        for (int i = 0; i < 4 && !over; ++i) {
+        if (state.crew) {
+            state.crew->estimate(*sweeper, pic, {0, 1, 2, 3}, kSweepHopeless * least, SweeperBase::kSampled, cost);
+            best = *std::min_element(cost, cost + 4);
+        }
+        for (int i = 0; i < 4 && !over && !state.crew; ++i) {
             const int dir = state.sweep_pref ^ i;
             if (sweeper) {
                 // The estimates left would take more nodes than the best sweep so far.
@@ -3086,10 +3129,11 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
             for (int d = 0; d < 4; ++d) was[d] = due(d, age[d]);
             int order[] = {0, 1, 2, 3};
             std::sort(order, order + 4, [&](int a, int b) { return was[a] < was[b]; });
-            for (const int d : order) {
-                if (was[d] > kSweepFar * least) break;
+            const std::vector<int> near(order, std::find_if(order, order + 4, [&](int d) { return was[d] > kSweepFar * least; }));
+            if (state.crew) state.crew->estimate(*sweeper, pic, near, kSweepHopeless * best, sampled, cost);
+            for (const int d : near) {
                 age[d] = 0;
-                cost[d] = sweeper->estimate(d, kSweepHopeless * best, sampled);
+                if (!state.crew) cost[d] = sweeper->estimate(d, kSweepHopeless * best, sampled);
                 best = std::min(best, cost[d]);
                 if (d == won) cost[d] /= kSweepLoyal;
             }
@@ -3564,7 +3608,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
         if (cache_this_node) {
             ++state.state_lookups;
             if (g_debug_stats) ++g_stat_sc_lookups[nb];
-            const StateTable::Slot* const hit = state.state_cache.find(state_key);
+            const StateTable::Slot* const hit = state.state_cache.find_any(state_key);
             if (hit) {
                 ++state.state_hits;
                 const std::uint64_t saved = StateTable::decode_work(StateTable::work(hit));
@@ -3660,7 +3704,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
             g_mass_scale = scale_at_split;
             g_explored_mass = mass_at_split + half_pow(static_cast<std::uint64_t>(state.branch_depth)) * scale_at_split;
             if (cache_this_node) {
-                if (state.state_cache.insert(state_key, total, state.branch_nodes - nodes_at_entry)) ++state.state_evictions;
+                if (state.state_cache.insert_any(state_key, total, state.branch_nodes - nodes_at_entry)) ++state.state_evictions;
             }
             return true;
         }
@@ -4182,7 +4226,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
     state.result = subtree_total;
     g_counted_so_far -= subtree_total;  // the parent adds it back as one finished child
     if (cache_this_node) {
-        if (state.state_cache.insert(state_key, subtree_total, state.branch_nodes - nodes_at_entry)) ++state.state_evictions;
+        if (state.state_cache.insert_any(state_key, subtree_total, state.branch_nodes - nodes_at_entry)) ++state.state_evictions;
     }
 
     if (latched_here) {
@@ -4341,7 +4385,8 @@ void solve(const std::vector<std::vector<int>>& rows,
            bool keep_probing,
            double balance_k,
            bool count_mode,
-           std::string* out_count) {
+           std::string* out_count,
+           int threads) {
     std::size_t budget = 1024ULL * 1024ULL * 1024ULL;  // 1 GB default
     const char* env = env_knob("LINE_CACHE_BUDGET_MB");
     if (env != nullptr) {
@@ -4362,6 +4407,7 @@ void solve(const std::vector<std::vector<int>>& rows,
     set_line_tags(mapped_rows, mapped_cols);
 
     SolveState state;
+    std::unique_ptr<Crew> crew;
     state.keep_probing = anytime;
     g_explored_mass = 0.0;
     g_row_clues = &rows;
@@ -4397,7 +4443,8 @@ void solve(const std::vector<std::vector<int>>& rows,
         if (const char* env = env_knob("STATE_CACHE_MB")) {
             try { state_budget = static_cast<std::size_t>(std::stoull(env)) * 1024ULL * 1024ULL; } catch (...) {}
         }
-        state.state_cache.init(state_budget);
+        if (threads > 1 && !g_debug_stats) crew = std::make_unique<Crew>(threads - 1, state, state_budget, mapped_rows, mapped_cols, pic.key_words);
+        else state.state_cache.init(state_budget);
         state.row_seed.resize(static_cast<std::size_t>(H));
         state.col_seed.resize(static_cast<std::size_t>(W));
         reset_key_memo(pic.key_words);
