@@ -2880,7 +2880,8 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
     state.trials += trial;
     ++g_stat_race_roots;
     if (state.use_state_cache && g_fast_mode && !state.sweeper) make_sweeper(state, pic.key_words, mapped_rows, mapped_cols);
-    if (state.sweeper) state.sweeper->load(pic);
+    SweeperBase* const sweeper = state.use_state_cache ? state.sweeper.get() : nullptr;  // probing makes one without the state cache too
+    if (sweeper) sweeper->load(pic);
     // Sweeps in direction `dir` for at most `budget` nodes. True when the race
     // ends there: the sweep is finished, stopped or not wanted any more.
     bool result = true;
@@ -2889,7 +2890,7 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
         const std::uint64_t left = stop_at - std::min(stop_at, state.branch_nodes);
         state.race_limit = budget < static_cast<double>(left) ? state.branch_nodes + static_cast<std::uint64_t>(budget) : stop_at;
         state.sweep_dir = dir;
-        const bool done = state.sweeper ? state.sweeper->run() : solve_backtrack(mapped_rows, mapped_cols, pic, state, on_solution, trail);
+        const bool done = sweeper ? sweeper->run() : solve_backtrack(mapped_rows, mapped_cols, pic, state, on_solution, trail);
         state.sweep_dir = -1;
         state.race_limit = ~0ULL;
         if (done) {
@@ -2938,13 +2939,13 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
         const std::uint64_t before = state.branch_nodes;
         for (int i = 0; i < 4 && !over; ++i) {
             const int dir = state.sweep_pref ^ i;
-            if (state.sweeper) {
+            if (sweeper) {
                 // The estimates left would take more nodes than the best sweep so far.
                 if (i > 0 && best * i < static_cast<double>((4 - i) * (state.branch_nodes - before))) {
                     cost[dir] = kSweepHopeless * best;
                     continue;
                 }
-                cost[dir] = state.sweeper->estimate(dir, kSweepHopeless * least);
+                cost[dir] = sweeper->estimate(dir, kSweepHopeless * least);
             } else {
                 if (i > 0) over = ends(dir, g_sweep_race);
                 cost[dir] = g_sweep_race / std::max(gain, 1e-300);
@@ -2973,7 +2974,7 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
             break;
         }
         // More samples take kFiner times the nodes of the last ones.
-        const bool refines = state.sweeper && finer + 1 < std::size(odds);
+        const bool refines = sweeper && finer + 1 < std::size(odds);
         const double pays = kFinerPays * kFiner * spent;
         const bool worth = least > kFinerWorth * kFiner * spent;
         if (refines && ran >= pays && (worth || age[0] >= outrun(0) || age[1] >= outrun(1) || age[2] >= outrun(2) || age[3] >= outrun(3))) {
@@ -2987,7 +2988,7 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
             for (const int d : order) {
                 if (was[d] > kSweepFar * least) break;
                 age[d] = 0;
-                cost[d] = state.sweeper->estimate(d, kSweepHopeless * best, sampled);
+                cost[d] = sweeper->estimate(d, kSweepHopeless * best, sampled);
                 best = std::min(best, cost[d]);
                 if (d == won) cost[d] /= kSweepLoyal;
             }
@@ -3000,7 +3001,7 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
         while (due(dir, until) < kSweepHold * next) until *= kSweepStep;
         if (refines) until = std::min(until, std::max(age[dir] + std::max(pays - ran, 1000.0), worth ? 0 : outrun(dir)));
         // Without a table a sweep starts over.
-        over = ends(dir, state.sweeper ? until - age[dir] : until);
+        over = ends(dir, sweeper ? until - age[dir] : until);
         ran += until - age[dir];
         age[dir] = until;
     }
