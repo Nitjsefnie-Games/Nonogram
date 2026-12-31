@@ -162,6 +162,10 @@ def main():
             obj = json.loads(line)
             baseline[obj["id"]] = obj
 
+    missing = [rel for rel in baseline if not os.path.isfile(os.path.join(args.dir, rel))]
+    for rel in missing:
+        print(f"  MISSING {rel}: moved to another folder?", flush=True)
+
     mismatches = []
     n_checked = 0
     for path in walk_puzzles(args.dir, excludes):
@@ -180,8 +184,8 @@ def main():
         else:
             print(f"  ok {rel}: n={current['n']}", flush=True)
 
-    if mismatches:
-        print(f"\n{len(mismatches)} mismatch(es) out of {n_checked} checked.")
+    if mismatches or missing:
+        print(f"\n{len(mismatches)} mismatch(es) out of {n_checked} checked, {len(missing)} missing.")
         sys.exit(1)
     print(f"\nAll {n_checked} puzzles match baseline.")
 
