@@ -374,7 +374,12 @@ constexpr double kSpread[] = {2.0, 1.4, 0.9};
 // tuning whatever the hits (hard/3867 2.4 times the nodes, medium/38332 1.8
 // times: there a line taken early leaves the crossing lines more states than
 // the samples show); the line with the fewest open cells or fillings among the
-// next two to six (medium/18297 down to -21%, but hard/23210 2.4 to 6.6 times).
+// next two to six (medium/18297 down to -21%, but hard/23210 2.4 to 6.6 times);
+// trying pairs both ways while a sweep runs, whatever the hits, in place of
+// this: five corpus puzzles -4% and extreme/30254 -14% (8 seeds), but
+// extreme/2712 +10% (11) and insane/7785 +6% (4), and that only with a swap
+// for no less than half the cost and the estimates made on the lines as they
+// lie, else extreme/2712 +41%.
 constexpr double kTuneRare = 24, kTuneFrom = 50000;
 constexpr std::uint64_t kTuneAfter = 1000;  // lookups
 constexpr std::uint64_t kTuneShare = 4;     // tuning takes one node in so many
