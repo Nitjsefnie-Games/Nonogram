@@ -876,7 +876,10 @@ private:
     // False on a contradiction. ALONG: the sweep goes along the lines of side s.
     // Not shipped, cycles level: taking first the lines with two or more new
     // cells, as one with a single new cell never contradicts (medium/18297 -7%
-    // lookups), or first those in their key's first slot.
+    // lookups), or first those in their key's first slot. Nor a memo of the
+    // cells that force nothing in a line as it was before the settle, which
+    // can answer 36 to 60% of the lookups: the misses stay, and cycles grow by
+    // 7 to 24% on four puzzles.
     template <bool ALONG>
     __attribute__((always_inline)) bool answer(Settle& x) {
         const Frame f = x.f;
@@ -1097,7 +1100,11 @@ private:
     // with none of them hard/3867 has 22% more nodes, with all of them
     // medium/18297 takes 6% more cycles. Not shipped: looking a state up only
     // after the first turns of its settles, while its entry arrives
-    // (medium/38332 +2 to +21% cycles, four others level or slower).
+    // (medium/38332 +2 to +21% cycles, four others level or slower); proving
+    // the next cells of a row with one value dead from the same state, two to
+    // six at once, then settling them together. A value dead later in the row is
+    // dead there in 97 of 100 cases, but the proof is longer (medium/18297 +41%
+    // lookups, hard/3867 +31%).
     bool node(int at, int spare, int free, const Region& rg) {
         Frame f = frame(at), g = frame(spare);
         Set left = f.h->live[along_] & rg.lines[along_];
