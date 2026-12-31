@@ -117,6 +117,7 @@ PuzzleClues load_clues(const std::string& path) {
 }
 
 bool clues_valid(const PuzzleClues& clues) {
+    if (clues.rows.empty() || clues.cols.empty()) return false;
     long long row_sum = 0;
     for (const auto& r : clues.rows) {
         row_sum += std::accumulate(r.begin(), r.end(), 0LL);
