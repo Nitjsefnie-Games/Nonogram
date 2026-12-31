@@ -1232,13 +1232,12 @@ private:
 // lookup probes a window of kWindow slots; an insert into a full window
 // evicts the entry with the least work, since an entry's value is the
 // search it saves. The budget is NONOGRAM_STATE_CACHE_MB (default 512).
-// Once the whole budget is full, every other eviction takes a quarter of a
+// Once the whole budget is full, an eviction takes kAge quarters of a
 // doubling off the work of the entries in its windows, and a hit adds
-// kHitWorth quarters: without that the large entries of searches long over
-// were never evicted. Instructions at 4 and 16 MB: medium/38332 -40% and
-// -37%, hard/3867 -30% and -6%. Not shipped: a hit worth 1, 6 or 15
-// doublings, ageing at every eviction or every fourth (up to 1.7 times the
-// instructions of medium/38332).
+// kHitWorth: without that the large entries of searches long over were never
+// evicted. Instructions at 4 and 16 MB: medium/38332 -40% and -41%,
+// hard/3867 -33% and -10%. Not shipped: a hit worth 1, 5, 6 or 15 doublings;
+// ageing by one or four quarters (medium/38332 +7% and +10% at 4 MB).
 // A filter of one bit per key in front of the table (one to eight bits
 // per slot, rebuilt as evictions accumulate), so that a miss skips the
 // window scan, was measured 2026-09-26: 61% of hard/3867's lookups at
@@ -1257,9 +1256,9 @@ inline void copy_words(u128& to, u128 from) {
 class StateTable {
 public:
     struct Key { std::uint64_t a, b; };
-    static constexpr int kWindow = 8;
+    static constexpr int kWindow = 2;  // a cache line
     static constexpr std::uint64_t kWorkMask = 0xFFULL << 56;
-    static constexpr std::uint64_t kHitWorth = 12;
+    static constexpr std::uint64_t kAge = 2, kHitWorth = 12;
 
     // Starts at kMinSlots and grows when three quarters full up to the budget,
     // so a puzzle with a few hundred nodes never touches (or zeroes) the
@@ -1284,14 +1283,14 @@ public:
         return Key{a, b};
     }
 
-    // A key's slots are the window of kWindow its first word names, from the
-    // cache line that word names on and around, then the second word's window
-    // likewise. An entry takes the first free one, and an eviction happens only
-    // with both full, so a scan stops at the first empty slot: nearly always
-    // in the first cache line.
+    // A key's slots are the cache line its first word names, then the one its
+    // second word names. An entry takes the first free slot, and an eviction
+    // happens only with both lines full, so a scan stops at the first empty
+    // slot. In a full table a miss reads every slot: with two windows of 8,
+    // four lines each, insane/7785 took a quarter more cycles for the same nodes,
+    // and at 4 and 16 MB no puzzle took more than 2% fewer instructions.
     std::size_t slot_of(std::uint64_t h, int p) const {
-        const std::size_t i = static_cast<std::size_t>(h) & mask_ & ~std::size_t{1};
-        return (i & ~static_cast<std::size_t>(kWindow - 1)) | ((i + static_cast<std::size_t>(p)) & (kWindow - 1));
+        return (static_cast<std::size_t>(h) & mask_ & ~static_cast<std::size_t>(kWindow - 1)) + static_cast<std::size_t>(p);
     }
     // work_lg, when given, receives the hit entry's work byte (log2 of the
     // branch nodes its subtree cost when it was stored).
@@ -1308,7 +1307,10 @@ public:
         }
         return nullptr;
     }
-    void prefetch(Key k) const { __builtin_prefetch(&slots_[slot_of(k.a, 0)]); }
+    void prefetch(Key k) const {
+        __builtin_prefetch(&slots_[slot_of(k.a, 0)]);
+        if (crowded_) __builtin_prefetch(&slots_[slot_of(k.b, 0)]);
+    }
     // To be called with what find() returned, once the search has used it.
     void used(const u128* hit) { if (__builtin_expect(crowded_, 0)) promote(hit); }
 
@@ -1363,7 +1365,7 @@ private:
         for (const std::uint64_t h : {a, b}) {
             for (int p = 0; p < kWindow; ++p) {
                 Slot& s = slots_[slot_of(h, p)];
-                if (s.b >> 56 != 0) s.b -= 1ULL << 56;
+                s.b -= std::min(kAge, s.b >> 56) << 56;
             }
         }
     }
@@ -1385,7 +1387,7 @@ private:
             }
         }
         crowded_ = nslots_ == max_slots_;
-        if (crowded_ && (a >> 40 & 1) == 0) age(a, b & ~kWorkMask);
+        if (crowded_) age(a, b & ~kWorkMask);
         // Both windows full: the entry with the least work goes.
         Slot& s = slots_[victim];
         s.a = a; s.b = b; copy_words(s.count, count);
