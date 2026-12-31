@@ -113,6 +113,10 @@ private:
 };
 
 // The same for a sweep's entries, with a key's two slots in one cache line.
+// Not shipped: hashes in which half of the cells leave out some of the bits
+// that choose the 4 KB page, so that like contents of a line lie in one page
+// (a virtual machine may split huge pages in its TLB): a third fewer TLB
+// misses, but hard/3867 +3% and medium/18297 +4 to +7% cycles.
 class SweepTable {
 public:
     void init(std::size_t budget_bytes) {
