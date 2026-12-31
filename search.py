@@ -231,13 +231,9 @@ def solve_backtrack(mapped_rows, mapped_cols, pic, state):
     pic2.mark_row_dirty(row)
     pic2.mark_col_dirty(col)
 
-    found_solution = False
-    for solution in solve_real(mapped_rows, mapped_cols, pic2, state):
-        found_solution = True
-        yield solution
+    yield from solve_real(mapped_rows, mapped_cols, pic2, state)
 
-    if not found_solution:
-        state.first_branch_failed()
+    state.first_branch_done()
 
     pic2 = pic.copy()
     pic2.set_pixel(row, col, second_val)
