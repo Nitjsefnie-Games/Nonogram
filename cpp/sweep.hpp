@@ -1111,7 +1111,8 @@ private:
     // over the dirty lines to fetch them ends after some four, mispredicted
     // (hard/3867 +10% cycles, medium/18297 +3%), and in groups of four or eight,
     // which end alike, it fetches too late: a third fewer page walks, but
-    // medium/18297 +18 to +25% cycles, medium/38332 +9 to +13%.
+    // medium/18297 +18 to +25% cycles, medium/38332 +9 to +13%. Those in vain are
+    // cheap: 10M more of them from memory cost hard/3867 and medium/18297 0.5%.
     struct Settle {
         Frame f;
         Set dirty[2], touched[2];  // touched: the lines looked up so far
