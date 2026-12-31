@@ -346,6 +346,16 @@ constexpr double kSweepDoubt = 1.5;  // 1: hard/23210 takes 1.4 times the instru
 // sampling seeds of seven puzzles: 8 takes 2.8% more on average, 1.3 on
 // hard/23210 1.6 times as many.
 constexpr double kSweepHopeless = 2.0;
+// A sweep that outran its estimate after kFinerPays times the nodes that
+// kFiner times the samples take has the directions within kSweepFar of the
+// least estimated again from as many; from then on a sweep thought to take
+// kFinerWorth times those nodes waits for still more samples. Regions of some
+// 750 cells were estimated over 100 times too short from 32 samples, and 83%
+// of extreme/2712's nodes went into sweeps given up. Not shipped: more samples
+// before any sweep has outrun its estimate (hard/30532 eight times the
+// instructions, medium/38332 1.8 times).
+constexpr std::size_t kFiner = 8, kMostSampled = 2048;
+constexpr double kFinerPays = 3.0, kFinerWorth = 20.0, kSweepFar = 8.0;
 // Past kSweepBelow a sweep is a trial. Whether it beats probing varies by
 // orders of magnitude between regions of one size, so a region of up to
 // kTrialBelow cells is given back to probing when the estimate or the trial
@@ -2857,6 +2867,7 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
     };
     bool over = ends(state.sweep_pref, g_sweep_race);
     double cost[4];  // the nodes each direction is thought to take
+    double spent = 0;  // those the last estimates took
     if (!over) {
         ++g_stat_race_ran;
         estimated = true;
@@ -2879,10 +2890,39 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
             least = std::min(least, cost[dir]);
             best = std::min(best, cost[dir]);
         }
+        spent = static_cast<double>(state.branch_nodes - before);
     }
+    // Estimates again from more samples: in turn, from the least cost on, the
+    // directions that the estimates before leave in question.
+    std::size_t sampled = SweeperBase::kSampled;
+    const auto refine = [&] {
+        const std::uint64_t before = state.branch_nodes;
+        sampled *= kFiner;
+        double best = trial ? static_cast<double>(stop_at - std::min(stop_at, state.branch_nodes)) / kSweepHopeless : HUGE_VAL;
+        const double far = kSweepFar * *std::min_element(cost, cost + 4);
+        bool fresh[4] = {};
+        for (;;) {
+            int dir = -1;
+            for (int d = 0; d < 4; ++d)
+                if (!fresh[d] && (cost[d] <= far || cost[d] < best) && (dir < 0 || cost[d] < cost[dir])) dir = d;
+            if (dir < 0) break;
+            fresh[dir] = true;
+            cost[dir] = state.sweeper->estimate(dir, kSweepHopeless * best, sampled);
+            best = std::min(best, cost[dir]);
+        }
+        spent = static_cast<double>(state.branch_nodes - before);
+    };
     const auto too_long = [&](int dir) { return trial && static_cast<double>(state.branch_nodes) + cost[dir] > static_cast<double>(stop_at); };
     const int won = state.sweep_won;
+    std::uint64_t ran = 0;
     while (!over) {
+        // More samples take kFiner times the nodes of the last ones.
+        while (state.sweeper && sampled < kMostSampled
+               && (static_cast<double>(ran) >= kFinerPays * kFiner * spent
+                   || (sampled > SweeperBase::kSampled && *std::min_element(cost, cost + 4) > kFinerWorth * kFiner * spent))) {
+            refine();
+            ran = 0;
+        }
         int dir = static_cast<int>(std::min_element(cost, cost + 4) - cost);
         if (won >= 0 && cost[won] < kSweepLoyal * cost[dir] && !too_long(won)) dir = won;
         if (too_long(dir)) {
@@ -2892,7 +2932,9 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
         // One estimate that falls short makes the others doubtful too.
         for (double& c : cost) c *= kSweepDoubt;
         cost[dir] *= kSweepSlack / kSweepDoubt;
+        const std::uint64_t before = state.branch_nodes;
         over = ends(dir, cost[dir]);
+        ran = state.branch_nodes - before;
     }
     state.on_trial = false;
     if (trial && given_up) {
