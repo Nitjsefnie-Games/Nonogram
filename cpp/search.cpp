@@ -389,7 +389,9 @@ constexpr double kSweepAgain = 0.5, kSweepAgainMost = 100000;
 // 18.4G and 25G (10); hard/23210, easy_large/7382 and medium/38332 within 10%
 // on the mean (10), extreme/2712 level and insane/7785 7% more (3). Not
 // shipped: loyalty of 2 (hard/3867 20.6G) and of 1 (20.1G), a hold of 2
-// (hard/23210 3.8G against 3.4G).
+// (hard/23210 3.8G against 3.4G); loyalty times 1.4 for each win in a row, up
+// to 2.8 (hard/3867 twice the instructions over 6 seeds, hard/23210 -4% over 20,
+// medium/18297 -1% over 24).
 constexpr double kSweepLoyal = 1.4, kSweepHold = 4.0;
 constexpr double kSweepStep = 1.2;  // a direction's next run takes it to this many times the nodes it had, at least
 constexpr double kSweepFirst = 0.25;  // and its first to this share of its estimate
