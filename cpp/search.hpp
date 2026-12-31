@@ -30,7 +30,10 @@ void solve(const std::vector<std::vector<int>>& rows,
            bool keep_probing = false,
            double balance_k = 0.0,
            bool count_mode = false,
-           std::string* out_count = nullptr);
+           std::string* out_count = nullptr,
+           int threads = 1);
+// threads: how many sweep a large region at once in count mode. The count is
+// the same, the time and the order of the search are not from run to run.
 // count_mode: count solutions instead of visiting them. on_solution is never
 // called; the exact total is written to *out_count in decimal. After
 // propagation at every branch node the unknown cells are split into regions

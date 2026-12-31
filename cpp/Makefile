@@ -11,7 +11,7 @@ CXXFLAGS = -O3 -march=native -flto -std=c++17 -Wall -Wextra -pedantic \
 # per process, page faults 234 -> 149, measured over 200 runs).
 # Fewer segments and no unused sections: less to map and fault in at each start
 # (small puzzles -10% cycles).
-LDFLAGS = -static -Wl,-z,noseparate-code -Wl,-z,norelro -Wl,--gc-sections -Wl,--eh-frame-hdr -Wl,--wrap=__register_frame_info -Wl,--wrap=__deregister_frame_info
+LDFLAGS = -static -pthread -Wl,-z,noseparate-code -Wl,-z,norelro -Wl,--gc-sections -Wl,--eh-frame-hdr -Wl,--wrap=__register_frame_info -Wl,--wrap=__deregister_frame_info
 
 SRCS = main.cpp lines.cpp picture.cpp puzzle_io.cpp search.cpp
 OBJS = $(SRCS:.cpp=.o)
