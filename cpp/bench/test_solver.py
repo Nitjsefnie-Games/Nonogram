@@ -29,6 +29,12 @@ def test_count_with_a_state_table_that_overflows():
     assert "Found 2,378,430 solution" in run.stdout
 
 
+def test_count_with_a_tuned_order_of_lines():
+    """Few states are met again there, so its sweeps swap lines."""
+    run = subprocess.run(["cpp/solver", "nonograms/medium/18297"], cwd=ROOT, capture_output=True, text=True, check=True)
+    assert "Found 3 solution" in run.stdout
+
+
 def test_block_solver(tmp_path):
     binary = str(tmp_path / "blocks_test")
     assert passes("g++", "-O2", "-march=native", "-std=c++17", "cpp/bench/blocks_test.cpp", "-o", binary)
