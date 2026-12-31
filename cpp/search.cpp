@@ -1391,6 +1391,8 @@ private:
 
     // A full table grows past kCheapSlots only while enough of what it stores is
     // asked for again: medium/18297 hits 2% of its states, the others 10 to 50%.
+    // No constant matters much: a share of 1/8 or 1/32 changes nothing, and held at
+    // 1 to 4 MB medium/18297 takes 1 to 2% fewer cycles, within the noise.
     bool pays() {
         held_ = nslots_ >= kCheapSlots && hits_ * kHitPays < inserts_;
         if (held_ && inserts_ > nslots_) hits_ = inserts_ = 0;

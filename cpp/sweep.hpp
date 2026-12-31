@@ -117,6 +117,12 @@ private:
 // that choose the 4 KB page, so that like contents of a line lie in one page
 // (a virtual machine may split huge pages in its TLB): a third fewer TLB
 // misses, but hard/3867 +3% and medium/18297 +4 to +7% cycles.
+// Nor its first entry and mask in locals of answer(), which reads them again
+// after every store (+0.6 to +3.2% instructions on five puzzles); nor fetching
+// with the non-temporal hint, to leave the nearer caches to the frames (cycles
+// hard/3867 +1%, medium/18297 +2%). Not built: entries of 16 bytes. 97% of
+// hard/3867's misses are contents never met before, and its cycles are level
+// from 16 to 64 MB but for the lines solved again.
 class SweepTable {
 public:
     void init(std::size_t budget_bytes) {
@@ -1508,6 +1514,8 @@ private:
     }
     // The states thought to be in the layers of the lines up to the `stop`th,
     // which it searches, or `enough` of them.
+    // Not shipped: fetching the next sample's frame and state while one settles.
+    // Estimates take 15% of hard/3867's cycles, but that left them level.
     double advance(int dir, int stop, double enough, std::size_t sampled) {
         double total = 0;
         while (!layers_.empty() && total <= enough && layers_.begin()->first / kMaxFastCells < stop) {
