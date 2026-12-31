@@ -8,33 +8,59 @@
 
 constexpr std::uint64_t kContradiction = 0x5555555555555555ULL;  // as a content's first delta: no cell settles by xor 1
 
-// What is known of one line content: the cells it settles and the hash of the
+// What a sweep's table holds of a hash: 96 bits. Among 2^24 contents of a line
+// two then share a language hash with probability 2^-49 at most.
+inline __m128i low96(__m128i x) { return _mm_and_si128(x, _mm_set_epi32(0, -1, -1, -1)); }
+inline __m128i high96(__m128i x) { return _mm_and_si128(x, _mm_set_epi32(-1, -1, -1, 0)); }
+inline bool none(__m128i x) { return _mm_testz_si128(x, x); }
+
+// A line content just solved: the cells it settles and the hash of the
 // choices left to the others (language_hash) once they are settled.
-struct alignas(64) SweepLine {
-    __m128i key;             // hash of the line's tag and content, zero: empty slot
-    __m128i lang;            // zero: no unknown cell left; all ones: contradiction; unasked(): not worked out yet
-    std::uint64_t delta[4];  // the cells, and those FULL
+struct SolvedLine {
+    __m128i key;             // hash of the line's tag and content
+    __m128i lang;            // zero: no unknown cell left; unasked(): not worked out yet
+    std::uint64_t delta[4];  // xor onto the content's key words
+};
+
+// The same as a sweep's table holds it, both slots of a key in one cache line.
+// Nine in ten contents settle no more than kFew cells, and those lie in the
+// entry; the others take both slots, the second as the cells and those FULL.
+struct alignas(32) SweepLine {
+    static constexpr int kFew = 7;
+    static constexpr unsigned kMany = 0x40, kDead = 0x80;
+    __m128i a, b;  // a: the key's low 96 bits and four cells; b: three cells, the state, 96 bits of the language hash
+
+    bool is(__m128i key) const { return none(low96(_mm_xor_si128(a, key))); }
+    __m128i lang() const { return high96(b); }
+    // Byte by byte the cells, twice the position and one more if FULL, and on
+    // top the state: how many they are, kMany or kDead.
+    std::uint64_t cells() const {
+        std::uint64_t c;
+        std::memcpy(&c, reinterpret_cast<const char*>(this) + 12, 8);
+        return c;
+    }
+    unsigned state() const { return static_cast<unsigned>(cells() >> 56); }
+    const std::uint64_t* many() const { return reinterpret_cast<const std::uint64_t*>(this + 1); }
 };
 
 // The same for a probe, which has no use for the choices. A line of up to 64
-// cells takes 32 bytes, so that both slots of a key are in one cache line. Not
-// shipped: that for a sweep, the choices in an array of their own
-// (hard/3867 +5% cycles, others level).
+// cells takes 32 bytes, so that both slots of a key are in one cache line.
 template <int KW>
 struct alignas(KW <= 2 ? 32 : 64) ProbeLine {
     __m128i key;
     std::uint64_t delta[KW];  // xor onto the content's key words
+    bool is(__m128i k) const { return none(_mm_xor_si128(key, k)); }
 };
 
 // Each key has two slots, side by side: the first holds what was last asked
 // for of the two. Few enough slots to stay near the L3 cache's share, and all
 // of them in use: a line is solved again in fewer cycles than its entry takes
-// from memory. A quarter to half full and up to 512 MB large, hard/3867 took
-// 15% more cycles, medium/18297 15% and easy_large/27174 16% for 8% fewer
-// instructions at most; 16 and 32 MB are up to 7% slower than 64.
-// Not shipped: a key's two slots in one cache line of keys and hashes, the
-// cells they settle in another (hard/3867 +25% cycles, and +73% with those
-// fetched only once asked for).
+// from memory. With a sweep's entries of 64 bytes, a quarter to half full and
+// up to 512 MB large, hard/3867 took 15% more cycles, medium/18297 15% and
+// easy_large/27174 16% for 8% fewer instructions at most; 16 and 32 MB were up
+// to 7% slower than 64. Not shipped: a sweep's keys and hashes in one cache
+// line, the cells they settle in another (hard/3867 +25% cycles, and +73% with
+// those fetched only once asked for).
 template <class Line>
 class SweepLineTable {
 public:
@@ -44,11 +70,10 @@ public:
         alloc(kMinSlots);
     }
     void prefetch(__m128i key) const { __builtin_prefetch(&slots_[index(key)]); }
-    void prefetch_second(__m128i key) const { __builtin_prefetch(&slots_[index(key) ^ 1]); }
     Line* find(__m128i key) {
         Line &first = slots_[index(key)], &second = slots_[index(key) ^ 1];
-        if (__builtin_expect(same(first.key, key), 1)) return &first;
-        if (!same(second.key, key)) return nullptr;
+        if (__builtin_expect(first.is(key), 1)) return &first;
+        if (!second.is(key)) return nullptr;
         std::swap(first, second);
         return &first;
     }
@@ -65,7 +90,6 @@ public:
 
 private:
     static constexpr std::size_t kMinSlots = 512, kMaxSlots = std::size_t{1} << 20;
-    static bool same(__m128i a, __m128i b) { const __m128i d = _mm_xor_si128(a, b); return _mm_testz_si128(d, d); }
     std::size_t index(__m128i key) const { return static_cast<std::size_t>(_mm_cvtsi128_si64(key)) & mask_; }
     Line* make_room(__m128i key) {
         const std::size_t i = index(key);
@@ -84,6 +108,57 @@ private:
     }
     HugeArray<Line> slots_;
     std::size_t mask_ = 0, count_ = 0, max_slots_ = 0;
+};
+
+// The same for a sweep's entries, with a key's two slots in one cache line.
+class SweepTable {
+public:
+    void init(std::size_t budget_bytes) {
+        max_pairs_ = kMinPairs;
+        while (max_pairs_ < kMaxPairs && max_pairs_ * 2 * sizeof(Pair) <= budget_bytes) max_pairs_ *= 2;
+        alloc(kMinPairs);
+    }
+    void prefetch(__m128i key) const { __builtin_prefetch(&pairs_[index(key)]); }
+    SweepLine* find(__m128i key) {
+        SweepLine* const e = pairs_[index(key)].e;
+        if (__builtin_expect(e[0].is(key), 1)) return e;
+        if (!e[1].is(key) || (e[0].state() & SweepLine::kMany)) return nullptr;
+        std::swap(e[0], e[1]);
+        return e;
+    }
+    SweepLine* insert(const SweepLine& a, const SweepLine* many) {
+        if (++count_ * 2 > pairs_.size() * 3 && pairs_.size() < max_pairs_) grow();
+        return place(a, many);
+    }
+
+private:
+    struct alignas(64) Pair { SweepLine e[2]; };
+    static constexpr std::size_t kMinPairs = 512, kMaxPairs = std::size_t{1} << 20;
+    std::size_t index(__m128i key) const { return static_cast<std::size_t>(_mm_cvtsi128_si64(key)) & mask_; }
+    SweepLine* place(const SweepLine& a, const SweepLine* many) {
+        SweepLine* const e = pairs_[index(a.a)].e;
+        if (many) e[1] = *many;
+        else if (e[0].state() & SweepLine::kMany) e[1] = SweepLine{};
+        else e[1] = e[0];
+        e[0] = a;
+        return e;
+    }
+    void alloc(std::size_t n) {
+        pairs_.assign(n, true);
+        mask_ = n - 1;
+    }
+    void grow() {
+        HugeArray<Pair> old;
+        old.swap(pairs_);
+        alloc(old.size() == kMinPairs ? kMinPairs * 8 : old.size() * 2);
+        for (const Pair& p : old) {
+            const bool many = p.e[0].state() & SweepLine::kMany;
+            if (!many && !none(p.e[1].a)) place(p.e[1], nullptr);
+            if (!none(p.e[0].a)) place(p.e[0], many ? &p.e[1] : nullptr);
+        }
+    }
+    HugeArray<Pair> pairs_;
+    std::size_t mask_ = 0, count_ = 0, max_pairs_ = 0;
 };
 
 class SweeperBase {
@@ -177,8 +252,9 @@ public:
                     if (!c.unknown.has(p)) l.hash = _mm_xor_si128(l.hash, cell_[p][c.full.has(p)]);
                 const SweepLine* e = table_.find(l.hash);
                 if (e == nullptr) e = miss(s, i, c, l.hash);
-                if (_mm_testz_si128(e->lang, e->lang)) continue;
-                l.con = contribution(s, i, same(e->lang, unasked()) ? language(s, i, c, e->key) : e->lang);
+                const __m128i lang = e->lang();
+                if (none(lang)) continue;
+                l.con = contribution(s, i, same(lang, unasked()) ? language(s, i, c, l.hash) : lang);
                 f.h->key = _mm_add_epi64(f.h->key, l.con);
                 f.h->live[s].add(i);
                 lo_[s] = std::min(lo_[s], i); hi_[s] = i + 1;
@@ -605,7 +681,7 @@ private:
     // of words: two contents then collide with probability 2^-113 at most, and
     // contents of up to two words not at all. A sweep's line has its tag xor a
     // random value for each known cell instead, kept up cell by cell: two
-    // contents collide with probability 2^-128.
+    // contents collide in its table with probability 2^-96.
     static __m128i hash(__m128i t, __m128i k01, __m128i k23) {
         __m128i x = _mm_xor_si128(k01, t);
         x = _mm_aesenc_si128(_mm_aesenc_si128(x, t), t);
@@ -629,7 +705,7 @@ private:
     // sweep, leaves its language hash to language().
     template <int W, class Entry>
     void solve_blocks(const BlockSpec& spec, int n, const std::uint64_t* k, Entry& e) {
-        constexpr bool SWEEP = std::is_same_v<Entry, SweepLine>;
+        constexpr bool SWEEP = std::is_same_v<Entry, SolvedLine>;
         const LineCells<W> c = line_cells<W, KW>(k);
         BlockSpec::Left<W> left;
         Unasked* const u = SWEEP ? &unasked_[++last_unasked_ % kUnaskedKept] : nullptr;
@@ -673,7 +749,7 @@ private:
         }
         if (res_.total == 0) {
             e.delta[0] = kContradiction;
-        } else if constexpr (std::is_same_v<Entry, SweepLine>) {
+        } else if constexpr (std::is_same_v<Entry, SolvedLine>) {
             std::uint64_t closed[KW];
             unknown = 0;
             for (int w = 0; w < KW; ++w) unknown |= (closed[w] = k[w] ^ e.delta[w]) & kUnknownBits;
@@ -695,7 +771,7 @@ private:
         std::uint64_t u = last_unasked_;
         while (u + kUnaskedKept > last_unasked_ && !same(unasked_key_[u % kUnaskedKept], h)) --u;
         if (u + kUnaskedKept <= last_unasked_) {
-            SweepLine e{};
+            SolvedLine e{};
             e.key = h;
             std::uint64_t k[KW];
             key(c, k);
@@ -703,25 +779,45 @@ private:
             u = last_unasked_;
         }
         const Unasked& a = unasked_[u % kUnaskedKept];
-        const __m128i lang = with_unknowns<KW>(a.later.language(), a.closed);
-        if (SweepLine* const e = table_.find(h)) e->lang = lang;
+        const __m128i lang = high96(with_unknowns<KW>(a.later.language(), a.closed));
+        if (SweepLine* const e = table_.find(h)) e->b = _mm_or_si128(_mm_andnot_si128(high96(_mm_set1_epi8(-1)), e->b), lang);
         return lang;
     }
     __attribute__((noinline)) const SweepLine* miss(int s, int i, const LineCells<LW>& c, __m128i h) {
         std::uint64_t k[KW];
         key(c, k);
-        SweepLine* const e = table_.insert(h);
-        e->lang = _mm_set1_epi8(-1);
-        solve(s, i, k, *e);
-        if (e->delta[0] != kContradiction) {
-            std::uint64_t d[4] = {};
+        SolvedLine e{};
+        e.key = h;
+        solve(s, i, k, e);
+        std::uint64_t cells = 0;
+        SweepLine line, rest;
+        if (e.delta[0] == kContradiction) {
+            cells = std::uint64_t{SweepLine::kDead} << 56;
+            e.lang = _mm_setzero_si128();
+        } else {
+            alignas(32) std::uint64_t d[4] = {};
             for (int w = 0; w < KW; ++w) {
-                d[w / 2] |= _pext_u64(e->delta[w], kUnknownBits) << (32 * (w & 1));
-                d[2 + w / 2] |= _pext_u64(e->delta[w], ~kUnknownBits) << (32 * (w & 1));
+                d[w / 2] |= _pext_u64(e.delta[w], kUnknownBits) << (32 * (w & 1));
+                d[2 + w / 2] |= _pext_u64(e.delta[w], ~kUnknownBits) << (32 * (w & 1));
             }
-            for (int w = 0; w < 4; ++w) e->delta[w] = d[w];
+            const int n = __builtin_popcountll(d[0]) + __builtin_popcountll(d[1]);
+            if (n > SweepLine::kFew) {
+                rest.a = _mm_set_epi64x(static_cast<long long>(d[1]), static_cast<long long>(d[0]));
+                rest.b = _mm_set_epi64x(static_cast<long long>(d[3]), static_cast<long long>(d[2]));
+                cells = std::uint64_t{SweepLine::kMany} << 56;
+            } else {
+                int at = 0;
+                for (int w = 0; w < LW; ++w)
+                    for (std::uint64_t m = d[w]; m != 0; m &= m - 1, at += 8) {
+                        const int b = __builtin_ctzll(m);
+                        cells |= static_cast<std::uint64_t>(2 * (64 * w + b) + static_cast<int>((d[2 + w] >> b) & 1)) << at;
+                    }
+                cells |= static_cast<std::uint64_t>(n) << 56;
+            }
         }
-        return e;
+        line.a = _mm_or_si128(low96(h), _mm_slli_si128(_mm_cvtsi64_si128(static_cast<long long>(cells)), 12));
+        line.b = _mm_or_si128(high96(e.lang), _mm_cvtsi64_si128(static_cast<long long>(cells >> 32)));
+        return table_.insert(line, cells >> 56 == SweepLine::kMany ? &rest : nullptr);
     }
 
     // The cells of a line in a frame, gathered from the lines crossing it
@@ -770,7 +866,6 @@ private:
             for (std::uint64_t d = dirty.w[b]; d != 0; d &= d - 1) {
                 const int i = 64 * b + __builtin_ctzll(d);
                 table_.prefetch(own[i].hash);
-                table_.prefetch_second(own[i].hash);
                 x.at[m++] = i;
             }
         }
@@ -795,31 +890,53 @@ private:
             Line& l = own[i];
             const SweepLine* e = table_.find(l.hash);
             if (__builtin_expect(e == nullptr, 0)) e = miss(s, i, cells(f, s, i), l.hash);
-            if (_mm_test_all_ones(e->lang)) return false;
-            x.asked[s][i] = Asked{e->key, e->lang};
+            const std::uint64_t cells = e->cells();
+            const unsigned state = static_cast<unsigned>(cells >> 56);
+            if (state == SweepLine::kDead) return false;
+            x.asked[s][i] = Asked{l.hash, e->lang()};
+            if (state == 0) continue;
             const int iw = LW == 1 ? 0 : i >> 6, ib = i & 63;
             __m128i h = l.hash;
-#pragma GCC unroll 2
-            for (int w = 0; w < LW; ++w) {
-                std::uint64_t cells = e->delta[w];
-                if (cells == 0) continue;
-                const std::uint64_t full = e->delta[2 + w];
-                (w == 0 ? cross0 : cross1) |= cells;
-                if (ALONG) {
-                    f.open[w * lines_ + i] ^= cells;
-                    f.full[w * lines_ + i] |= full;
+            std::uint64_t settled[LW] = {}, filled[LW] = {};
+            const auto take = [&](int p, std::uint64_t v) __attribute__((always_inline)) {
+                h = _mm_xor_si128(h, cell_[p][v]);
+                other[p].hash = _mm_xor_si128(other[p].hash, cell_[i][v]);
+                if (!ALONG) {
+                    f.open[iw * lines_ + p] ^= 1ULL << ib;
+                    f.full[iw * lines_ + p] |= v << ib;
                 }
-                do {
-                    const int b = __builtin_ctzll(cells), p = 64 * w + b;
-                    cells &= cells - 1;
-                    const std::uint64_t v = (full >> b) & 1;
-                    h = _mm_xor_si128(h, cell_[p][v]);
-                    other[p].hash = _mm_xor_si128(other[p].hash, cell_[i][v]);
-                    if (!ALONG) {
-                        f.open[iw * lines_ + p] ^= 1ULL << ib;
-                        f.full[iw * lines_ + p] |= v << ib;
+            };
+            if (__builtin_expect(state == SweepLine::kMany, 0)) {
+                const std::uint64_t* const many = e->many();
+#pragma GCC unroll 2
+                for (int w = 0; w < LW; ++w) {
+                    settled[w] = many[w];
+                    filled[w] = many[2 + w];
+                    for (std::uint64_t m = settled[w]; m != 0; m &= m - 1) {
+                        const int b = __builtin_ctzll(m);
+                        take(64 * w + b, (filled[w] >> b) & 1);
                     }
-                } while (cells != 0);
+                }
+            } else {
+                std::uint64_t c = cells;
+                unsigned n = state;
+                do {
+                    const int p = static_cast<int>(c & 0xFF) >> 1;
+                    const std::uint64_t v = c & 1;
+                    c >>= 8;
+                    settled[LW == 1 ? 0 : p >> 6] |= 1ULL << (p & 63);
+                    filled[LW == 1 ? 0 : p >> 6] |= v << (p & 63);
+                    take(p, v);
+                } while (--n != 0);
+            }
+            cross0 |= settled[0];
+            if (LW == 2) cross1 |= settled[LW - 1];
+            if (ALONG) {
+#pragma GCC unroll 2
+                for (int w = 0; w < LW; ++w) {
+                    f.open[w * lines_ + i] ^= settled[w];
+                    f.full[w * lines_ + i] |= filled[w];
+                }
             }
             l.hash = h;
         }
@@ -978,7 +1095,9 @@ private:
     // value in place, without a look for a split. Of the states in such a row
     // the table gets the first few and, by their key, one in 16 of the rest:
     // with none of them hard/3867 has 22% more nodes, with all of them
-    // medium/18297 takes 6% more cycles.
+    // medium/18297 takes 6% more cycles. Not shipped: looking a state up only
+    // after the first turns of its settles, while its entry arrives
+    // (medium/38332 +2 to +21% cycles, four others level or slower).
     bool node(int at, int spare, int free, const Region& rg) {
         Frame f = frame(at), g = frame(spare);
         Set left = f.h->live[along_] & rg.lines[along_];
@@ -1270,9 +1389,7 @@ private:
         for (int val = 0; val < 2; ++val) {
             const __m128i a = _mm_xor_si128(r, cell_[col][val]), b = _mm_xor_si128(c, cell_[row][val]);
             table_.prefetch(a);
-            table_.prefetch_second(a);
             table_.prefetch(b);
-            table_.prefetch_second(b);
         }
     }
     void prefetch_state(const Frame& f, const Region& rg) const { st_.state_cache.prefetch(state_key(f, rg)); }
@@ -1298,7 +1415,7 @@ private:
     std::unique_ptr<Unasked[]> unasked_{new Unasked[kUnaskedKept]};
     __m128i unasked_key_[kUnaskedKept] = {};
     std::uint64_t last_unasked_ = kUnaskedKept;
-    static __m128i unasked() { return _mm_cvtsi32_si128(1); }
+    static __m128i unasked() { return _mm_set_epi32(0, 0, 1, 0); }
     static bool same(__m128i a, __m128i b) { const __m128i d = _mm_xor_si128(a, b); return _mm_testz_si128(d, d); }
 
     struct Mark { StateTable::Key key; std::uint64_t nodes; };
@@ -1320,7 +1437,7 @@ private:
     std::map<int, std::vector<Sample>> layers_;  // by first unknown cell, in the sweep's order
     Region root_{};
     bool large_ = false;  // past kSweepBelow
-    SweepLineTable<SweepLine> table_;
+    SweepTable table_;
     SweepLineTable<ProbeLine<KW>> probe_table_;  // apart, or the probes' lines spread out those a sweep meets again
     LineSolveResult res_;
 
