@@ -332,6 +332,16 @@ constexpr int kSmallNoProbe = 47;
 // line, 1.1x (easy_large/12534) to 2.3x (medium/38332) the nodes.
 constexpr int kSweepBelow = 250;
 constexpr int kSweepRace = 2000;
+// Where states are met again (see kTuneRare), it runs for kSweepAgain times
+// what the last sweep took, up to kSweepAgainMost, as the regions of a search
+// are much alike and an estimate of each direction costs as much. Over twenty
+// sampling seeds, instructions: hard/3867 -9%, hard/23210 -3%, medium/38332
+// -7%, easy_large/40244 -7%; easy_medium/38583 -5%, easy_large/36950 -1%,
+// easy_medium/12130 +5%, easy_large/7382 +7% (16); extreme/30254 level (6),
+// extreme/2712 -3% (11), insane/7785 +5% (4). Not shipped: without a limit (hard/3867 -12%, but
+// extreme/30254 +24%); at 1 times (hard/23210 +3%); where few states are met
+// again (medium/18297 +11%, its lines are tuned from the estimates).
+constexpr double kSweepAgain = 0.5, kSweepAgainMost = 100000;
 // The race runs the direction whose sweep is thought to take the fewest nodes
 // for the chance to finish (SweepOdds), until that figure is kSweepHold times
 // the next direction's. A search's regions are much alike, so the estimate of
@@ -1577,6 +1587,7 @@ struct SolveState {
     int sweep_pref = 0;             // the direction that won last
     std::uint64_t race_limit = ~0ULL;  // branch_nodes past which a sweep on trial gives up
     bool race_abort = false;
+    double last_sweep = 0;           // branch nodes of the last region that a sweep finished, its race included
     bool on_trial = false;           // in the sweep of a region past kSweepBelow
     std::uint64_t tuned = 0;         // branch nodes that tuning the sweeps' order of lines took (see kTuneFrom)
     std::uint64_t probe_work = 0;    // probes of the passes run
@@ -2862,8 +2873,8 @@ void make_sweeper(SolveState& state, int key_words, const std::vector<const Line
 }
 
 // Counts the current region by a row or column sweep. The direction that won
-// last gets g_sweep_race nodes; a region that takes more is estimated in all
-// four, and they take turns (see kSweepLoyal). With `trial` the sweep itself
+// last goes first (see kSweepAgain); a region that takes more is estimated in
+// all four, and they take turns (see kSweepLoyal). With `trial` the sweep itself
 // is on trial (see kTrialBelow): given up, it sets given_up and leaves the
 // node as it found it.
 bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
@@ -2909,6 +2920,7 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
         state.race_limit = ~0ULL;
         if (done) {
             state.sweep_pref = dir;
+            state.last_sweep = static_cast<double>(state.branch_nodes - first_node);
             state.trials_won += trial;
             return true;
         }
@@ -2943,7 +2955,8 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
         g_counted_so_far = counted;
         return given_up;
     };
-    bool over = ends(state.sweep_pref, g_sweep_race);
+    const auto rare = [&] { return static_cast<double>(state.state_hits) * kTuneRare < static_cast<double>(state.state_lookups); };
+    bool over = ends(state.sweep_pref, std::max<double>(g_sweep_race, rare() ? 0 : std::min(kSweepAgain * state.last_sweep, kSweepAgainMost)));
     double cost[4] = {};  // the nodes each direction is thought to take
     double spent = 0;  // those the last estimates took
     if (!over) {
@@ -2969,12 +2982,11 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
         }
         // The order of the lines, for the direction about to run (see kTuneFrom).
         if (sweeper && !over && best < HUGE_VAL) {
-            const bool rare = static_cast<double>(state.state_hits) * kTuneRare < static_cast<double>(state.state_lookups);
-            if (!rare && state.tuned > 0) {
+            if (!rare() && state.tuned > 0) {
                 sweeper->untune();
                 state.tuned = 0;
             }
-            if (rare && state.state_lookups >= kTuneAfter && best >= kTuneFrom && state.tuned * kTuneShare <= state.branch_nodes) {
+            if (rare() && state.state_lookups >= kTuneAfter && best >= kTuneFrom && state.tuned * kTuneShare <= state.branch_nodes) {
                 const std::uint64_t untuned = state.branch_nodes;
                 const int dir = static_cast<int>(std::min_element(cost, cost + 4) - cost);
                 const bool tuned = sweeper->tune(dir, kTuneSampled);
