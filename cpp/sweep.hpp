@@ -58,7 +58,7 @@ struct alignas(KW <= 2 ? 32 : 64) ProbeLine {
 // from memory. With a sweep's entries of 64 bytes, a quarter to half full and
 // up to 512 MB large, hard/3867 took 15% more cycles, medium/18297 15% and
 // easy_large/27174 16% for 8% fewer instructions at most; 16 and 32 MB were up
-// to 7% slower than 64. Not shipped: a sweep's keys and hashes in one cache
+// to 7% slower than 64, and with these of 32 bytes level. Not shipped: a sweep's keys and hashes in one cache
 // line, the cells they settle in another (hard/3867 +25% cycles, and +73% with
 // those fetched only once asked for).
 template <class Line>
