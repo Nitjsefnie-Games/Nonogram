@@ -301,13 +301,24 @@ class Sweeper final : public SweeperBase {
 public:
     Sweeper(SolveState& st, const std::vector<const LineSpec*>& rows, const std::vector<const LineSpec*>& cols, std::size_t budget)
         : st_(st), specs_{&rows, &cols}, n_{static_cast<int>(rows.size()), static_cast<int>(cols.size())} {
-        table_.init(budget);
-        probe_table_.init(budget);
         for (int s = 0; s < 2; ++s) {
             for (int i = 0; i < n_[s]; ++i) {
                 const std::uint64_t t = static_cast<std::uint64_t>((*specs_[s])[static_cast<std::size_t>(i)]->id) * 2 + (s == 1 ? g_tag_col_bit : 0);
-                const StateTable::Key a = line_seed(t | (1ULL << 42)), b = line_seed(static_cast<std::uint64_t>(i) | (1ULL << (40 + s)));
+                const StateTable::Key a = line_seed(t | (1ULL << 42));
                 tag_[s][i] = load128(&a);
+            }
+        }
+        budget_ = budget;
+    }
+
+    // What sweeps alone use, made for the first: most puzzles that need probes need no more.
+    __attribute__((noinline)) void init_sweeps() {
+        table_.init(budget_);
+        all_ends_ = std::make_unique<Ends[]>(4 * kMaxFastCells);
+        unasked_.reset(new Unasked[kUnaskedKept]);  // not zeroed: some pages
+        for (int s = 0; s < 2; ++s) {
+            for (int i = 0; i < n_[s]; ++i) {
+                const StateTable::Key b = line_seed(static_cast<std::uint64_t>(i) | (1ULL << (40 + s)));
                 seed_[s][i] = load128(&b);
             }
         }
@@ -323,10 +334,10 @@ public:
         untune();
         const int most = std::min(std::max(n_[0], n_[1]), 64 * W);
         most_bytes_ = round(sizeof(Head)) + static_cast<std::size_t>((most + 7) & ~7) * sizeof(Line) + 3 * round(static_cast<std::size_t>(most) * sizeof(__m128i));
-        budget_ = budget;
     }
 
     void load(const Picture& pic) override {
+        if (!all_ends_) init_sweeps();
         BoardSet live[2];
         __m128i key = _mm_setzero_si128();
         int unknown = 0;
@@ -445,8 +456,9 @@ public:
     }
     void follow(const SweeperBase& other) override {
         const Sweeper& o = static_cast<const Sweeper&>(other);
+        if (!all_ends_) init_sweeps();
         std::memcpy(orders_, o.orders_, sizeof orders_);
-        std::copy_n(o.all_ends_[0], 4 * kMaxFastCells, all_ends_[0]);
+        std::copy_n(o.all_ends_.get(), 4 * kMaxFastCells, all_ends_.get());
         if constexpr (W < LW) {
             if (!o.wider_) return;
             if (!wider_) wider_ = std::make_unique<Sweeper<KW, LW>>(st_, *specs_[0], *specs_[1], budget_);
@@ -464,7 +476,7 @@ public:
     // Makes ready for a sweep in direction `dir`.
     void start(int dir) {
         along_ = dir >> 1;
-        ends_ = all_ends_[dir] + base_[along_];
+        ends_ = all_ends_.get() + dir * kMaxFastCells + base_[along_];
         for (int k = 0, at = 0; k < n_[along_]; ++k) {
             const int l = orders_[dir][k] - base_[along_];
             if (l < 0 || l >= span_[along_]) continue;
@@ -599,6 +611,7 @@ private:
     static constexpr int kLongProbe = 8;  // lookups from which a probe is kept
 
     __attribute__((noinline)) void init_probes() {
+        probe_table_.init(budget_);
         const std::size_t cells = static_cast<std::size_t>(n_[0]) * static_cast<std::size_t>(n_[1]);
         fixpoints_.resize(2 * cells);
         probed_.resize(cells);
@@ -1973,8 +1986,8 @@ private:
     }
 
     struct End { int row, col; std::int8_t likely; };  // likely: the value that lived last
-    Ends all_ends_[4][kMaxFastCells];  // by direction and line
-    Ends* ends_ = all_ends_[0];        // of the direction under way
+    std::unique_ptr<Ends[]> all_ends_;  // by direction and line
+    Ends* ends_ = nullptr;              // of the direction under way
     int orders_[4][kMaxFastCells];     // the board's lines by direction, as a sweep takes them
     Order order_;                      // of the direction under way
     bool tuned_ = false;                // whether that is not the lines as they lie
@@ -1992,7 +2005,7 @@ private:
     // The last lines solved, for their languages.
     static constexpr std::uint64_t kUnaskedKept = 8;
     struct Unasked { std::uint64_t closed[KW]; BlockSpec::Later later; };
-    std::unique_ptr<Unasked[]> unasked_{new Unasked[kUnaskedKept]};
+    std::unique_ptr<Unasked[]> unasked_;
     __m128i unasked_key_[kUnaskedKept] = {};
     std::uint64_t last_unasked_ = kUnaskedKept;
     static __m128i unasked() { return _mm_set_epi32(0, 0, 1, 0); }
