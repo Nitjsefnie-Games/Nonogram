@@ -57,9 +57,9 @@ Requires **Python 3.14+**:
 ```
 pip install -r requirements.txt
 
-python solver.py nonograms/trivial/basic/1
+python solver.py nonograms/trivial/1
 python solver.py path/to/puzzle --print       # stream progress + grids
-python solver.py path/to/puzzle --benchmark   # measure first-solution time
+python solver.py path/to/puzzle --benchmark   # time five full solves
 ```
 
 The C++ port builds separately:
@@ -71,13 +71,21 @@ make -C cpp
 ## Tests and benchmarks
 
 The pytest suite is `cpp/bench/test_*.py`, which the `tests` leg below
-runs; beyond it the corpus under `nonograms/` is the test set and
-`baseline.jsonl` is the reference. Before and after a change that touches
-the solver:
+runs too:
 
 ```
-python scripts/baseline.py          # regenerate timings against the corpus
-python scripts/sum_times.py         # aggregate
+pip install -r requirements-test.txt
+make -C cpp
+python -m pytest cpp/bench
+```
+
+Beyond it the corpus under `nonograms/` is the test set and `baseline.jsonl`,
+the solutions of 200 of its puzzles, is the reference. Before and after a
+change that touches the solver:
+
+```
+python scripts/baseline.py nonograms baseline.jsonl --exclude partially_solved   # the same solutions?
+python scripts/sum_times.py nonograms                                            # sum of the recorded times
 ```
 
 `scripts/cpuset_setup.sh` / `cpuset_teardown.sh` pin the benchmark to
@@ -119,8 +127,7 @@ legs of `ci gate`:
   temporary cgroup tree) and `cpp/bench/count_test.py` (count mode against
   enumeration on random grids). `report` gates the coverage of the Python solver's
   modules against the floor in `.github/ci-thresholds.json`, which only
-  rises (it is low because the suite drives the C++ solver, not the Python
-  one); on a push to `master` it commits the raised records and the test
+  rises; on a push to `master` it commits the raised records and the test
   times in `.github/test-times.json`. `test-ratchet comment` writes its
   pull-request comment for a fork's or Dependabot's pull request once
   `ci gate` completes.
