@@ -1335,7 +1335,9 @@ private:
     // look for a split. Of the states in such a row
     // the table gets the first few and, by their key, one in 16 of the rest:
     // with none of them hard/3867 has 22% more nodes, with all of them
-    // medium/18297 takes 6% more cycles. Not shipped: looking a state up only
+    // medium/18297 takes 6% more cycles. Not shipped: leaving states of one node
+    // out of the table (medium/38332 +22% nodes, hard/23210 +14%, easy_large/7382
+    // +12%, medium/18297 level); looking a state up only
     // after the first turns of its settles, while its entry arrives
     // (medium/38332 +2 to +21% cycles, four others level or slower); proving
     // the next cells of a row with one value dead from the same state, two to
