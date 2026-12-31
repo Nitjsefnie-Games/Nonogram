@@ -1075,11 +1075,12 @@ std::vector<std::uint64_t> g_cross_xor;
 LineSweepMemo* lay_out_memos(const std::vector<const LineSpec*>& mapped_rows, const std::vector<const LineSpec*>& mapped_cols,
                              std::vector<LineSweepMemo>& memo, std::vector<std::uint64_t>& arena) {
     const std::size_t H = mapped_rows.size(), W = mapped_cols.size();
-    memo.assign(H + W, LineSweepMemo{});
     std::size_t words = 0;
     for (const LineSpec* s : mapped_rows) if (s->automaton) words += 2 * (W + 1);
     for (const LineSpec* s : mapped_cols) if (s->automaton) words += 2 * (H + 1);
+    memo.assign(words == 0 ? 0 : H + W, LineSweepMemo{});
     arena.assign(words, 0);
+    if (words == 0) return nullptr;
     std::uint64_t* p = arena.data();
     for (std::size_t i = 0; i < H + W; ++i) {
         if (!(i < H ? mapped_rows[i] : mapped_cols[i - H])->automaton) continue;
@@ -4404,7 +4405,7 @@ public:
         std::size_t room = 0;
         for (const Clues* clues : {&rows, &cols})
             for (const std::vector<int>& clue : *clues) room += BlockSpec::room(clue);
-        lengths_.reset(new BlockSpec::Eight[room]());
+        room_.reset(new unsigned char[room]());
     }
     // The lines' specs.
     std::vector<const LineSpec*> map(const Clues& lines) {
@@ -4422,7 +4423,7 @@ private:
         for (std::size_t i = 0; i < seen_.size(); ++i)
             if (seen_[i].hash == h && *seen_[i].clue == clue) return &specs_[i];
         seen_.push_back(Seen{h, &clue});
-        specs_.push_back(make_line_spec(clue, longest_, &lengths_[used_]));
+        specs_.push_back(make_line_spec(clue, longest_, &room_[used_]));
         used_ += BlockSpec::room(clue);
         specs_.back().id = static_cast<int>(specs_.size()) - 1;
         return &specs_.back();
@@ -4431,7 +4432,7 @@ private:
     int longest_;
     std::vector<LineSpec> specs_;
     std::vector<Seen> seen_;
-    std::unique_ptr<BlockSpec::Eight[]> lengths_;  // of all clues, as an allocation for each takes longer than the rest of its spec
+    std::unique_ptr<unsigned char[]> room_;  // BlockSpec::room() of all clues, as an allocation for each takes longer than the rest of its spec
     std::size_t used_ = 0;
 };
 }  // namespace
