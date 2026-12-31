@@ -1355,7 +1355,13 @@ private:
     // fewer nodes). Nor remembering of each cell's value the lines its last proof
     // of death went by and what they had left, the last four times: that knows
     // again 18% of medium/18297's dead values and 6% of hard/3867's, for +1% and
-    // +9% instructions.
+    // +9% instructions. Nor clauses, the few cells whose values made a value dead,
+    // learned from its settle's implications: the last eight of each value know
+    // two thirds of the dead ones again, but those are the settles whose lines
+    // are in the nearest cache, and learning takes 12k cycles (from every dead
+    // value medium/18297, hard/3867 and hard/23210 +40 to +70%, from one in 16 or
+    // 64 level). Nor such clauses for whole dead subtrees, resolved back to the
+    // branch (medium/18297 11% fewer of them, nodes level).
     bool node(int at, int spare, int free, const Region& rg, int from = -1) {
         Frame f = frame(at), g = frame(spare);
         Set left = f.h->live[along_] & rg.lines[along_];
@@ -1370,10 +1376,10 @@ private:
         const std::size_t path_at_entry = st_.path_len, marks_at_entry = marks_.size();
         const bool latched = st_.skip_probing;
         ++st_.state_lookups;
-        if (const u128* hit = st_.state_cache.find(key)) {
+        if (const StateTable::Slot* const hit = st_.state_cache.find(key)) {
             ++st_.state_hits;
             st_.state_cache.used(hit);
-            st_.result = *hit;
+            st_.result = st_.state_cache.count(hit);
             return true;
         }
         u128 total = 0;
@@ -1444,11 +1450,11 @@ private:
                 const StateTable::Key k = state_key(f, rg);
                 if (st_.branch_depth - depth_at_entry > 3 && (k.b >> 32 & 15) != 0) continue;
                 ++st_.state_lookups;
-                if (const u128* hit = st_.state_cache.find(k)) {
+                if (const StateTable::Slot* const hit = st_.state_cache.find(k)) {
                     ++st_.state_hits;
                     st_.state_cache.used(hit);
                     explored(st_.branch_depth);
-                    total = *hit;
+                    total = st_.state_cache.count(hit);
                     break;
                 }
                 marks_.push_back(Mark{k, st_.branch_nodes});

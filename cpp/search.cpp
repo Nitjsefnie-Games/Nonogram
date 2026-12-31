@@ -1307,14 +1307,15 @@ private:
 };
 
 // Fixed-budget table of region counts by state (see SolveState::state_cache).
-// Open addressing over 32-byte slots: a 120-bit key (two words of a wyhash
-// chain over the region's line keys; the top byte of the second word holds
-// the entry's work, log2 of the branch nodes its subtree cost), then the
-// count. The key is a hash, not the state: with n entries the chance of a
-// false hit is about n^2 / 2^121, under 1e-20 at a billion entries. A
-// lookup probes a window of kWindow slots; an insert into a full window
-// evicts the entry with the least work, since an entry's value is the
-// search it saves. The budget is NONOGRAM_STATE_CACHE_MB (default 512).
+// Open addressing over 16-byte slots, four to a cache line: 88 bits of the key
+// (the sum of the hashes of the region's lines), the entry's work (log2 of the
+// branch nodes its subtree cost) and the count. The key is a hash, not the
+// state: at a full budget (2^25 entries) the chance of a false hit is 2^-63 a
+// lookup. An insert into full lines evicts the entry with the least work, since
+// an entry's value is the search it saves. The budget is
+// NONOGRAM_STATE_CACHE_MB (default 512). Slots of 32 bytes, which held the
+// whole key and count, took 5 to 8% more cycles on medium/38332,
+// easy_large/7382, easy_large/36950 and easy_medium/38583.
 // Once the whole budget is full, an eviction takes kAge quarters of a
 // doubling off the work of the entries in its windows, and a hit adds
 // kHitWorth: without that the large entries of searches long over were never
@@ -1339,8 +1340,12 @@ inline void copy_words(u128& to, u128 from) {
 class StateTable {
 public:
     struct Key { std::uint64_t a, b; };
-    static constexpr int kWindow = 2;  // a cache line
-    static constexpr std::uint64_t kWorkMask = 0xFFULL << 56;
+    // key: the key's first word, 0 in an empty slot. rest, from the top: the
+    // work byte, 24 bits of the second word, then the count, or with kFar set
+    // the place in far_ that has it.
+    struct Slot { std::uint64_t key, rest; };
+    static constexpr int kWindow = 4;  // a cache line
+    static constexpr std::uint64_t kWorkMask = 0xFFULL << 56, kKeyMask = 0xFFFFFFULL << 32, kFar = 1ULL << 31;
     static constexpr std::uint64_t kAge = 2, kHitWorth = 12;
 
     // Starts at kMinSlots and grows when three quarters full up to the budget,
@@ -1352,63 +1357,76 @@ public:
         while (max_slots_ * 2 <= want) max_slots_ *= 2;
         nslots_ = kMinSlots;
         slots_.assign(nslots_);
-        mask_ = nslots_ - 1;
+        mask_ = nslots_ / kWindow - 1;
         count_ = 0;
     }
     std::size_t size() const { return count_; }
     std::size_t slots() const { return nslots_; }
 
-    // Empty slots have a == 0 && b == 0; a real key with both words zero is
-    // nudged so it can never read as empty.
-    static Key normalize(std::uint64_t a, std::uint64_t b) {
-        b &= ~kWorkMask;
-        if (a == 0 && b == 0) b = 1;
-        return Key{a, b};
-    }
+    static Key normalize(std::uint64_t a, std::uint64_t b) { return Key{a + (a == 0), b & ~kWorkMask}; }
 
-    // A key's slots are the cache line its first word names, then the one its
-    // second word names. An entry takes the first free slot, and an eviction
-    // happens only with both lines full, so a scan stops at the first empty
-    // slot. In a full table a miss reads every slot: with two windows of 8,
-    // four lines each, insane/7785 took a quarter more cycles for the same nodes,
-    // and at 4 and 16 MB no puzzle took more than 2% fewer instructions.
-    std::size_t slot_of(std::uint64_t h, int p) const {
-        return (static_cast<std::size_t>(h) & mask_ & ~static_cast<std::size_t>(kWindow - 1)) + static_cast<std::size_t>(p);
-    }
-    // work_lg, when given, receives the hit entry's work byte (log2 of the
-    // branch nodes its subtree cost when it was stored).
-    __attribute__((always_inline)) const u128* find(Key k, int* work_lg = nullptr) const {
-        for (const std::uint64_t h : {k.a, k.b}) {
+    // A key's slots are the cache line its first word names, then the one that
+    // word's upper half names. An entry takes the first free slot, and an
+    // eviction happens only with both lines full, so a scan stops at the first
+    // empty slot. In a full table a miss reads every slot: with two windows of
+    // four lines each, insane/7785 took a quarter more cycles for the same nodes.
+    __attribute__((always_inline)) const Slot* find(Key k) const {
+        for (const std::uint64_t h : {k.a, k.a >> 32}) {
+            const Slot* const l = line(h);
+#ifdef __AVX512F__
+            const __m512i in = _mm512_load_si512(l);
+            const __m512i want = _mm512_broadcast_i64x2(_mm_set_epi64x(static_cast<long long>(k.b), static_cast<long long>(k.a)));
+            const __m512i part = _mm512_broadcast_i64x2(_mm_set_epi64x(static_cast<long long>(kKeyMask), -1));
+            const unsigned same = _mm512_testn_epi64_mask(_mm512_xor_si512(in, want), part);
+            const unsigned hit = same & (same >> 1) & 0x55;  // both words of a slot
+            if (hit != 0) return l + (__builtin_ctz(hit) >> 1);
+            if ((_mm512_testn_epi64_mask(in, in) & 0x55) != 0) return nullptr;
+#else
             for (int p = 0; p < kWindow; ++p) {
-                const Slot& s = slots_[slot_of(h, p)];
-                if (s.a == k.a && (s.b & ~kWorkMask) == k.b) {
-                    if (work_lg) *work_lg = static_cast<int>(s.b >> 56);
-                    return &s.count;
-                }
-                if (s.a == 0 && s.b == 0) return nullptr;
+                if (l[p].key == k.a && ((l[p].rest ^ k.b) & kKeyMask) == 0) return l + p;
+                if (l[p].key == 0) return nullptr;
             }
+#endif
         }
         return nullptr;
     }
+    // Of what find() returned: its count and its work byte.
+    u128 count(const Slot* s) const {
+        const std::uint64_t c = s->rest & (kFar - 1);
+        return __builtin_expect((s->rest & kFar) != 0, 0) ? far_[c] : c;
+    }
+    static int work(const Slot* s) { return static_cast<int>(s->rest >> 56); }
     // Both lines, as the first is often full of others long before the table is:
-    // medium/38332 -8 to -11% cycles, hard/3867 -4%, five others level or less.
+    // with the first alone medium/38332, easy_large/7382 and easy_large/36950
+    // take 3 to 5% more cycles.
     // Not shipped: a mark at the lines that a key has found full, so that the
     // second need not be read behind the others (level, also with this).
     void prefetch(Key k) const {
-        __builtin_prefetch(&slots_[slot_of(k.a, 0)]);
-        __builtin_prefetch(&slots_[slot_of(k.b, 0)]);
+        __builtin_prefetch(line(k.a));
+        __builtin_prefetch(line(k.a >> 32));
     }
     // To be called with what find() returned, once the search has used it.
-    void used(const u128* hit) {
+    void used(const Slot* hit) {
         ++hits_;
-        if (__builtin_expect(crowded_, 0)) promote(hit);
+        if (__builtin_expect(crowded_, 0)) const_cast<Slot*>(hit)->rest += std::min(kHitWorth, 255 - (hit->rest >> 56)) << 56;
     }
 
     // Returns true when an occupied slot was overwritten.
     bool insert(Key k, u128 count, std::uint64_t work_nodes) {
         ++inserts_;
         if ((count_ + 1) * 4 > nslots_ * 3 && nslots_ < max_slots_ && pays()) grow();
-        return place(k.a, k.b | (static_cast<std::uint64_t>(encode_work(work_nodes)) << 56), count);
+        std::uint64_t c = static_cast<std::uint64_t>(count);
+        if (__builtin_expect(count >= kFar, 0)) {
+            if (free_far_.empty()) {
+                free_far_.push_back(far_.size());
+                far_.push_back(0);
+            }
+            c = free_far_.back();
+            free_far_.pop_back();
+            far_[c] = count;
+            c |= kFar;
+        }
+        return place(Slot{k.a, static_cast<std::uint64_t>(encode_work(work_nodes)) << 56 | (k.b & kKeyMask) | c});
     }
     // The work byte is log2 of the node count with two fraction bits
     // (byte = 4*lg + next two mantissa bits), so decode_work is within 20%.
@@ -1425,10 +1443,12 @@ public:
     }
 
 private:
-    struct Slot { std::uint64_t a, b; u128 count; };
     static constexpr std::size_t kMinSlots = 4096;
-    static constexpr std::size_t kCheapSlots = std::size_t{1} << 18;  // 8 MB
+    static constexpr std::size_t kCheapSlots = std::size_t{1} << 19;  // 8 MB
     static constexpr std::uint64_t kHitPays = 16;
+
+    Slot* line(std::uint64_t h) { return &slots_[(static_cast<std::size_t>(h) & mask_) * kWindow]; }
+    const Slot* line(std::uint64_t h) const { return &slots_[(static_cast<std::size_t>(h) & mask_) * kWindow]; }
 
     // A full table grows past kCheapSlots only while enough of what it stores is
     // asked for again: medium/18297 hits 2% of its states, the others 10 to 50%.
@@ -1440,7 +1460,7 @@ private:
         return !held_;
     }
 
-    // Doubles while small; from 64k slots (2 MB, one huge page) grows 4x,
+    // Doubles while small; from 128k slots (2 MB, one huge page) grows 4x,
     // since every growth re-places every entry (two window scans each) and
     // the re-placing was 2/3 of StateTable::insert on easy_medium/108.
     // Capped by the budget-derived max_slots_, which is a power of two.
@@ -1451,59 +1471,46 @@ private:
     void grow() {
         HugeArray<Slot> old;
         old.swap(slots_);
-        std::size_t factor = (nslots_ >= (std::size_t{1} << 16)) ? 4 : 2;
+        std::size_t factor = (nslots_ >= (std::size_t{1} << 17)) ? 4 : 2;
         while (factor > 2 && nslots_ * factor > max_slots_) factor /= 2;
         nslots_ *= factor;
         hits_ = inserts_ = 0;
         crowded_ = false;
-        mask_ = nslots_ - 1;
+        mask_ = nslots_ / kWindow - 1;
         slots_.assign(nslots_);
         count_ = 0;
-        for (const Slot& s : old) {
-            if (s.a == 0 && s.b == 0) continue;
-            place(s.a, s.b, s.count);
-        }
+        for (const Slot& s : old) if (s.key != 0) place(s);
     }
 
-    __attribute__((noinline)) void promote(const u128* hit) {
-        const std::size_t at = static_cast<std::size_t>(reinterpret_cast<const char*>(hit) - reinterpret_cast<const char*>(&slots_[0]));
-        Slot& s = slots_[at / sizeof(Slot)];
-        s.b += std::min(kHitWorth, 255 - (s.b >> 56)) << 56;
-    }
-    __attribute__((noinline)) void age(std::uint64_t a, std::uint64_t b) {
-        for (const std::uint64_t h : {a, b}) {
-            for (int p = 0; p < kWindow; ++p) {
-                Slot& s = slots_[slot_of(h, p)];
-                s.b -= std::min(kAge, s.b >> 56) << 56;
-            }
-        }
-    }
-
-    // b carries the work byte. Returns true when an occupied slot was overwritten.
-    bool place(std::uint64_t a, std::uint64_t b, u128 count) {
-        std::size_t victim = 0;
+    // Returns true when an occupied slot was overwritten.
+    bool place(const Slot& entry) {
+        Slot* const lines[2] = {line(entry.key), line(entry.key >> 32)};
+        Slot* victim = nullptr;
         std::uint64_t victim_work = ~0ULL;
-        for (const std::uint64_t h : {a, b & ~kWorkMask}) {
+        for (Slot* const l : lines) {
             for (int p = 0; p < kWindow; ++p) {
-                const std::size_t i = slot_of(h, p);
-                Slot& s = slots_[i];
-                if (s.a == 0 && s.b == 0) {
-                    s.a = a; s.b = b; copy_words(s.count, count);
+                if (l[p].key == 0) {
+                    l[p] = entry;
                     ++count_;
                     return false;
                 }
-                if (s.b >> 56 < victim_work) { victim_work = s.b >> 56; victim = i; }
+                if (l[p].rest >> 56 < victim_work) { victim_work = l[p].rest >> 56; victim = &l[p]; }
             }
         }
         crowded_ = nslots_ == max_slots_ || held_;
-        if (crowded_) age(a, b & ~kWorkMask);
-        // Both windows full: the entry with the least work goes.
-        Slot& s = slots_[victim];
-        s.a = a; s.b = b; copy_words(s.count, count);
+        if (crowded_) {
+            for (Slot* const l : lines)
+                for (int p = 0; p < kWindow; ++p) l[p].rest -= std::min(kAge, l[p].rest >> 56) << 56;
+        }
+        // Both lines full: the entry with the least work goes.
+        if (__builtin_expect((victim->rest & kFar) != 0, 0)) free_far_.push_back(victim->rest & (kFar - 1));
+        *victim = entry;
         return true;
     }
 
     HugeArray<Slot> slots_;
+    std::vector<u128> far_;                // the counts of kFar and more
+    std::vector<std::uint64_t> free_far_;  // the places in it not in use
     std::size_t nslots_ = 0, mask_ = 0, count_ = 0, max_slots_ = 0;
     std::uint64_t hits_ = 0, inserts_ = 0;  // of late
     bool held_ = false;     // full, and not worth growing
@@ -3556,13 +3563,12 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
         }
         if (cache_this_node) {
             ++state.state_lookups;
-            int hit_work = 0;
             if (g_debug_stats) ++g_stat_sc_lookups[nb];
-            const u128* hit = state.state_cache.find(state_key, &hit_work);
+            const StateTable::Slot* const hit = state.state_cache.find(state_key);
             if (hit) {
                 ++state.state_hits;
+                const std::uint64_t saved = StateTable::decode_work(StateTable::work(hit));
                 state.state_cache.used(hit);
-                const std::uint64_t saved = StateTable::decode_work(hit_work);
                 state.sc_saved[nb] += saved;
                 if (g_debug_stats) { ++g_stat_sc_hits[nb]; g_stat_sc_saved[nb] += saved; }
             }
@@ -3575,7 +3581,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
                 state.sc_saved[nb] = 0;
             }
             if (hit && !g_state_cache_probe_only) {
-                state.result = *hit;
+                state.result = state.state_cache.count(hit);
                 return true;
             }
         }
