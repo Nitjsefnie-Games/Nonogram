@@ -20,7 +20,7 @@ constraint propagation stalls.
 ├── webpbn.py             # webpbn.com fetcher (library + CLI)
 ├── solver.py             # CLI: solve a single puzzle file
 ├── categorize.py         # CLI: harvest webpbn → solve → categorize
-├── webpbn_progress.txt   # last webpbn ID processed by `categorize.py`
+├── webpbn_progress.txt   # ID of the last puzzle `categorize.py` found
 └── nonograms/            # categorized puzzle corpus
     ├── trivial/<id>          # strategy stored in `# strategy=...` header
     ├── easy_small/<id>
@@ -107,11 +107,13 @@ python categorize.py                       # resume from webpbn_progress.txt
 python categorize.py --start 1             # start over
 python categorize.py --max-puzzles 100     # cap this run
 python categorize.py --max-not-found 50    # stop after N consecutive misses
-python categorize.py --timeout 60          # skip puzzles slower than 60s
+python categorize.py --timeout 60          # leave a puzzle after 60 s
 ```
 
-Only black-and-white puzzles are accepted; colored ones are skipped. While a
-puzzle is being solved the clues are written to `nonograms/in_progress/<id>`
+Only black-and-white puzzles are accepted; colored ones and those that hide some
+clue numbers are skipped. When webpbn does not answer, the harvest stops, and the
+next one asks for the same ID again. A puzzle left at the timeout goes to
+`nonograms/partially_solved/` when a solution was found. While a puzzle is being solved the clues are written to `nonograms/in_progress/<id>`
 so a crash leaves no orphaned ID.
 
 ### Difficulty categories

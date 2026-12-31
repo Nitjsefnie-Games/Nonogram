@@ -6,6 +6,8 @@ import requests
 
 
 def fetch_webpbn(num):
+    """The puzzle's clues, or None when there is no such puzzle or no solver here
+    takes it. Raises requests.RequestException when webpbn does not answer."""
     data = {
         "go": 1,
         "id": num,
@@ -14,11 +16,9 @@ def fetch_webpbn(num):
         "xml_soln": "on",
     }
     url = "https://webpbn.com/export.cgi/webpbn%06i.sgriddler" % num
-    try:
-        text = requests.post(url, data, timeout=30).text
-        return parse_clues(text)
-    except Exception:
-        return None
+    response = requests.post(url, data, timeout=30)
+    response.raise_for_status()
+    return parse_clues(response.text)
 
 
 def parse_clues(xml_data):
@@ -38,6 +38,9 @@ def parse_clues(xml_data):
         formatted_clue = ""
         for line in clue.findall('./line'):
             counts = [count.text for count in line.findall('./count')]
+            # A number the puzzle hides (a blot) is exported as 0.
+            if '0' in counts and len(counts) > 1:
+                return None
             if counts:
                 formatted_clue += ' '.join(counts) + '\n'
             else:
@@ -62,9 +65,12 @@ def main():
     parser.add_argument('-o', '--out', help='write to this file instead of stdout')
     args = parser.parse_args()
 
-    clue_text = fetch_webpbn(args.id)
+    try:
+        clue_text = fetch_webpbn(args.id)
+    except requests.RequestException as exc:
+        sys.exit(f"#{args.id}: webpbn does not answer: {exc}")
     if clue_text is None:
-        print(f"#{args.id}: not found or not black-and-white", file=sys.stderr)
+        print(f"#{args.id}: not found, not black-and-white or with hidden clue numbers", file=sys.stderr)
         sys.exit(1)
 
     if args.out:

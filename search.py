@@ -25,12 +25,12 @@ def solve(rows, cols, print_progress=False):
     yield from solve_real(mapped_rows, mapped_cols, pic, state)
 
 
-def solve_with_strategy(rows, cols, print_progress=False):
+def solve_with_strategy(rows, cols, print_progress=False, timeout=None):
     _reset_line_cache()
     pic = Picture(len(rows), len(cols))
     mapped_rows = [states_pregen(clue) for clue in rows]
     mapped_cols = [states_pregen(clue) for clue in cols]
-    state = SolveState(print_progress)
+    state = SolveState(print_progress, timeout)
     solution_count = sum(1 for _ in solve_real(mapped_rows, mapped_cols, pic, state))
     return solution_count, state.get_strategy()
 
@@ -159,6 +159,7 @@ def probe_cell(row, col, val, mapped_rows, mapped_cols, pic):
 
 
 def solve_backtrack(mapped_rows, mapped_cols, pic, state):
+    state.check_time()
     scores = get_neighbor_scores(pic)
     unknown_mask = (pic.pixels == UNKNOWN)
     unknown_coords = np.argwhere(unknown_mask)
@@ -181,6 +182,7 @@ def solve_backtrack(mapped_rows, mapped_cols, pic, state):
         best_first_val = FULL
 
         for coord in sorted_coords:
+            state.check_time()
             row, col = coord[0], coord[1]
 
             full_ok, full_pixels = probe_cell(row, col, FULL, mapped_rows, mapped_cols, pic)
