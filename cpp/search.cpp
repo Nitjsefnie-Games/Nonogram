@@ -1321,11 +1321,15 @@ public:
         if (crowded_) __builtin_prefetch(&slots_[slot_of(k.b, 0)]);
     }
     // To be called with what find() returned, once the search has used it.
-    void used(const u128* hit) { if (__builtin_expect(crowded_, 0)) promote(hit); }
+    void used(const u128* hit) {
+        ++hits_;
+        if (__builtin_expect(crowded_, 0)) promote(hit);
+    }
 
     // Returns true when an occupied slot was overwritten.
     bool insert(Key k, u128 count, std::uint64_t work_nodes) {
-        if ((count_ + 1) * 4 > nslots_ * 3 && nslots_ < max_slots_) grow();
+        ++inserts_;
+        if ((count_ + 1) * 4 > nslots_ * 3 && nslots_ < max_slots_ && pays()) grow();
         return place(k.a, k.b | (static_cast<std::uint64_t>(encode_work(work_nodes)) << 56), count);
     }
     // The work byte is log2 of the node count with two fraction bits
@@ -1345,6 +1349,16 @@ public:
 private:
     struct Slot { std::uint64_t a, b; u128 count; };
     static constexpr std::size_t kMinSlots = 4096;
+    static constexpr std::size_t kCheapSlots = std::size_t{1} << 18;  // 8 MB
+    static constexpr std::uint64_t kHitPays = 16;
+
+    // A full table grows past kCheapSlots only while enough of what it stores is
+    // asked for again: medium/18297 hits 2% of its states, the others 10 to 50%.
+    bool pays() {
+        held_ = nslots_ >= kCheapSlots && hits_ * kHitPays < inserts_;
+        if (held_ && inserts_ > nslots_) hits_ = inserts_ = 0;
+        return !held_;
+    }
 
     // Doubles while small; from 64k slots (2 MB, one huge page) grows 4x,
     // since every growth re-places every entry (two window scans each) and
@@ -1356,6 +1370,8 @@ private:
         std::size_t factor = (nslots_ >= (std::size_t{1} << 16)) ? 4 : 2;
         while (factor > 2 && nslots_ * factor > max_slots_) factor /= 2;
         nslots_ *= factor;
+        hits_ = inserts_ = 0;
+        crowded_ = false;
         mask_ = nslots_ - 1;
         slots_.assign(nslots_);
         count_ = 0;
@@ -1395,7 +1411,7 @@ private:
                 if (s.b >> 56 < victim_work) { victim_work = s.b >> 56; victim = i; }
             }
         }
-        crowded_ = nslots_ == max_slots_;
+        crowded_ = nslots_ == max_slots_ || held_;
         if (crowded_) age(a, b & ~kWorkMask);
         // Both windows full: the entry with the least work goes.
         Slot& s = slots_[victim];
@@ -1405,7 +1421,9 @@ private:
 
     HugeArray<Slot> slots_;
     std::size_t nslots_ = 0, mask_ = 0, count_ = 0, max_slots_ = 0;
-    bool crowded_ = false;  // has evicted at its full size
+    std::uint64_t hits_ = 0, inserts_ = 0;  // of late
+    bool held_ = false;     // full, and not worth growing
+    bool crowded_ = false;  // has evicted at its full size, or held
 };
 
 // One line's 128-bit seed for the state cache: depends on the line's tag
