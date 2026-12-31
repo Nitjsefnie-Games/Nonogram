@@ -320,9 +320,8 @@ constexpr int kSmallNoProbe = 47;
 // (Sweeper::estimate). The share of the region explored in a few thousand
 // nodes, which decided before, ranked hard/3867's best direction last: 33.7G
 // instructions against 16-25G by the sampling's luck, 13.7G at best.
-// Estimating again what is left whenever a sweep outran its estimate, two
-// rounds of sampling and a correction learned from finished sweeps gained
-// nothing.
+// Two rounds of sampling before the first sweep and a correction learned from
+// finished sweeps gained nothing.
 // kSweepBelow (branch nodes, probes): at 130 hard/23210 goes from 501k and
 // 74k to 4.4M and 1.5M, hard/30532 from 0.5 s to 6.6 s; at 600 easy_large/7382
 // and medium/18297 no longer finish in 20 s (2.3 s and 15 s). Measured and
@@ -332,30 +331,38 @@ constexpr int kSmallNoProbe = 47;
 // line, 1.1x (easy_large/12534) to 2.3x (medium/38332) the nodes.
 constexpr int kSweepBelow = 250;
 constexpr int kSweepRace = 2000;
-// A search's regions are much alike, and an estimate is often off by twice:
-// the direction that won the last estimated race sweeps the next region too
-// unless another is thought to take less than 1 / kSweepLoyal of its nodes.
-// Instructions over 8 to 10 sampling seeds: hard/3867 20.2G to 18.6G,
-// hard/23210 3.2G to 2.6G, easy_large/7382 3.2G to 3.0G, nine others level.
-// Not shipped: 4 (easy_large/7382 6% more than at 2); dividing its estimate
-// (hard/3867 22.8G); weighting all four by their past estimates (20.1G).
-constexpr double kSweepLoyal = 2.0;
-constexpr double kSweepSlack = 3.0;
-constexpr double kSweepDoubt = 1.5;  // 1: hard/23210 takes 1.4 times the instructions
+// The race runs the direction whose sweep is thought to take the fewest nodes
+// for the chance to finish (SweepOdds), until that figure is kSweepHold times
+// the next direction's. A search's regions are much alike, so the estimate of
+// the direction that won last counts 1 / kSweepLoyal. Against running the
+// least estimate for three times that, over sampling seeds, the mean and the
+// most instructions: medium/18297 19.4G and 43G to 19.0G and 24G (22 seeds),
+// extreme/30254 120G and 223G to 100G and 115G (9), hard/3867 18.2G and 33G to
+// 18.4G and 25G (10); hard/23210, easy_large/7382 and medium/38332 within 10%
+// on the mean (10), extreme/2712 level and insane/7785 7% more (3). Not
+// shipped: loyalty of 2 (hard/3867 20.6G) and of 1 (20.1G), a hold of 2
+// (hard/23210 3.8G against 3.4G).
+constexpr double kSweepLoyal = 1.4, kSweepHold = 4.0;
+constexpr double kSweepStep = 1.2;  // a direction's next run takes it to this many times the nodes it had, at least
+constexpr double kSweepFirst = 0.25;  // and its first to this share of its estimate
 // An estimate stops at this many times the least so far. Instructions over four
 // sampling seeds of seven puzzles: 8 takes 2.8% more on average, 1.3 on
 // hard/23210 1.6 times as many.
 constexpr double kSweepHopeless = 2.0;
-// A sweep that outran its estimate after kFinerPays times the nodes that
-// kFiner times the samples take has the directions within kSweepFar of the
-// least estimated again from as many; from then on a sweep thought to take
-// kFinerWorth times those nodes waits for still more samples. Regions of some
-// 750 cells were estimated over 100 times too short from 32 samples, and 83%
-// of extreme/2712's nodes went into sweeps given up. Not shipped: more samples
-// before any sweep has outrun its estimate (hard/30532 eight times the
-// instructions, medium/38332 1.8 times).
-constexpr std::size_t kFiner = 8, kMostSampled = 2048;
-constexpr double kFinerPays = 3.0, kFinerWorth = 20.0, kSweepFar = 8.0;
+// The directions within kSweepFar of the least are estimated again from kFiner
+// times the samples once the runs since the last estimates took kFinerPays
+// times the nodes that costs, and either a direction ran kSweepOutran times
+// its estimate or what is left is thought to take kFinerWorth times that cost.
+// The state table holds what the runs finished, so these estimates are of
+// what is left. Regions of some 750 cells were estimated over 100 times too
+// short from 32 samples. Not shipped: more samples before any run
+// (hard/30532 eight times the instructions); only once one outran its estimate
+// (extreme/30254 193G instructions against 102G, medium/18297 20.7G against
+// 19.3G, but hard/3867 16.7G against 18.4G and extreme/2712 553G against 705G).
+constexpr std::size_t kFiner = 8;
+constexpr double kFinerPays = 3.0, kFinerWorth = 10.0, kSweepOutran = 1.5, kSweepFar = 8.0;
+// The deviation of log2(nodes / estimate) at 32, 256 and 2048 samples.
+constexpr double kSpread[] = {2.0, 1.4, 0.9};
 // Past kSweepBelow a sweep is a trial. Whether it beats probing varies by
 // orders of magnitude between regions of one size, so a region of up to
 // kTrialBelow cells is given back to probing when the estimate or the trial
@@ -1525,7 +1532,6 @@ struct SolveState {
     int sweep_dir = -1;
     std::shared_ptr<SweeperBase> sweeper;  // made at the first sweep, on lines the state cache takes
     int sweep_pref = 0;             // the direction that won last
-    int sweep_won = -1;             // the direction that won the last race that took estimates
     std::uint64_t race_limit = ~0ULL;  // branch_nodes past which a sweep on trial gives up
     bool race_abort = false;
     bool on_trial = false;           // in the sweep of a region past kSweepBelow
@@ -2810,12 +2816,42 @@ void make_sweeper(SolveState& state, int key_words, const std::vector<const Line
     }
 }
 
+// What a sweep not finished after `age` nodes is thought to take still, over
+// the chance that it finishes for that, at the budget where this is least
+// (Gittins' index of a job). A sweep's nodes are its estimate times a
+// lognormal factor, `spread` the deviation of its log2.
+class SweepOdds {
+public:
+    explicit SweepOdds(double spread) {
+        double lives[kSteps], spent[kSteps];  // at step i: the chance not to be finished, the mean nodes so far
+        for (int i = 0; i < kSteps; ++i) {
+            lives[i] = std::erfc(at(i) / (spread * M_LN2 * M_SQRT2)) / 2;
+            spent[i] = i == 0 ? 0 : spent[i - 1] + (lives[i] + lives[i - 1]) / 2 * (std::exp(at(i)) - std::exp(at(i - 1)));
+        }
+        for (int i = 0; i + 1 < kSteps; ++i) {
+            cost_[i] = HUGE_VAL;
+            for (int j = i + 1; j < kSteps; ++j) cost_[i] = std::min(cost_[i], (spent[j] - spent[i]) / std::max(lives[i] - lives[j], 1e-300));
+        }
+    }
+    double operator()(double age, double estimate) const {
+        constexpr int last = kSteps - 2;
+        const double i = (std::log(std::max(age / estimate, 1e-9)) - at(0)) / kStep;
+        if (i > last) return age / std::exp(at(last)) * cost_[last];
+        return estimate * cost_[static_cast<int>(std::max(i, 0.0))];
+    }
+
+private:
+    static constexpr int kSteps = 140;
+    static constexpr double kStep = 0.1;
+    static double at(int i) { return kStep * i - 6; }  // ln(nodes / estimate)
+    double cost_[kSteps];
+};
+
 // Counts the current region by a row or column sweep. The direction that won
 // last gets g_sweep_race nodes; a region that takes more is estimated in all
-// four, and the cheapest sweeps it, for kSweepSlack times its estimate before
-// the next cheapest has its turn. With `trial` the sweep itself is on trial
-// (see kTrialBelow): given up, it sets given_up and leaves the node as it
-// found it.
+// four, and they take turns (see kSweepLoyal). With `trial` the sweep itself
+// is on trial (see kTrialBelow): given up, it sets given_up and leaves the
+// node as it found it.
 bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
                  const std::vector<const LineSpec*>& mapped_cols,
                  Picture& pic,
@@ -2849,7 +2885,6 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
     // ends there: the sweep is finished, stopped or not wanted any more.
     bool result = true;
     double gain = 0;  // the share of the region it explored
-    bool estimated = false;
     const auto ends = [&](int dir, double budget) {
         const std::uint64_t left = stop_at - std::min(stop_at, state.branch_nodes);
         state.race_limit = budget < static_cast<double>(left) ? state.branch_nodes + static_cast<std::uint64_t>(budget) : stop_at;
@@ -2859,7 +2894,6 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
         state.race_limit = ~0ULL;
         if (done) {
             state.sweep_pref = dir;
-            if (estimated) state.sweep_won = dir;
             state.trials_won += trial;
             return true;
         }
@@ -2899,7 +2933,6 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
     double spent = 0;  // those the last estimates took
     if (!over) {
         ++g_stat_race_ran;
-        estimated = true;
         double least = trial ? static_cast<double>(stop_at - std::min(stop_at, state.branch_nodes)) / kSweepHopeless : HUGE_VAL;
         double best = HUGE_VAL;
         const std::uint64_t before = state.branch_nodes;
@@ -2921,49 +2954,55 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
         }
         spent = static_cast<double>(state.branch_nodes - before);
     }
-    // Estimates again from more samples: in turn, from the least cost on, the
-    // directions that the estimates before leave in question.
-    std::size_t sampled = SweeperBase::kSampled;
-    const auto refine = [&] {
-        const std::uint64_t before = state.branch_nodes;
-        sampled *= kFiner;
-        double best = trial ? static_cast<double>(stop_at - std::min(stop_at, state.branch_nodes)) / kSweepHopeless : HUGE_VAL;
-        const double far = kSweepFar * *std::min_element(cost, cost + 4);
-        bool fresh[4] = {};
-        for (;;) {
-            int dir = -1;
-            for (int d = 0; d < 4; ++d)
-                if (!fresh[d] && (cost[d] <= far || cost[d] < best) && (dir < 0 || cost[d] < cost[dir])) dir = d;
-            if (dir < 0) break;
-            fresh[dir] = true;
-            cost[dir] = state.sweeper->estimate(dir, kSweepHopeless * best, sampled);
-            best = std::min(best, cost[dir]);
-        }
-        spent = static_cast<double>(state.branch_nodes - before);
-    };
-    const auto too_long = [&](int dir) { return trial && static_cast<double>(state.branch_nodes) + cost[dir] > static_cast<double>(stop_at); };
-    const int won = state.sweep_won;
-    std::uint64_t ran = 0;
+    static const SweepOdds odds[] = {SweepOdds(kSpread[0]), SweepOdds(kSpread[1]), SweepOdds(kSpread[2])};
+    const int won = state.sweep_pref;
+    cost[won] /= kSweepLoyal;
+    const auto outrun = [&](int d) { return kSweepOutran * cost[d] * (d == won ? kSweepLoyal : 1); };
+    double age[4] = {}, ran = 0;  // the nodes each direction, and all since the last estimates, have run
+    std::size_t finer = 0;
     while (!over) {
-        // More samples take kFiner times the nodes of the last ones.
-        while (state.sweeper && sampled < kMostSampled
-               && (static_cast<double>(ran) >= kFinerPays * kFiner * spent
-                   || (sampled > SweeperBase::kSampled && *std::min_element(cost, cost + 4) > kFinerWorth * kFiner * spent))) {
-            refine();
-            ran = 0;
-        }
-        int dir = static_cast<int>(std::min_element(cost, cost + 4) - cost);
-        if (won >= 0 && cost[won] < kSweepLoyal * cost[dir] && !too_long(won)) dir = won;
-        if (too_long(dir)) {
+        const auto due = [&](int d, double at) { return odds[finer](at, cost[d]); };
+        int dir = 0;
+        for (int d = 1; d < 4; ++d) if (due(d, age[d]) < due(dir, age[dir])) dir = d;
+        double next = HUGE_VAL;
+        for (int d = 0; d < 4; ++d) if (d != dir) next = std::min(next, due(d, age[d]));
+        const double least = due(dir, age[dir]);
+        const double left = trial ? static_cast<double>(stop_at - std::min(stop_at, state.branch_nodes)) : HUGE_VAL;
+        if (least > left) {
             given_up = true;
             break;
         }
-        // One estimate that falls short makes the others doubtful too.
-        for (double& c : cost) c *= kSweepDoubt;
-        cost[dir] *= kSweepSlack / kSweepDoubt;
-        const std::uint64_t before = state.branch_nodes;
-        over = ends(dir, cost[dir]);
-        ran = state.branch_nodes - before;
+        // More samples take kFiner times the nodes of the last ones.
+        const bool refines = state.sweeper && finer + 1 < std::size(odds);
+        const double pays = kFinerPays * kFiner * spent;
+        const bool worth = least > kFinerWorth * kFiner * spent;
+        if (refines && ran >= pays && (worth || age[0] >= outrun(0) || age[1] >= outrun(1) || age[2] >= outrun(2) || age[3] >= outrun(3))) {
+            const std::uint64_t before = state.branch_nodes;
+            const std::size_t sampled = SweeperBase::kSampled * (finer == 0 ? kFiner : kFiner * kFiner);
+            double best = left / kSweepHopeless;
+            double was[4];
+            for (int d = 0; d < 4; ++d) was[d] = due(d, age[d]);
+            int order[] = {0, 1, 2, 3};
+            std::sort(order, order + 4, [&](int a, int b) { return was[a] < was[b]; });
+            for (const int d : order) {
+                if (was[d] > kSweepFar * least) break;
+                age[d] = 0;
+                cost[d] = state.sweeper->estimate(d, kSweepHopeless * best, sampled);
+                best = std::min(best, cost[d]);
+                if (d == won) cost[d] /= kSweepLoyal;
+            }
+            ++finer;
+            ran = 0;
+            spent = static_cast<double>(state.branch_nodes - before);
+            continue;
+        }
+        double until = std::max(age[dir] * kSweepStep, cost[dir] * kSweepFirst);
+        while (due(dir, until) < kSweepHold * next) until *= kSweepStep;
+        if (refines) until = std::min(until, std::max(age[dir] + std::max(pays - ran, 1000.0), worth ? 0 : outrun(dir)));
+        // Without a table a sweep starts over.
+        over = ends(dir, state.sweeper ? until - age[dir] : until);
+        ran += until - age[dir];
+        age[dir] = until;
     }
     state.on_trial = false;
     if (trial && given_up) {
