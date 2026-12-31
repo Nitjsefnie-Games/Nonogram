@@ -1375,7 +1375,9 @@ private:
     // are in the nearest cache, and learning takes 12k cycles (from every dead
     // value medium/18297, hard/3867 and hard/23210 +40 to +70%, from one in 16 or
     // 64 level). Nor such clauses for whole dead subtrees, resolved back to the
-    // branch (medium/18297 11% fewer of them, nodes level).
+    // branch (medium/18297 11% fewer of them, nodes level). Nor one in 4 of the
+    // rest instead of 16 (cycles over two sets of eight sampling seeds: hard/3867
+    // -4% and +6%, extreme/30254 -5% and level, easy_large/7382 +7%).
     template <bool CREW>
     bool node(int at, int spare, int free, const Region& rg, int from = -1) {
         Frame f = frame(at), g = frame(spare);
