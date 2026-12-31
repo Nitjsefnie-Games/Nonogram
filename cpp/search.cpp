@@ -364,6 +364,21 @@ constexpr std::size_t kFiner = 8;
 constexpr double kFinerPays = 3.0, kFinerWorth = 10.0, kSweepOutran = 1.5, kSweepFar = 8.0;
 // The deviation of log2(nodes / estimate) at 32, 256 and 2048 samples.
 constexpr double kSpread[] = {2.0, 1.4, 0.9};
+// Which of two neighbouring lines a sweep takes first changes the states
+// between them alone, so both ways are compared from the same samples and the
+// order of the lines is tuned pair by pair (SweeperBase::tune), once the first
+// estimates think a sweep of kTuneFrom nodes is ahead. The samples count the
+// paths to a state, not the states, so this holds only where few states are
+// met again: with fewer than one lookup in kTuneRare a hit. Instructions over
+// eight sampling seeds: medium/18297 -24%, easy_large/40244 -4%. Not shipped:
+// tuning whatever the hits (hard/3867 2.4 times the nodes, medium/38332 1.8
+// times: there a line taken early leaves the crossing lines more states than
+// the samples show); the line with the fewest open cells or fillings among the
+// next two to six (medium/18297 down to -21%, but hard/23210 2.4 to 6.6 times).
+constexpr double kTuneRare = 24, kTuneFrom = 50000;
+constexpr std::uint64_t kTuneAfter = 1000;  // lookups
+constexpr std::uint64_t kTuneShare = 4;     // tuning takes one node in so many
+constexpr std::size_t kTuneSampled = 64;
 // Past kSweepBelow a sweep is a trial. Whether it beats probing varies by
 // orders of magnitude between regions of one size, so a region of up to
 // kTrialBelow cells is given back to probing when the estimate or the trial
@@ -1304,7 +1319,7 @@ public:
     }
     // work_lg, when given, receives the hit entry's work byte (log2 of the
     // branch nodes its subtree cost when it was stored).
-    const u128* find(Key k, int* work_lg = nullptr) const {
+    __attribute__((always_inline)) const u128* find(Key k, int* work_lg = nullptr) const {
         for (const std::uint64_t h : {k.a, k.b}) {
             for (int p = 0; p < kWindow; ++p) {
                 const Slot& s = slots_[slot_of(h, p)];
@@ -1558,6 +1573,7 @@ struct SolveState {
     std::uint64_t race_limit = ~0ULL;  // branch_nodes past which a sweep on trial gives up
     bool race_abort = false;
     bool on_trial = false;           // in the sweep of a region past kSweepBelow
+    std::uint64_t tuned = 0;         // branch nodes that tuning the sweeps' order of lines took (see kTuneFrom)
     std::uint64_t probe_work = 0;    // probes of the passes run
     std::uint64_t trial_spent = 0;   // branch nodes of the trials given up
     std::uint64_t trials = 0, trials_won = 0;
@@ -2923,7 +2939,7 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
         return given_up;
     };
     bool over = ends(state.sweep_pref, g_sweep_race);
-    double cost[4];  // the nodes each direction is thought to take
+    double cost[4] = {};  // the nodes each direction is thought to take
     double spent = 0;  // those the last estimates took
     if (!over) {
         ++g_stat_race_ran;
@@ -2945,6 +2961,21 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
             }
             least = std::min(least, cost[dir]);
             best = std::min(best, cost[dir]);
+        }
+        // The order of the lines, for the direction about to run (see kTuneFrom).
+        if (sweeper && !over && best < HUGE_VAL) {
+            const bool rare = static_cast<double>(state.state_hits) * kTuneRare < static_cast<double>(state.state_lookups);
+            if (!rare && state.tuned > 0) {
+                sweeper->untune();
+                state.tuned = 0;
+            }
+            if (rare && state.state_lookups >= kTuneAfter && best >= kTuneFrom && state.tuned * kTuneShare <= state.branch_nodes) {
+                const std::uint64_t untuned = state.branch_nodes;
+                const int dir = static_cast<int>(std::min_element(cost, cost + 4) - cost);
+                const bool tuned = sweeper->tune(dir, kTuneSampled);
+                state.tuned += state.branch_nodes - untuned;
+                if (tuned) cost[dir] = sweeper->estimate(dir, HUGE_VAL);
+            }
         }
         spent = static_cast<double>(state.branch_nodes - before);
     }

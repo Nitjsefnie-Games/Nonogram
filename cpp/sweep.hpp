@@ -60,7 +60,9 @@ struct alignas(KW <= 2 ? 32 : 64) ProbeLine {
 // easy_large/27174 16% for 8% fewer instructions at most; 16 and 32 MB were up
 // to 7% slower than 64, and with these of 32 bytes level. Not shipped: a sweep's keys and hashes in one cache
 // line, the cells they settle in another (hard/3867 +25% cycles, and +73% with
-// those fetched only once asked for).
+// those fetched only once asked for); a sweep's line keyed by the choices left
+// when last settled instead of its whole content (hard/3867 43% more misses, as
+// the key then depends on the way there).
 template <class Line>
 class SweepLineTable {
 public:
@@ -174,6 +176,12 @@ public:
     // returns what it has.
     static constexpr std::size_t kSampled = 32;
     virtual double estimate(int dir, double enough, std::size_t sampled = kSampled) = 0;
+    // Goes once through the lines of a sweep of it in direction `dir` and swaps
+    // each two neighbours that take fewer states the other way round, for this
+    // sweep and those after it. True when it swapped any.
+    virtual bool tune(int dir, std::size_t sampled) = 0;
+    // Back to the lines as they lie, in every direction.
+    virtual void untune() = 0;
 
     // Takes the picture as the board to probe on, at a node of this branch
     // depth, and forgets the bounds. `grown`: the node's last board with more
@@ -229,6 +237,7 @@ public:
             }
         }
         lines_ = (std::max(n_[0], n_[1]) + 7) & ~7;
+        untune();
         std::size_t at = round(sizeof(Head));
         for (int s = 0; s < 2; ++s) { off_[s] = at; at += round(static_cast<std::size_t>(n_[s]) * sizeof(Line)); }
         for (int s = 2; s < 4; ++s) { off_[s] = at; at += static_cast<std::size_t>(LW * lines_) * 8; }
@@ -288,65 +297,72 @@ public:
     // meets). A state that the table holds costs its node only.
     double estimate(int dir, double enough, std::size_t sampled) override {
         start(dir);
-        salt_ = static_cast<std::uint64_t>(_mm_cvtsi128_si64(frame(0).h->key)) * 0xD6E8FEB86659FD93ULL;
-        const auto put = [&](unsigned char* m, const Region& rg, double weight, int parent) {
-            const Frame f = frame_at(m);
-            Set left = f.h->live[along_] & rg.lines[along_];
-            for (bool whole = true; left.any(); whole = false) {
-                Region part = component(f, left);
-                unsigned char* to = m;
-                if (whole && !left.any()) {
-                    part = rg;
-                } else {
-                    part.base = _mm_sub_epi64(f.h->key, region_key(f, part));
-                    to = slot();
-                    copy(f, frame_at(to), part);
-                }
-                const int line = first_line(dir, f.h->live[along_] & part.lines[along_]);
-                layers_[(dir & 1 ? kMaxFastCells - 1 - line : line) * kMaxFastCells + mirrored(line, first_cell(f, line))].push_back(Sample{state_key(f, part), weight, parent, to, part});
-                if (to == m) return;
-            }
-            free_.push_back(m);
-        };
-        unsigned char* const root = slot();
-        copy(frame(0), frame_at(root), root_);
-        lineage_.assign(1, Ancestor{0, 0, 0, 1});
-        put(root, root_, 1, 0);
-        double total = 0;
-        while (!layers_.empty() && total <= enough) {
-            const auto [at, layer] = std::move(*layers_.begin());
-            layers_.erase(layers_.begin());
-            std::vector<Sample> states = sample(layer, total, sampled);
-            const int k = at / kMaxFastCells, line = dir & 1 ? kMaxFastCells - 1 - k : k, cell = mirrored(line, at % kMaxFastCells);
-            const int row = along_ == 0 ? line : cell, col = along_ == 0 ? cell : line;
-            st_.branch_nodes += states.size();
-            if (g_debug_stats) g_stat_nodes += states.size();
-            for (const Sample& s : states) {
-                if (st_.state_cache.find(s.key)) {
-                    free_.push_back(s.frame);
-                    continue;
-                }
-                const int id = descend(s.parent, s.weight);
-                unsigned char* const other = slot();
-                copy(frame_at(s.frame), frame_at(other), s.rg);
-                const unsigned ok = settle_both(settle_[0], frame_at(other), settle_[1], frame_at(s.frame), row, col, s.rg);
-                for (const int val : {FULL, EMPTY}) {
-                    unsigned char* const to = val == FULL ? other : s.frame;
-                    if (ok >> (val == EMPTY) & 1) put(to, s.rg, s.weight, id);
-                    else free_.push_back(to);
-                }
-            }
-        }
-        for (const auto& l : layers_)
-            for (const Sample& s : l.second) free_.push_back(s.frame);
-        layers_.clear();
+        sample_root(dir);
+        const double total = advance(dir, kMaxFastCells, enough, sampled);
+        drop(layers_);
         return total;
+    }
+
+    bool tune(int dir, std::size_t sampled) override {
+        start(dir);
+        sample_root(dir);
+        std::vector<int> places;  // of the region's lines
+        for (int k = 0; k < n_[along_]; ++k)
+            if (frame(0).h->live[along_].has(order_->line[k])) places.push_back(k);
+        // The states where the first line of a pair begins, where it ends, and
+        // where both have, with the states in between.
+        Layers first = std::exchange(layers_, {}), second = copied(first), last;
+        layers_.swap(second);
+        double one = advance(dir, places[0] + 1, HUGE_VAL, sampled), two = 0;
+        layers_.swap(second);
+        bool swapped = false;
+        for (std::size_t j = 0; j + 1 < places.size() && !first.empty(); ++j) {
+            const int a = places[j], b = places[j + 1];
+            layers_ = copied(second);
+            two = advance(dir, b + 1, HUGE_VAL, sampled);
+            last.swap(layers_);
+            swap_lines(dir, a, b);
+            layers_ = std::move(first);
+            sort_layers(dir);
+            const double other = advance(dir, a + 1, HUGE_VAL, sampled);
+            Layers middle = copied(layers_);
+            const double more = advance(dir, b + 1, HUGE_VAL, sampled);
+            if (other + more < kTuneGain * (one + two)) {
+                swapped = true;
+                drop(second);
+                drop(last);
+                second = std::move(middle);
+                last = std::move(layers_);
+                two = more;
+            } else {
+                swap_lines(dir, a, b);
+                drop(middle);
+                drop(layers_);
+            }
+            layers_.clear();
+            first = std::move(second);
+            second = std::move(last);
+            last.clear();
+            one = two;
+        }
+        drop(first);
+        drop(second);
+        return swapped;
+    }
+    void untune() override {
+        for (int dir = 0; dir < 4; ++dir) {
+            const int n = n_[dir >> 1];
+            for (int k = 0; k < n; ++k) orders_[dir].line[k] = dir & 1 ? n - 1 - k : k;
+            arrange(dir);
+        }
     }
 
     // Fills in the root's cells of the lines that a sweep in direction `dir` goes along.
     void start(int dir) {
         along_ = dir >> 1;
         ends_ = all_ends_[dir];
+        order_ = &orders_[dir];
+        tuned_ = !std::is_sorted(order_->line, order_->line + n_[along_], [dir](int a, int b) { return dir & 1 ? a > b : a < b; });
         const Frame f = frame(0);
         for (int i = 0; i < n_[along_]; ++i) {
             for (int w = 0; w < LW; ++w) {
@@ -704,7 +720,7 @@ private:
     // Not shipped: `con` in arrays of its own, copied only once a settle has ended well (hard/3867 +4% cycles, others level).
     // Not shipped: copying only the lines the last two settles changed once a
     // value was dead (medium/18297 -1% cycles, hard/3867 level).
-    void copy(const Frame& a, const Frame& b, const Region& rg) const {
+    __attribute__((always_inline)) void copy(const Frame& a, const Frame& b, const Region& rg) const {
         b.h->key = a.h->key;  // in the pieces it was written in, as copy_words()
         for (int s = 0; s < 2; ++s) b.h->live[s] = a.h->live[s];
         for (int s = 0; s < 2; ++s) {
@@ -907,7 +923,10 @@ private:
     // branches, but medium/18297 +5% cycles, hard/3867 +8%). Nor listing what
     // all lines of a turn force before settling any of it (a quarter fewer
     // mispredicted branches, but 7 to 14% more instructions: medium/18297 +3%
-    // cycles, hard/3867 level).
+    // cycles, hard/3867 level). Nor taking first the lines within two or four of
+    // the sweep's own (medium/18297 -16% lookups, but in more turns: cycles
+    // level, hard/3867 +6 to +12%), nor leaving the others until its line is
+    // done (medium/38332 +50% lookups).
     template <bool ALONG>
     __attribute__((always_inline)) bool answer(Settle& x, int s) {
         const Frame f = x.f;
@@ -1082,12 +1101,38 @@ private:
         return c;
     }
 
-    // The first line, then its first or its last open cell. Not shipped: first
+    // The first line in the sweep's order, then its first or its last open cell. Not shipped: first
     // the cells of the line that last had a dead value (lookups: medium/18297 +7%, hard/3867
     // level); the cell or the line whose lines ended the most settles lately,
     // though medium/18297 finds only 2% of its states in the table (instructions
     // 1.8 to 6.7 times).
-    static int first_line(int dir, const Set& lines) { return dir & 1 ? lines.last() : lines.first(); }
+    int first_line(int dir, const Set& lines) const {
+        const int next = dir & 1 ? lines.last() : lines.first();
+        return __builtin_expect(tuned_, 0) ? soonest(lines, next) : next;
+    }
+    // The lines of a direction in the order a sweep takes them. before: the
+    // lines taken before a line.
+    struct Order { int line[kMaxFastCells], rank[kMaxFastCells]; Set before[kMaxFastCells]; };
+    __attribute__((noinline)) int soonest(const Set& lines, int best) const {
+        for (Set sooner = lines & order_->before[best]; sooner.any(); sooner = lines & order_->before[best]) best = sooner.first();
+        return best;
+    }
+    // Brings the rest of an order up to date with its lines.
+    void arrange(int dir) {
+        Order& o = orders_[dir];
+        Set taken;
+        for (int k = 0; k < n_[dir >> 1]; ++k) {
+            const int l = o.line[k];
+            o.rank[l] = k;
+            o.before[l] = taken;
+            taken.add(l);
+        }
+    }
+    void swap_lines(int dir, int a, int b) {
+        std::swap(orders_[dir].line[a], orders_[dir].line[b]);
+        arrange(dir);
+        tuned_ = true;
+    }
     // Whichever cells of a line a sweep takes first, it comes to the same
     // states behind the line, so the end to begin at is a matter of the
     // lookups up to there alone. Each line tries both ends for kTries searches
@@ -1164,7 +1209,8 @@ private:
     // the next cells of a row with one value dead from the same state, two to
     // six at once, then settling them together. A value dead later in the row is
     // dead there in 97 of 100 cases, but the proof is longer (medium/18297 +41%
-    // lookups, hard/3867 +31%). Nor testing the 1 to 16 cells after one whose
+    // lookups, hard/3867 +31%); going on with the living value while the other's
+    // proof still runs (hard/3867 +5 to +25% cycles). Nor testing the 1 to 16 cells after one whose
     // values both live, to settle those forced before the branch instead of in
     // both its subtrees (medium/18297 up to 40% fewer nodes but +17% to +60%
     // instructions, hard/3867 and hard/23210 +60% and more). Nor giving a state
@@ -1366,6 +1412,7 @@ private:
 
     // --- Estimates ---
     static constexpr double kNear = 16, kApart = 6;
+    static constexpr double kTuneGain = 0.95;  // a swap leaves at most this share of the states
     static constexpr std::size_t kPartners = 32;
     // jump: an ancestor further up, so that few steps lead to any (Myers' skew-binary list).
     struct Ancestor { int parent, jump, depth; double weight; };
@@ -1389,6 +1436,93 @@ private:
     }
     // A state of a layer, reached from the searched state `parent`.
     struct Sample { StateTable::Key key; double weight; int parent; unsigned char* frame; Region rg; };
+
+    using Layers = std::map<int, std::vector<Sample>>;  // by first unknown cell, in the sweep's order
+    int layer_of(const Frame& f, int line) const { return order_->rank[line] * kMaxFastCells + mirrored(line, first_cell(f, line)); }
+    // Begins at the root alone.
+    void sample_root(int dir) {
+        salt_ = static_cast<std::uint64_t>(_mm_cvtsi128_si64(frame(0).h->key)) * 0xD6E8FEB86659FD93ULL;
+        unsigned char* const root = slot();
+        copy(frame(0), frame_at(root), root_);
+        lineage_.assign(1, Ancestor{0, 0, 0, 1});
+        put(dir, root, root_, 1, 0);
+    }
+    __attribute__((noinline)) void put(int dir, unsigned char* m, const Region& rg, double weight, int parent) {
+        const Frame f = frame_at(m);
+        Set left = f.h->live[along_] & rg.lines[along_];
+        for (bool whole = true; left.any(); whole = false) {
+            Region part = component(f, left);
+            unsigned char* to = m;
+            if (whole && !left.any()) {
+                part = rg;
+            } else {
+                part.base = _mm_sub_epi64(f.h->key, region_key(f, part));
+                to = slot();
+                copy(f, frame_at(to), part);
+            }
+            const int line = first_line(dir, f.h->live[along_] & part.lines[along_]);
+            layers_[layer_of(f, line)].push_back(Sample{state_key(f, part), weight, parent, to, part});
+            if (to == m) return;
+        }
+        free_.push_back(m);
+    }
+    // The states thought to be in the layers of the lines up to the `stop`th,
+    // which it searches, or `enough` of them.
+    double advance(int dir, int stop, double enough, std::size_t sampled) {
+        double total = 0;
+        while (!layers_.empty() && total <= enough && layers_.begin()->first / kMaxFastCells < stop) {
+            const auto [at, layer] = std::move(*layers_.begin());
+            layers_.erase(layers_.begin());
+            std::vector<Sample> states = sample(layer, total, sampled);
+            const int line = order_->line[at / kMaxFastCells], cell = mirrored(line, at % kMaxFastCells);
+            const int row = along_ == 0 ? line : cell, col = along_ == 0 ? cell : line;
+            st_.branch_nodes += states.size();
+            if (g_debug_stats) g_stat_nodes += states.size();
+            for (const Sample& s : states) {
+                if (st_.state_cache.find(s.key)) {
+                    free_.push_back(s.frame);
+                    continue;
+                }
+                const int id = descend(s.parent, s.weight);
+                unsigned char* const other = slot();
+                copy(frame_at(s.frame), frame_at(other), s.rg);
+                const unsigned ok = settle_both(settle_[0], frame_at(other), settle_[1], frame_at(s.frame), row, col, s.rg);
+                for (const int val : {FULL, EMPTY}) {
+                    unsigned char* const to = val == FULL ? other : s.frame;
+                    if (ok >> (val == EMPTY) & 1) put(dir, to, s.rg, s.weight, id);
+                    else free_.push_back(to);
+                }
+            }
+        }
+        return total;
+    }
+    __attribute__((noinline)) Layers copied(const Layers& from) {
+        Layers to = from;
+        for (auto& l : to) {
+            for (Sample& s : l.second) {
+                const Frame f = frame_at(s.frame);
+                s.frame = slot();
+                copy(f, frame_at(s.frame), s.rg);
+            }
+        }
+        return to;
+    }
+    // Puts the samples where the order as it is now has them.
+    void sort_layers(int dir) {
+        Layers to;
+        for (const auto& l : layers_) {
+            for (const Sample& s : l.second) {
+                const Frame f = frame_at(s.frame);
+                to[layer_of(f, first_line(dir, f.h->live[along_] & s.rg.lines[along_]))].push_back(s);
+            }
+        }
+        layers_.swap(to);
+    }
+    void drop(Layers& layers) {
+        for (const auto& l : layers)
+            for (const Sample& s : l.second) free_.push_back(s.frame);
+        layers.clear();
+    }
 
     unsigned char* slot() {
         if (free_.empty()) {
@@ -1474,7 +1608,7 @@ private:
             table_.prefetch(b);
         }
     }
-    void prefetch_state(const Frame& f, const Region& rg) const { st_.state_cache.prefetch(state_key(f, rg)); }
+    __attribute__((always_inline)) void prefetch_state(const Frame& f, const Region& rg) const { st_.state_cache.prefetch(state_key(f, rg)); }
 
     // What a region's lines add to the key.
     static __m128i region_key(const Frame& f, const Region& rg) {
@@ -1488,6 +1622,9 @@ private:
     struct End { int row, col; std::int8_t likely; };  // likely: the value that lived last
     Ends all_ends_[4][kMaxFastCells];  // by direction and line
     Ends* ends_ = all_ends_[0];        // of the direction under way
+    Order orders_[4];
+    const Order* order_ = &orders_[0];  // of the direction under way
+    bool tuned_ = false;                // whether that is not the lines as they lie
     std::uint64_t asked_ = 0;          // the lines looked up in settles
     End last_end_{-1, -1, FULL};
     int credit_ = 0;
@@ -1519,7 +1656,7 @@ private:
     std::vector<unsigned char*> free_;                                    // those not in use
     std::uint64_t salt_ = 0;
     std::vector<Ancestor> lineage_;              // of the states searched
-    std::map<int, std::vector<Sample>> layers_;  // by first unknown cell, in the sweep's order
+    Layers layers_;
     Region root_{};
     bool large_ = false;  // past kSweepBelow
     SweepTable table_;
