@@ -435,7 +435,9 @@ private:
     // Where the last long probe of a cell to a value ended, at which node. What
     // a value implies on a board it implies on every board that only grew from
     // it, so a probe at that node or below starts from there, and one that
-    // settles the cell to the value takes all of it at once.
+    // settles the cell to the value takes all of it at once. Not shipped: two or
+    // four a value by the node's depth, so that a node's do not replace its
+    // parent's (easy_large/27174: 8 and 14% fewer lookups, cycles +1 and +8%).
     struct Fixpoint { std::uint64_t node = 0; int depth = 0, fill = 0; };
     static constexpr int kLongProbe = 8;  // lookups from which a probe is kept
 
@@ -1168,7 +1170,11 @@ private:
     // instructions, hard/3867 and hard/23210 +60% and more). Nor giving a state
     // up when the FULL cells of its first k rows and l columns, counted by rows
     // and by columns, cannot be as many (0.4% of medium/18297's states, 3% of
-    // hard/23210's).
+    // hard/23210's). Nor keeping of each dead state the lines its proof needs,
+    // to know another state by them alone (32 of medium/18297's 54 lines: 9% of
+    // the states found, at best 10% fewer nodes for +59% instructions), nor
+    // skipping a branch's other value when the first died without its cell (1%
+    // fewer nodes).
     bool node(int at, int spare, int free, const Region& rg, int from = -1) {
         Frame f = frame(at), g = frame(spare);
         Set left = f.h->live[along_] & rg.lines[along_];
