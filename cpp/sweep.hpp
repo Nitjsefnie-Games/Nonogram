@@ -438,6 +438,7 @@ public:
                 f.full[w * lines_ + i] = full.w[w];
             }
         }
+        for (int w = 0; w < W; ++w) std::fill(f.open + w * lines_ + span_[along_], f.open + (w + 1) * lines_, 0);  // component() reads by eight lines
     }
 
     bool load_probes(const Picture& pic, int depth, bool grown) override {
@@ -1254,52 +1255,52 @@ private:
         ++e.searches[e.last];
     }
 
-    // Splits off `left`, lines the sweep goes along, their first independent
-    // region: those joined to the first of them by unknown cells, and the
-    // lines crossing them there. Not shipped: beginning at the line with the
-    // most open cells (instructions and cycles level).
-    Region component(const Frame& f, Set& left) const {
+    // Splits off `left`, lines of region rg that the sweep goes along, their
+    // first independent region: those joined to the first of them by unknown
+    // cells, and the lines crossing them there. Not shipped: beginning at the
+    // line with the most open cells; not looking for a split until the sweep
+    // is through with a line (instructions and cycles level).
+    Region component(const Frame& f, Set& left, [[maybe_unused]] const Region& rg) const {
         const int first = left.first();
         const Set start = Set::only(first), start_cross = open_cells(f, first);
+#ifdef __AVX512F__
+        // All lines a pass, as whether one is joined is hard to predict, until
+        // every crossing line is reached. Against one by one, cycles hard/3867
+        // -3%, medium/18297, hard/23210 and easy_large/7382 -3 to +1%.
+        if constexpr (W == 1) {
+            const int from = from_[along_] & ~7, to = span_[along_];
+            const std::uint64_t all = f.h->live[1 - along_].w[0] & rg.lines[1 - along_].w[0];
+            std::uint64_t reached = start_cross.w[0];
+            while (reached != all) {
+                const __m512i joined = _mm512_set1_epi64(static_cast<long long>(reached));
+                __m512i more = _mm512_setzero_si512();
+                for (int i = from; i < to; i += 8) {
+                    const __m512i open = _mm512_load_si512(f.open + i);
+                    more = _mm512_mask_or_epi64(more, _mm512_test_epi64_mask(open, joined), more, open);
+                }
+                const std::uint64_t next = static_cast<std::uint64_t>(_mm512_reduce_or_epi64(more));
+                if (next == reached) break;
+                reached = next;
+            }
+            Region c{};
+            c.lines[1 - along_].w[0] = reached;
+            if (reached == all) {
+                c.lines[along_] = left;
+                left = Set{};
+                return c;
+            }
+            const __m512i joined = _mm512_set1_epi64(static_cast<long long>(reached));
+            std::uint64_t own = 0;
+            for (int i = from; i < to; i += 8) own |= static_cast<std::uint64_t>(_mm512_test_epi64_mask(_mm512_load_si512(f.open + i), joined)) << i;
+            c.lines[along_].w[0] = own & left.w[0];
+            left.w[0] &= ~own;
+            return c;
+        }
+#endif
         // In registers, as Set::only().
         std::uint64_t own[W], rest[W], cross[W];
 #pragma GCC unroll 2
         for (int w = 0; w < W; ++w) { own[w] = start.w[w]; rest[w] = left.w[w] ^ start.w[w]; cross[w] = start_cross.w[w]; }
-#ifdef __AVX512F__
-        // Eight lines at a time, as whether a line is joined is hard to predict:
-        // cycles hard/3867 -3%, medium/38332 -3%, medium/18297, hard/23210 and
-        // easy_large/7382 -1 to +2%.
-        __m512i joined[W];
-#pragma GCC unroll 2
-        for (int w = 0; w < W; ++w) joined[w] = _mm512_set1_epi64(static_cast<long long>(cross[w]));
-        for (bool grew = true; grew;) {
-            grew = false;
-#pragma GCC unroll 2
-            for (int b = 0; b < W; ++b) {
-                for (std::uint64_t m = rest[b]; m != 0;) {
-                    const int at = __builtin_ctzll(m) & ~7;
-                    const __mmask8 here = static_cast<__mmask8>(rest[b] >> at);
-                    m &= ~(std::uint64_t{0xFF} << at);
-                    __m512i open[W];
-                    __mmask8 meets = 0;
-#pragma GCC unroll 2
-                    for (int w = 0; w < W; ++w) {
-                        open[w] = _mm512_load_si512(f.open + w * lines_ + 64 * b + at);
-                        meets = static_cast<__mmask8>(meets | _mm512_test_epi64_mask(open[w], joined[w]));
-                    }
-                    meets &= here;
-                    if (meets == 0) continue;
-#pragma GCC unroll 2
-                    for (int w = 0; w < W; ++w) joined[w] = _mm512_or_si512(joined[w], _mm512_set1_epi64(_mm512_mask_reduce_or_epi64(meets, open[w])));
-                    own[b] |= static_cast<std::uint64_t>(meets) << at;
-                    rest[b] ^= static_cast<std::uint64_t>(meets) << at;
-                    grew = true;
-                }
-            }
-        }
-#pragma GCC unroll 2
-        for (int w = 0; w < W; ++w) cross[w] = static_cast<std::uint64_t>(_mm_cvtsi128_si64(_mm512_castsi512_si128(joined[w])));
-#else
         for (bool grew = true; grew;) {
             grew = false;
 #pragma GCC unroll 2
@@ -1318,7 +1319,6 @@ private:
                 }
             }
         }
-#endif
         Region c{};
 #pragma GCC unroll 2
         for (int w = 0; w < W; ++w) { c.lines[along_].w[w] = own[w]; c.lines[1 - along_].w[w] = cross[w]; left.w[w] = rest[w]; }
@@ -1378,9 +1378,9 @@ private:
         }
         u128 total = 0;
         Set rest = left;
-        const Region first = component(f, rest);
+        const Region first = component(f, rest, rg);
         if (rest.any()) {
-            if (!split(at, spare, free, first, rest, total)) return false;
+            if (!split(at, spare, free, first, rest, total, rg)) return false;
         } else {
             bool open = outlives_last_end(f, g, at, spare, rg);
             if (open) {
@@ -1522,11 +1522,11 @@ private:
     }
 
     // Counts the regions of a node one by one: `first`, and those of the rows in `rest`.
-    __attribute__((noinline)) bool split(int at, int spare, int free, const Region& first, Set rest, u128& total) {
+    __attribute__((noinline)) bool split(int at, int spare, int free, const Region& first, Set rest, u128& total, const Region& rg) {
         const Frame f = frame(at);
         ++st_.regions_split;
         std::vector<Region> parts{first};
-        while (rest.any()) parts.push_back(component(f, rest));
+        while (rest.any()) parts.push_back(component(f, rest, rg));
         const double mass = g_explored_mass, scale = g_mass_scale;
         g_mass_scale = scale / static_cast<double>(parts.size());
         total = 1;
@@ -1587,7 +1587,7 @@ private:
         const Frame f = frame_at(m);
         Set left = f.h->live[along_] & rg.lines[along_];
         for (bool whole = true; left.any(); whole = false) {
-            Region part = component(f, left);
+            Region part = component(f, left, rg);
             unsigned char* to = m;
             if (whole && !left.any()) {
                 part = rg;
