@@ -297,7 +297,7 @@ public:
                     copy(f, frame_at(to), part);
                 }
                 const int line = first_line(dir, f.h->live[along_] & part.lines[along_]);
-                layers_[(dir & 1 ? kMaxFastCells - 1 - line : line) * kMaxFastCells + open_cells(f, line).first()].push_back(Sample{state_key(f, part), weight, parent, to, part});
+                layers_[(dir & 1 ? kMaxFastCells - 1 - line : line) * kMaxFastCells + mirrored(line, first_cell(f, line))].push_back(Sample{state_key(f, part), weight, parent, to, part});
                 if (to == m) return;
             }
             free_.push_back(m);
@@ -311,7 +311,7 @@ public:
             const auto [at, layer] = std::move(*layers_.begin());
             layers_.erase(layers_.begin());
             std::vector<Sample> states = sample(layer, total, sampled);
-            const int k = at / kMaxFastCells, line = dir & 1 ? kMaxFastCells - 1 - k : k, cell = at % kMaxFastCells;
+            const int k = at / kMaxFastCells, line = dir & 1 ? kMaxFastCells - 1 - k : k, cell = mirrored(line, at % kMaxFastCells);
             const int row = along_ == 0 ? line : cell, col = along_ == 0 ? cell : line;
             st_.branch_nodes += states.size();
             if (g_debug_stats) g_stat_nodes += states.size();
@@ -340,6 +340,7 @@ public:
     // Fills in the root's cells of the lines that a sweep in direction `dir` goes along.
     void start(int dir) {
         along_ = dir >> 1;
+        ends_ = all_ends_[dir];
         const Frame f = frame(0);
         for (int i = 0; i < n_[along_]; ++i) {
             for (int w = 0; w < LW; ++w) {
@@ -864,11 +865,15 @@ private:
     // can answer 36 to 60% of the lookups: the misses stay, and cycles grow by
     // 7 to 24% on four puzzles. Nor settling a line's first cell without a
     // branch, as half of the lookups force nothing (a seventh fewer mispredicted
-    // branches, but medium/18297 +5% cycles, hard/3867 +8%).
+    // branches, but medium/18297 +5% cycles, hard/3867 +8%). Nor listing what
+    // all lines of a turn force before settling any of it (a quarter fewer
+    // mispredicted branches, but 7 to 14% more instructions: medium/18297 +3%
+    // cycles, hard/3867 level).
     template <bool ALONG>
     __attribute__((always_inline)) bool answer(Settle& x, int s) {
         const Frame f = x.f;
         const Set dirty = x.dirty[s];
+        asked_ += static_cast<unsigned>(dirty.count());
         x.dirty[s] = Set{};
         x.touched[s] = x.touched[s] | dirty;
         Line* const own = f.line[s];
@@ -1038,12 +1043,37 @@ private:
         return c;
     }
 
-    // The first line, then its first open cell. Not shipped: first the cells of
-    // the line that last had a dead value (lookups: medium/18297 +7%, hard/3867
+    // The first line, then its first or its last open cell. Not shipped: first
+    // the cells of the line that last had a dead value (lookups: medium/18297 +7%, hard/3867
     // level); the cell or the line whose lines ended the most settles lately,
     // though medium/18297 finds only 2% of its states in the table (instructions
     // 1.8 to 6.7 times).
     static int first_line(int dir, const Set& lines) { return dir & 1 ? lines.last() : lines.first(); }
+    // Whichever cells of a line a sweep takes first, it comes to the same
+    // states behind the line, so the end to begin at is a matter of the
+    // lookups up to there alone. Each line tries both ends for kTries searches
+    // each and then takes the one that was cheaper so far. Over sampling seeds,
+    // instructions against always the first cell: easy_large/7382 -23%,
+    // hard/23210 -15%, medium/18297 -7%, insane/7785 -9%, extreme/30254 -3%.
+    // Not shipped: trying the other end again for an eighth or a sixteenth of
+    // the searches, at doubling intervals (medium/38332 +10% to +20%, as states inside a line
+    // are not met again from the other end); four and eight orders to choose
+    // from, by the crossing lines' slack or from the middle out (no better).
+    struct Ends { double cost[2] = {}, searches[2] = {}; bool last = false; };
+    static constexpr double kTries = 32;
+    int first_cell(const Frame& f, int line) const {
+        const Set open = open_cells(f, line);
+        return ends_[line].last ? open.last() : open.first();
+    }
+    // The cells of a line in the order it takes them, and back.
+    int mirrored(int line, int cell) const { return ends_[line].last ? kMaxFastCells - 1 - cell : cell; }
+    void enter(int line) {
+        Ends& e = ends_[line];
+        if (e.searches[0] < kTries) e.last = false;
+        else if (e.searches[1] < kTries) e.last = true;
+        else e.last = e.cost[1] * e.searches[0] < e.cost[0] * e.searches[1];
+        ++e.searches[e.last];
+    }
 
     // Splits off `left`, lines the sweep goes along, their first independent
     // region: those joined to the first of them by unknown cells, and the
@@ -1082,10 +1112,11 @@ private:
     // A subtree done at branch depth `depth`.
     static void explored(int depth) { g_explored_mass += half_pow(static_cast<std::uint64_t>(depth)) * g_mass_scale; }
 
-    // Counts the region in frame `at`; frame `spare` and those from `free` on
-    // are not in use. A node with one value dead is no branch (98% of
-    // medium/18297's and 59% of hard/3867's): the search goes on with the other
-    // value in place, without a look for a split. Of the states in such a row
+    // Counts the region in frame `at`, reached by a branch on a cell of line
+    // `from` if any; frame `spare` and those from `free` on are not in use. A
+    // node with one value dead is no branch (98% of medium/18297's and 59% of
+    // hard/3867's): the search goes on with the other value in place, without a
+    // look for a split. Of the states in such a row
     // the table gets the first few and, by their key, one in 16 of the rest:
     // with none of them hard/3867 has 22% more nodes, with all of them
     // medium/18297 takes 6% more cycles. Not shipped: looking a state up only
@@ -1094,8 +1125,14 @@ private:
     // the next cells of a row with one value dead from the same state, two to
     // six at once, then settling them together. A value dead later in the row is
     // dead there in 97 of 100 cases, but the proof is longer (medium/18297 +41%
-    // lookups, hard/3867 +31%).
-    bool node(int at, int spare, int free, const Region& rg) {
+    // lookups, hard/3867 +31%). Nor testing the 1 to 16 cells after one whose
+    // values both live, to settle those forced before the branch instead of in
+    // both its subtrees (medium/18297 up to 40% fewer nodes but +17% to +60%
+    // instructions, hard/3867 and hard/23210 +60% and more). Nor giving a state
+    // up when the FULL cells of its first k rows and l columns, counted by rows
+    // and by columns, cannot be as many (0.4% of medium/18297's states, 3% of
+    // hard/23210's).
+    bool node(int at, int spare, int free, const Region& rg, int from = -1) {
         Frame f = frame(at), g = frame(spare);
         Set left = f.h->live[along_] & rg.lines[along_];
         if (!left.any()) {
@@ -1141,7 +1178,10 @@ private:
                     st_.race_abort = true;
                     return false;
                 }
-                const int line = first_line(st_.sweep_dir, left), cell = open_cells(f, line).first();
+                const int line = first_line(st_.sweep_dir, left);
+                if (line != from) enter(line);
+                from = line;
+                const int cell = first_cell(f, line);
                 const int row = along_ == 0 ? line : cell, col = along_ == 0 ? cell : line;
                 if (g_debug_stats) ++g_stat_nodes;
                 if ((++st_.branch_nodes & 0xFFFF) == 0 && g_progress_interval > 0.0) maybe_print_progress();
@@ -1149,11 +1189,13 @@ private:
                 // in this node's frame: their entries of the state table,
                 // mostly in no cache, arrive meanwhile.
                 copy(f, g, rg);
+                const std::uint64_t asked = asked_;
                 const unsigned ok = settle_both(settle_[0], g, settle_[1], f, row, col, rg);
+                ends_[line].cost[ends_[line].last] += static_cast<double>(asked_ - asked);
                 const bool full = ok & 1, empty = ok & 2;
                 if (full && empty) {
                     prefetch_state(f, rg);
-                    if (!branch(spare, at, free, rg, total)) return false;
+                    if (!branch(spare, at, free, rg, total, line)) return false;
                     break;
                 }
                 if (!full && !empty) {
@@ -1237,13 +1279,13 @@ private:
         return false;
     }
 
-    // The two searches below a node, in frames `full` and `empty`.
-    bool branch(int full, int empty, int free, const Region& rg, u128& total) {
+    // The two searches below a node that branched on a cell of `line`, in frames `full` and `empty`.
+    bool branch(int full, int empty, int free, const Region& rg, u128& total, int line) {
         for (int i = 0; i < 2; ++i) {
             const double mass = g_explored_mass;
             ++st_.branch_depth;
             st_.path_push(i == 0 ? '0' : '1');
-            if (!(i == 0 ? node(full, free, free + 1, rg) : node(empty, full, free, rg))) return false;
+            if (!(i == 0 ? node(full, free, free + 1, rg, line) : node(empty, full, free, rg, line))) return false;
             st_.path_pop();
             if (g_explored_mass == mass) explored(st_.branch_depth);
             --st_.branch_depth;
@@ -1379,7 +1421,7 @@ private:
     __attribute__((always_inline)) void prefetch_next(const Frame& f, const Region& rg) const {
         const Set left = f.h->live[along_] & rg.lines[along_];
         if (!left.any()) return;
-        const int line = first_line(st_.sweep_dir, left), cell = open_cells(f, line).first();
+        const int line = first_line(st_.sweep_dir, left), cell = first_cell(f, line);
         const int row = along_ == 0 ? line : cell, col = along_ == 0 ? cell : line;
         const __m128i r = f.line[0][row].hash, c = f.line[1][col].hash;
 #pragma GCC unroll 2
@@ -1401,6 +1443,9 @@ private:
     }
 
     struct End { int row, col; std::int8_t likely; };  // likely: the value that lived last
+    Ends all_ends_[4][kMaxFastCells];  // by direction and line
+    Ends* ends_ = all_ends_[0];        // of the direction under way
+    std::uint64_t asked_ = 0;          // the lines looked up in settles
     End last_end_{-1, -1, FULL};
     int credit_ = 0;
     unsigned untested_ = 0;
