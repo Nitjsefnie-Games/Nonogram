@@ -177,8 +177,8 @@ public:
 
     // Takes the picture as the board to probe on, at a node of this branch
     // depth, and forgets the bounds. `grown`: the node's last board with more
-    // cells settled.
-    virtual void load_probes(const Picture& pic, int depth, bool grown) = 0;
+    // cells settled. False when none is: what was probed on it holds.
+    virtual bool load_probes(const Picture& pic, int depth, bool grown) = 0;
     // The known cells once (row, col) is settled FULL and EMPTY with all that
     // follows, -1 for a contradiction. The probe of a value that an earlier
     // probe since load_probes settled, itself filling fewer cells than the
@@ -188,6 +188,8 @@ public:
     // agree: both values settle some other cell alike, see settle_agreed().
     struct Fills { int full, empty; bool agree = false; };
     virtual Fills probe(int row, int col, int next_row, int next_col, int best) = 0;
+    // What the last probe of the cell came to.
+    virtual Fills probed(int row, int col) const = 0;
     // Settles on the picture the cells that both values of the last probe
     // settled alike: whichever is right, they are.
     virtual void settle_agreed(Picture& pic, Trail& trail) const = 0;
@@ -354,7 +356,8 @@ public:
         }
     }
 
-    void load_probes(const Picture& pic, int depth, bool grown) override {
+    bool load_probes(const Picture& pic, int depth, bool grown) override {
+        if (grown && known_ == n_[0] * n_[1] - pic.unknown_count) return false;
         if (fixpoints_.empty()) init_probes();
         for (int s = 0; s < 2; ++s) {
             const std::uint64_t* k = (s == 0 ? pic.row_keys : pic.col_keys).data();
@@ -366,6 +369,7 @@ public:
         opened_row_ = -1;
         depth_ = depth;
         if (!grown) node_at_[static_cast<std::size_t>(depth)] = ++last_node_;
+        return true;
     }
 
     Fills probe(int row, int col, int next_row, int next_col, int best) override {
@@ -395,8 +399,10 @@ public:
                 for (int i = 0; i < span(0); ++i) any |= agreed(w, i);
             f.agree = any != 0;
         }
+        probed_[static_cast<std::size_t>(row * n_[1] + col)] = f;
         return f;
     }
+    Fills probed(int row, int col) const override { return probed_[static_cast<std::size_t>(row * n_[1] + col)]; }
 
     void settle_agreed(Picture& pic, Trail& trail) const override {
         for (int w = 0; w < KW; ++w) {
@@ -437,6 +443,7 @@ private:
         const std::size_t cells = static_cast<std::size_t>(n_[0]) * static_cast<std::size_t>(n_[1]);
         fixpoints_.resize(2 * cells);
         node_at_.assign(cells + 2, 0);
+        probed_.resize(cells);
         fixpoint_words_ = static_cast<std::size_t>(KW * (span(0) + span(1)));
         kept_.reset(static_cast<std::uint64_t*>(std::aligned_alloc(64, 2 * cells * fixpoint_words_ * 8)));
         if (!kept_) throw std::bad_alloc();
@@ -1521,6 +1528,7 @@ private:
     __m128i opened_[4];  // open() of (opened_row_, opened_col_)
     int opened_row_ = -1, opened_col_ = -1, known_ = 0;
     int depth_ = 0;
+    std::vector<Fills> probed_;  // by cell
     std::uint64_t last_node_ = 0;
     std::vector<std::uint64_t> node_at_;  // by depth, on the path to this node
     std::vector<Fixpoint> fixpoints_;     // by fixpoint()

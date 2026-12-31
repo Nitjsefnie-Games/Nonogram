@@ -3,6 +3,7 @@
 #include "env.hpp"
 #include "lines.hpp"
 #include "picture.hpp"
+#include "probe_order.hpp"
 #include "types.hpp"
 
 // Vendored third-party hash map: ankerl::unordered_dense (MIT, v4.8.1).
@@ -1455,6 +1456,8 @@ struct SolveState {
     // of the total count (exact fraction, uniform-density extrapolation).
     int branch_depth = 0;
     bool grown = false;  // the node about to be entered is the last one again, with more cells settled
+    ProbeOrder probe_order;
+    int settled_row = -1, settled_col = -1;  // the cell a branch or a probe settled last, -1 for none
     // The path from the root to the node being searched: '0' / '1' for the
     // first / second branch value, 'a' + i for the i-th region of a split.
     // Two runs of the same tree (same policy) stopped at different times
@@ -3003,6 +3006,67 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
     return result;
 }
 
+// Probes the cells until those left settle no more, on lines the engine takes.
+// Whatever the order, that is the same board, so the cells likely to settle
+// next come first (see ProbeOrder). kQuiet: the board is as it was, and
+// SweeperBase::probed() has the fills of every cell.
+enum class Pass { kDead, kSettled, kQuiet };
+Pass probe_board(const std::vector<const LineSpec*>& mapped_rows, const std::vector<const LineSpec*>& mapped_cols, Picture& pic, SolveState& state,
+                 Trail& trail, const std::vector<std::pair<int, int>>& cells, const std::vector<int>& order, bool bounded) {
+    ProbeOrder& next = state.probe_order;
+    SweeperBase& sweeper = *state.sweeper;
+    const int W = pic.width();
+    next.start(cells, order, W, pic.height());
+    next.aim(state.settled_row, state.settled_col);
+    const auto take = [&] {
+        int i = next.next();
+        while (i >= 0 && pic.pixels[static_cast<std::size_t>(next.row(i) * W + next.col(i))] != UNKNOWN) i = next.next();
+        return i;
+    };
+    const bool by_larger = state.keep_probing || g_branch_max;  // as the branch cell is chosen
+    int best = -1, best_row = 0, best_col = 0;                  // the highest score of a cell still unknown
+    Pass pass = Pass::kQuiet;
+    for (int i = take(); i >= 0;) {
+        const int after = take(), row = next.row(i), col = next.col(i);
+        const int ahead = after < 0 ? i : after;
+        const SweeperBase::Fills f = sweeper.probe(row, col, next.row(ahead), next.col(ahead), bounded ? best : INT_MIN);
+        const bool full = f.full >= 0, empty = f.empty >= 0;
+        state.record_probe(!full || !empty);
+        if (!full && !empty) return Pass::kDead;
+        // Past the first branch only, where the strategy label no longer
+        // depends on it. Instructions over eight sampling seeds:
+        // medium/18297 -4.4%, hard/23210 level.
+        const bool agree = f.agree && state.count_mode && state.used_backtrack;
+        if (full && empty && !agree) {
+            const int score = by_larger ? std::max(f.full, f.empty) : std::min(f.full, f.empty);
+            if (score > best) { best = score; best_row = row; best_col = col; }
+            i = after;
+            continue;
+        }
+        if (agree) {
+            sweeper.settle_agreed(pic, trail);
+        } else {
+            next.settled(i, W);
+            state.mark_contradiction();
+            // On the trail, so that a parent can revert it.
+            pic.set_known(row, col, full ? FULL : EMPTY);
+            trail.changed_cell_indices.push_back(trail_pack(row, col));
+            stamp_cell(row, col);
+            pic.mark_row_dirty(row);
+            pic.mark_col_dirty(col);
+        }
+        if (!propagate(mapped_rows, mapped_cols, pic, trail)) return Pass::kDead;
+        pass = Pass::kSettled;
+        if (pic.is_solved()) return pass;
+        sweeper.load_probes(pic, state.branch_depth, true);
+        // The fills only grow with the board, so the best cell stays as good.
+        if (pic.pixels[static_cast<std::size_t>(best_row * W + best_col)] != UNKNOWN) best = -1;
+        next.aim(state.settled_row = row, state.settled_col = col);
+        i = take();
+    }
+    return pass;
+}
+
 bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
                      const std::vector<const LineSpec*>& mapped_cols,
                      Picture& pic,
@@ -3757,12 +3821,19 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
         const bool engine = g_fast_mode && !g_memo_enabled && !g_debug_impl;
         if (engine) {
             if (!state.sweeper) make_sweeper(state, pic.key_words, mapped_rows, mapped_cols);
-            state.sweeper->load_probes(pic, state.branch_depth, grown);
+            state.probe_work += 2 * order.size();
+            if (state.sweeper->load_probes(pic, state.branch_depth, grown)) {
+                const Pass pass = probe_board(mapped_rows, mapped_cols, pic, state, trail, unknown_coords, order, skip_ok);
+                if (pass == Pass::kDead) return true;
+                if (pass == Pass::kSettled) {
+                    state.grown = !pic.is_solved();
+                    return solve_real(mapped_rows, mapped_cols, pic, state, on_solution, trail);
+                }
+            }
         } else {
             bounds.reset(H, W);
         }
 
-        state.probe_work += 2 * order.size();
         for (std::size_t oi = 0; oi < order.size(); ++oi) {
             const int idx = order[oi];
             int row = unknown_coords[idx].first;
@@ -3782,11 +3853,8 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
             // contradicting FULL never lets EMPTY be assumed consistent --
             // that would mark a contradiction on a node that is merely dead.
             ProbeResult full_res, empty_res;
-            bool agree = false;
             if (engine) {
-                const auto& nx = unknown_coords[static_cast<std::size_t>(order[std::min(oi + 1, order.size() - 1)])];
-                const SweeperBase::Fills fills = state.sweeper->probe(row, col, nx.first, nx.second, skip_ok ? best_pixels : INT_MIN);
-                agree = fills.agree && state.count_mode && state.used_backtrack;
+                const SweeperBase::Fills fills = state.sweeper->probed(row, col);
                 full_res = ProbeResult{fills.full >= 0, fills.full};
                 empty_res = ProbeResult{fills.empty >= 0, fills.empty};
             } else {
@@ -3807,7 +3875,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
             }
             }
 
-            state.record_probe((!full_res.ok) || (!empty_res.ok));
+            if (!engine) state.record_probe((!full_res.ok) || (!empty_res.ok));
 
             if (!full_res.ok && !empty_res.ok) {
                 return true; // dead branch
@@ -3830,20 +3898,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
                     return solve_real(mapped_rows, mapped_cols, pic, state, on_solution, trail);
                 }
                 // The board grew: earlier bounds no longer hold.
-                if (engine) state.sweeper->load_probes(pic, state.branch_depth, true);
-                else bounds.invalidate();
-                committed = true;
-                continue;
-            }
-
-            // Past the first branch only, where the strategy label no longer
-            // depends on it. Instructions over eight sampling seeds:
-            // medium/18297 -4.4%, hard/23210 level.
-            if (agree) {
-                state.sweeper->settle_agreed(pic, trail);
-                if (!propagate(mapped_rows, mapped_cols, pic, trail)) return true;  // dead branch
-                if (pic.is_solved()) return solve_real(mapped_rows, mapped_cols, pic, state, on_solution, trail);
-                state.sweeper->load_probes(pic, state.branch_depth, true);
+                bounds.invalidate();
                 committed = true;
                 continue;
             }
@@ -3988,6 +4043,8 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
         stamp_cell(row, col);
         pic.mark_row_dirty(row);
         pic.mark_col_dirty(col);
+        state.settled_row = row;
+        state.settled_col = col;
 
         const double mass_before = g_explored_mass;
         ++state.branch_depth;
