@@ -838,6 +838,15 @@ public:
     // Inserts a fresh entry (precondition: find() returned nullptr) and returns
     // its slot. May grow or generationally clear the table.
     unsigned char* insert(const std::uint64_t* key, std::uint16_t tag, const LineSolveResult& res) {
+        std::uint8_t* out;
+        unsigned char* const s = insert<0>(key, tag, res.total != 0, res.deductions.size(), out);
+        for (const int enc : res.deductions) *out++ = static_cast<std::uint8_t>(deduce_pos(enc) | (deduce_val(enc) << 7));
+        return s;
+    }
+    // The same for n deductions that the caller writes to `out`.
+    template <int KW>
+    __attribute__((always_inline)) unsigned char* insert(const std::uint64_t* key, std::uint16_t tag, bool sat, std::size_t n, std::uint8_t*& out) {
+        const std::size_t hdr = KW > 0 ? 8 * static_cast<std::size_t>(KW) : hdr_;
         unsigned char* s;
         std::uint16_t ftag;
         // Load factor 1/8: a collision's extra probe step is the next slot,
@@ -870,26 +879,20 @@ public:
             s = miss_slot_;  // precondition: find(key, tag) just missed
             ftag = miss_tag_;
         }
-        std::memcpy(s, key, hdr_);
-        store_u16(s + hdr_, ftag);
-        const std::size_t n = res.deductions.size();
+        std::memcpy(s, key, hdr);
+        store_u16(s + hdr, ftag);
         if (g_debug_stats) ++g_stat_ded_hist[n];
-        s[hdr_ + 2] = static_cast<std::uint8_t>(n);
-        std::uint8_t flags = res.total ? kFlagSat : 0;
-        std::uint8_t* out;
+        s[hdr + 2] = static_cast<std::uint8_t>(n);
+        std::uint8_t flags = sat ? kFlagSat : 0;
         if (n <= inline_cap_) {
-            out = s + hdr_ + 4;
+            out = s + hdr + 4;
         } else {
             flags |= kFlagSpilled;
-            store_u32(s + hdr_ + 4, static_cast<std::uint32_t>(arena_.size()));
+            store_u32(s + hdr + 4, static_cast<std::uint32_t>(arena_.size()));
             arena_.resize(arena_.size() + n);
             out = arena_.data() + (arena_.size() - n);
         }
-        s[hdr_ + 3] = flags;
-        for (std::size_t i = 0; i < n; ++i) {
-            const int enc = res.deductions[i];
-            out[i] = static_cast<std::uint8_t>(deduce_pos(enc) | (deduce_val(enc) << 7));
-        }
+        s[hdr + 3] = flags;
         ++count_;
         return s;
     }
@@ -2186,18 +2189,23 @@ BatchResult solve_one_batch_legacy(const LineSpec& spec,
     return BatchResult{&result_ptr->deductions, BatchResult::kLegacy, true};
 }
 
-// Solves a line that BlockSpec takes, given its key.
-template <int W, int KW>
-void solve_blocks(const BlockSpec& spec, int n, const std::uint64_t* key, LineSolveResult& res) {
+// Solves a line that BlockSpec takes, given its key, into its slot. KEY: the
+// words of a key of the puzzle, of which this line's cells take KW, or 0 to ask
+// the table: a short line of a large board has more words than cells for them.
+template <int W, int KW, int KEY = KW>
+unsigned char* solve_blocks(const BlockSpec& spec, int n, const std::uint64_t* key, std::uint16_t tag) {
     const LineCells<W> c = line_cells<W, KW>(key);
     BlockSpec::Left<W> left;
-    res.deductions.clear();
-    res.total = spec.solve<false>(n, c.unknown, c.full, left);
-    if (res.total == 0) return;
+    std::uint8_t* out;
+    if (!spec.solve<false>(n, c.unknown, c.full, left)) return g_fast_cache.insert<KEY>(key, tag, false, 0, out);
     const Cells<W> settled = c.unknown ^ left.open;
+    unsigned char* const s = g_fast_cache.insert<KEY>(key, tag, true, static_cast<std::size_t>(settled.count()), out);
     for (int w = 0; w < W; ++w)
-        for (std::uint64_t m = settled.w[w]; m != 0; m &= m - 1)
-            res.deductions.push_back(deduce_pack(64 * w + __builtin_ctzll(m), static_cast<std::int8_t>((left.full.w[w] >> __builtin_ctzll(m)) & 1)));
+        for (std::uint64_t m = settled.w[w]; m != 0; m &= m - 1) {
+            const int p = __builtin_ctzll(m);
+            *out++ = static_cast<std::uint8_t>((64 * w + p) | ((left.full.w[w] >> p) & 1) << 7);
+        }
+    return s;
 }
 
 // Miss path, kept out of line so the hit path below stays small enough to
@@ -2209,14 +2217,13 @@ void solve_blocks(const BlockSpec& spec, int n, const std::uint64_t* key, LineSo
                                                       const std::uint64_t* key,
                                                       std::uint16_t tag) {
     if (g_debug_stats) ++g_stat_misses;
-    static thread_local LineSolveResult res;  // capacity reused across misses
     const int len = is_col ? pic.height() : pic.width();
     if (spec.blocks.takes(len)) {
         const int kw = pic.key_words;
-        if (BlockSpec::words(len) == 1) kw == 1 ? solve_blocks<1, 1>(spec.blocks, len, key, res) : solve_blocks<1, 2>(spec.blocks, len, key, res);
-        else kw == 2 ? solve_blocks<2, 2>(spec.blocks, len, key, res) : kw == 3 ? solve_blocks<2, 3>(spec.blocks, len, key, res) : solve_blocks<2, 4>(spec.blocks, len, key, res);
-        return g_fast_cache.insert(key, tag, res);
+        if (BlockSpec::words(len) == 1) return kw == 1 ? solve_blocks<1, 1>(spec.blocks, len, key, tag) : kw == 2 ? solve_blocks<1, 2>(spec.blocks, len, key, tag) : solve_blocks<1, 2, 0>(spec.blocks, len, key, tag);
+        return kw == 2 ? solve_blocks<2, 2>(spec.blocks, len, key, tag) : kw == 3 ? solve_blocks<2, 3>(spec.blocks, len, key, tag) : solve_blocks<2, 4>(spec.blocks, len, key, tag);
     }
+    static thread_local LineSolveResult res;  // capacity reused across misses
     // A column is read in place at stride W (no gather), and the line
     // solver takes its unknown mask from the packed key.
     const std::size_t W = static_cast<std::size_t>(pic.width());

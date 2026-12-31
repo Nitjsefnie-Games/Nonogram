@@ -28,6 +28,7 @@ GATE = [
     "easy_large/2040", "easy_large/2403", "easy_large/3371", "easy_large/1837",
     "easy_large/3379", "easy_large/4758", "easy_large/803", "easy_large/6727",
     "easy_medium/108", "easy_large/3163",
+    "easy_large/10242",
 ]
 # Bench: timing targets. (path, extra_args)
 BENCH = [
