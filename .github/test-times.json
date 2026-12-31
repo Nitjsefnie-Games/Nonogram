@@ -3,11 +3,13 @@
   "cells": {
     "ubuntu-latest-py3.15": {
       "cpp/bench/test_docs.py": [
-        0.36
+        0.36,
+        3.54
       ],
       "cpp/bench/test_harvest.py": [
         16.62,
-        21.47
+        21.47,
+        12.45
       ],
       "cpp/bench/test_python_solver.py": [
         5.7,
