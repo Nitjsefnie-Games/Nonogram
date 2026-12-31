@@ -145,6 +145,7 @@ public:
         alloc(kMinPairs);
     }
     void prefetch(__m128i key) const { __builtin_prefetch(&pairs_[index(key)]); }
+    void prefetch(std::uint64_t key) const { __builtin_prefetch(&pairs_[static_cast<std::size_t>(key) & mask_]); }
     SweepLine* find(__m128i key) {
         SweepLine* const e = pairs_[index(key)].e;
         if (__builtin_expect(e[0].is(key), 1)) return e;
@@ -236,6 +237,10 @@ public:
     virtual void settle_agreed(Picture& pic, Trail& trail) const = 0;
 };
 
+template <int W> struct LineWords;
+template <> struct LineWords<1> { typedef long long T __attribute__((vector_size(32))); };
+template <> struct LineWords<2> { typedef long long T __attribute__((vector_size(64))); };
+
 // W: the words of a set of the region's lines or cells. On a board of more than
 // 64 lines a sweep numbers both from the region's first, so that a region of no
 // more than that takes one word (hard/3867 -15% instructions), as nearly all do;
@@ -249,12 +254,45 @@ class Sweeper final : public SweeperBase {
     // lines: its rows and its columns. base: what the frame's key holds beside
     // the region.
     struct Region { Set lines[2]; __m128i base; bool whole; };
-    // con: what the line adds to the state key.
-    struct Line { __m128i hash, con; };
+    // A line along the sweep: its hash and its cells in the region. A cell
+    // settles by one xor onto it (see here_), and one onto the hash of the line across.
+    struct alignas(32 * W) Line {
+        using Words = typename LineWords<W>::T;
+        Words v;  // the hash, the unknown cells, the FULL ones
+        __m128i hash() const { return load128(this); }
+        std::uint64_t word(int k) const { return reinterpret_cast<const std::uint64_t*>(this)[k]; }
+        Set open() const { Set c; for (int w = 0; w < W; ++w) c.w[w] = word(2 + w); return c; }
+        Set full() const { Set c; for (int w = 0; w < W; ++w) c.w[w] = word(2 + W + w); return c; }
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpsabi"  // no call to it is left
+        static Words of(__m128i hash) {
+#ifdef __AVX512F__
+            if constexpr (W == 2) return reinterpret_cast<Words>(_mm512_zextsi128_si512(hash));
+#endif
+            if constexpr (W == 1) return reinterpret_cast<Words>(_mm256_zextsi128_si256(hash));
+            Words v{};
+            std::memcpy(&v, &hash, 16);
+            return v;
+        }
+#pragma GCC diagnostic pop
+        static Line of(__m128i hash, const Set& open, const Set& full) {
+            Line l{};
+            std::memcpy(&l, &hash, 16);
+            for (int w = 0; w < W; ++w) { l.v[2 + w] = static_cast<long long>(open.w[w]); l.v[2 + W + w] = static_cast<long long>(full.w[w]); }
+            return l;
+        }
+    };
+    static __m128i low128(const typename Line::Words& v) {
+        if constexpr (W == 1) return _mm256_castsi256_si128(reinterpret_cast<__m256i>(v));
+        return _mm_set_epi64x(v[1], v[0]);
+    }
     struct Head { __m128i key; Set live[2]; };  // live: the lines with unknown cells
-    // line: the rows and the columns. open, full: the unknown and the FULL
-    // cells of the lines the sweep goes along, word w of line i at w * lines_ + i.
-    struct Frame { Head* h; Line* line[2]; std::uint64_t *open, *full; };
+    // Not shipped: cells beside every line's hash (3% fewer instructions, but a frame
+    // a fifth larger and cycles level), nor cells alone, hashed at each lookup
+    // (a third smaller, 3 to 6% more cycles).
+    // across: the hashes of the lines the sweep crosses. con: what each row and
+    // each column adds to the state key.
+    struct Frame { Head* h; Line* along; __m128i *across, *con[2]; };
 
 public:
     Sweeper(SolveState& st, const std::vector<const LineSpec*>& rows, const std::vector<const LineSpec*>& cols, std::size_t budget)
@@ -275,14 +313,14 @@ public:
                 cell_[p][v] = load128(&z);
             }
         }
+        if (!MOVED) lay_constants(0, 0);
         untune();
-        lay_out(std::min(n_[0], 64 * W), std::min(n_[1], 64 * W));
-        most_bytes_ = frame_bytes_;
+        const int most = std::min(std::max(n_[0], n_[1]), 64 * W);
+        most_bytes_ = round(sizeof(Head)) + static_cast<std::size_t>((most + 7) & ~7) * sizeof(Line) + 3 * round(static_cast<std::size_t>(most) * sizeof(__m128i));
         budget_ = budget;
     }
 
     void load(const Picture& pic) override {
-        Line lines[2][kMaxFastCells];
         BoardSet live[2];
         __m128i key = _mm_setzero_si128();
         int unknown = 0;
@@ -290,25 +328,24 @@ public:
             const std::vector<char>& in = s == 0 ? st_.region_row : st_.region_col;
             int first = n_[s], end = 0;
             for (int i = 0; i < n_[s]; ++i) {
-                Line& l = lines[s][i];
-                l.hash = l.con = _mm_setzero_si128();
+                __m128i& h = root_hash_[s][i];
+                h = root_con_[s][i] = _mm_setzero_si128();
                 const LineCells<LW> c = root_cells_[s][i] = line_cells<LW, KW>((s == 0 ? pic.row_keys : pic.col_keys).data() + i * KW);
                 if (!in.empty() && !in[static_cast<std::size_t>(i)]) continue;
-                l.hash = tag_[s][i];
+                h = tag_[s][i];
                 for (int p = 0; p < n_[1 - s]; ++p)
-                    if (!c.unknown.has(p)) l.hash = _mm_xor_si128(l.hash, cell_[p][c.full.has(p)]);
-                const SweepLine* e = table_.find(l.hash);
-                if (e == nullptr) e = miss(s, i, c, l.hash);
+                    if (!c.unknown.has(p)) h = _mm_xor_si128(h, cell_[p][c.full.has(p)]);
+                const SweepLine* e = table_.find(h);
+                if (e == nullptr) e = miss(s, i, c, h);
                 const __m128i lang = e->lang();
                 if (none(lang)) continue;
-                l.con = line_share(seed_[s][i], same(lang, unasked()) ? language(s, i, c, l.hash) : lang);
-                key = _mm_add_epi64(key, l.con);
+                root_con_[s][i] = line_share(seed_[s][i], same(lang, unasked()) ? language(s, i, c, h) : lang);
+                key = _mm_add_epi64(key, root_con_[s][i]);
                 live[s].add(i);
                 if (s == 0) unknown += c.unknown.count();
                 first = std::min(first, i); end = i + 1;
             }
             base_[s] = !MOVED || end == 0 ? 0 : first;
-            from_[s] = end == 0 ? 0 : first - base_[s];
             span_[s] = end - base_[s];
         }
         if constexpr (W < LW) {
@@ -321,26 +358,15 @@ public:
         }
         for (int s = 0; MOVED && s < 2; ++s) {
             twice_[s] = 0x02020202020202ULL * static_cast<std::uint64_t>(base_[s]);
-            std::copy_n(cell_[base_[s]], 2 * span_[s], here_[s][0]);
+            lay_constants(s, base_[s]);
             std::copy_n(seed_[s] + base_[s], span_[s], seed_here_[s]);
         }
-        lay_out(span_[0], span_[1]);
-        const std::size_t depth = static_cast<std::size_t>(pic.unknown_count) + 3;
-        if (depth * frame_bytes_ > mem_bytes_) {
-            mem_bytes_ = depth * frame_bytes_;
-            mem_.reset(static_cast<unsigned char*>(std::aligned_alloc(64, mem_bytes_)));
-            if (!mem_) throw std::bad_alloc();
-        }
-        const Frame f = frame(0);
-        f.h->key = key;
-        for (int s = 0; s < 2; ++s) {
-            f.h->live[s] = window(live[s], s);
-            std::copy_n(lines[s] + base_[s], span_[s], f.line[s]);
-        }
+        root_key_ = key;
+        root_ = Region{{window(live[0], 0), window(live[1], 1)}, _mm_setzero_si128(), unknown == pic.unknown_count};
         // solve_real counts a solution when the whole picture is solved.
         large_ = unknown > g_sweep_below;
         marks_.clear();
-        root_ = Region{{f.h->live[0], f.h->live[1]}, _mm_setzero_si128(), unknown == pic.unknown_count};
+        frames_ = static_cast<std::size_t>(pic.unknown_count) + 3;
     }
 
     bool run() override {
@@ -370,7 +396,7 @@ public:
         sample_root(dir);
         std::vector<int> places;  // of the region's lines
         for (int k = 0; k < span_[along_]; ++k)
-            if (frame(0).h->live[along_].has(order_.line[k])) places.push_back(k);
+            if (root_.lines[along_].has(order_.line[k])) places.push_back(k);
         // The states where the first line of a pair begins, where it ends, and
         // where both have, with the states in between.
         Layers first = std::exchange(layers_, {}), second = copied(first), last;
@@ -429,7 +455,7 @@ public:
         if (wider_) wider_->untune();
     }
 
-    // Fills in the root's cells of the lines that a sweep in direction `dir` goes along.
+    // Makes ready for a sweep in direction `dir`.
     void start(int dir) {
         along_ = dir >> 1;
         ends_ = all_ends_[dir] + base_[along_];
@@ -441,16 +467,23 @@ public:
         }
         arrange();
         tuned_ = !std::is_sorted(order_.line, order_.line + span_[along_], [dir](int a, int b) { return dir & 1 ? a > b : a < b; });
+        lay_out();
+        if (frames_ * frame_bytes_ > mem_bytes_) {
+            mem_bytes_ = frames_ * frame_bytes_;
+            mem_.reset(static_cast<unsigned char*>(std::aligned_alloc(64, mem_bytes_)));
+            if (!mem_) throw std::bad_alloc();
+        }
         const Frame f = frame(0);
+        f.h->key = root_key_;
+        for (int s = 0; s < 2; ++s) {
+            f.h->live[s] = root_.lines[s];
+            std::copy_n(root_con_[s] + base_[s], span_[s], f.con[s]);
+        }
+        std::copy_n(root_hash_[1 - along_] + base_[1 - along_], span_[1 - along_], f.across);
         for (int i = 0; i < span_[along_]; ++i) {
             const LineCells<LW>& c = root_cells_[along_][base_[along_] + i];
-            const Set open = window(c.unknown, 1 - along_), full = window(c.full, 1 - along_);
-            for (int w = 0; w < W; ++w) {
-                f.open[w * lines_ + i] = open.w[w];
-                f.full[w * lines_ + i] = full.w[w];
-            }
+            f.along[i] = Line::of(root_hash_[along_][base_[along_] + i], window(c.unknown, 1 - along_), window(c.full, 1 - along_));
         }
-        for (int w = 0; w < W; ++w) std::fill(f.open + w * lines_ + span_[along_], f.open + (w + 1) * lines_, 0);  // component() reads by eight lines
     }
 
     bool load_probes(const Picture& pic, int depth, bool grown) override {
@@ -781,7 +814,11 @@ private:
 
     // --- Sweeps ---
     // What a cell known to be v adds to the hash of a line that line i of side s crosses there.
-    __attribute__((always_inline)) __m128i constant(int s, int i, std::uint64_t v) const { return MOVED ? here_[s][i][v] : cell_[i][v]; }
+    __attribute__((always_inline)) const typename Line::Words& constant(int s, int i, std::uint64_t v) const { return here_[MOVED ? s : 0][i][v].v; }
+    void lay_constants(int s, int base) {
+        for (int i = 0; i < std::min(64 * W, kMaxFastCells - base); ++i)
+            for (int v = 0; v < 2; ++v) here_[s][i][v] = Line::of(cell_[base + i][v], Set::only(i), v == FULL ? Set::only(i) : Set{});
+    }
     // The region's part of a set of the board's lines of side s, and back.
     Set window(const BoardSet& c, int s) const {
         if constexpr (!MOVED) return c;
@@ -794,14 +831,13 @@ private:
         for (int w = 0; w < LW; ++w) r.w[w] = static_cast<std::uint64_t>(x >> (64 * w));
         return r;
     }
-    // Lays a frame out for a region of so many rows and columns.
-    void lay_out(int rows, int cols) {
-        lines_ = (std::max(rows, cols) + 7) & ~7;
+    // Lays a frame out for the region and the direction.
+    void lay_out() {
         off_[0] = round(sizeof(Head));
-        off_[1] = off_[0] + round(static_cast<std::size_t>(rows) * sizeof(Line));
-        off_[2] = off_[1] + round(static_cast<std::size_t>(cols) * sizeof(Line));
-        off_[3] = off_[2] + static_cast<std::size_t>(W * lines_) * 8;
-        frame_bytes_ = off_[3] + static_cast<std::size_t>(W * lines_) * 8;
+        off_[1] = off_[0] + static_cast<std::size_t>((span_[along_] + 7) & ~7) * sizeof(Line);  // by eight lines, as component() reads them
+        off_[2] = off_[1] + round(static_cast<std::size_t>(span_[1 - along_]) * sizeof(__m128i));
+        off_[3] = off_[2] + round(static_cast<std::size_t>(span_[0]) * sizeof(__m128i));
+        frame_bytes_ = off_[3] + round(static_cast<std::size_t>(span_[1]) * sizeof(__m128i));
     }
     // Not shipped: several searches of one sweep in turn on stacks of their
     // own, each handing over once it has asked for memory (hard/3867: 2 of
@@ -809,8 +845,8 @@ private:
     static std::size_t round(std::size_t n) { return (n + 63) & ~std::size_t{63}; }
     Frame frame(int d) const { return frame_at(mem_.get() + static_cast<std::size_t>(d) * frame_bytes_); }
     Frame frame_at(unsigned char* p) const {
-        return Frame{reinterpret_cast<Head*>(p), {reinterpret_cast<Line*>(p + off_[0]), reinterpret_cast<Line*>(p + off_[1])},
-                     reinterpret_cast<std::uint64_t*>(p + off_[2]), reinterpret_cast<std::uint64_t*>(p + off_[3])};
+        return Frame{reinterpret_cast<Head*>(p), reinterpret_cast<Line*>(p + off_[0]), reinterpret_cast<__m128i*>(p + off_[1]),
+                     {reinterpret_cast<__m128i*>(p + off_[2]), reinterpret_cast<__m128i*>(p + off_[3])}};
     }
     template <class T>
     static void copy_lines(const T* from, T* to, int lo, int hi) {
@@ -819,9 +855,9 @@ private:
         const std::size_t end = static_cast<std::size_t>(hi) * sizeof(T);
         for (std::size_t i = (static_cast<std::size_t>(lo) * sizeof(T)) & ~std::size_t{63}; i < end; i += 64) std::memcpy(b + i, a + i, 64);
     }
-    // Region rg of the board at rest in frame a. A solved line is not looked
-    // up again, so its hash is not read, but the lines crossing it take its cells.
-    // Not shipped: `con` in arrays of its own, copied only once a settle has ended well (hard/3867 +4% cycles, others level).
+    // Region rg of the board at rest in frame a. A solved line is not looked up
+    // again, so its hash is not read, but cells() takes its cells for the lines crossing it.
+    // Not shipped: `con` copied only once a settle has ended well (hard/3867 +4% cycles, others level).
     // Not shipped: copying only the lines the last two settles changed once a
     // value was dead (medium/18297 -1% cycles, hard/3867 level).
     __attribute__((always_inline)) void copy(const Frame& a, const Frame& b, const Region& rg) const {
@@ -829,11 +865,10 @@ private:
         for (int s = 0; s < 2; ++s) b.h->live[s] = a.h->live[s];
         for (int s = 0; s < 2; ++s) {
             const Set open = a.h->live[s] & rg.lines[s];
-            if (open.any()) copy_lines(a.line[s], b.line[s], open.first(), open.last() + 1);
-        }
-        for (int w = 0; w < W; ++w) {
-            copy_lines(a.open + w * lines_, b.open + w * lines_, from_[along_], span_[along_]);
-            copy_lines(a.full + w * lines_, b.full + w * lines_, from_[along_], span_[along_]);
+            if (s == along_) copy_lines(a.along, b.along, 0, span_[s]);
+            if (!open.any()) continue;
+            if (s != along_) copy_lines(a.across, b.across, open.first(), open.last() + 1);
+            copy_lines(a.con[s], b.con[s], open.first(), open.last() + 1);
         }
     }
 
@@ -982,22 +1017,31 @@ private:
     LineCells<LW> cells(const Frame& f, int s, int i) const {
         Set open, full;
         if (s == along_) {
-            for (int w = 0; w < W; ++w) {
-                open.w[w] = f.open[w * lines_ + i];
-                full.w[w] = f.full[w * lines_ + i];
-            }
+            open = f.along[i].open();
+            full = f.along[i].full();
         } else {
-            const int at = (W == 1 ? 0 : i >> 6) * lines_;
-            for (int p = from_[along_]; p < span_[along_]; ++p) {
-                open.w[W == 1 ? 0 : p >> 6] |= ((f.open[at + p] >> (i & 63)) & 1) << (p & 63);
-                full.w[W == 1 ? 0 : p >> 6] |= ((f.full[at + p] >> (i & 63)) & 1) << (p & 63);
+#ifdef __AVX512F__
+            if constexpr (W == 1) {
+                const __m512i cell = _mm512_set1_epi64(static_cast<long long>(1ULL << i)), words = _mm512_set_epi64(15, 11, 7, 3, 14, 10, 6, 2);
+                for (int p = 0; p < span_[along_]; p += 4) {
+                    const std::uint64_t four = _mm512_test_epi64_mask(_mm512_permutex2var_epi64(_mm512_load_si512(f.along + p), words, _mm512_load_si512(f.along + p + 2)), cell);
+                    open.w[0] |= (four & 15) << p;
+                    full.w[0] |= (four >> 4) << p;
+                }
+                const Set lines = Set::below(span_[along_]);
+                open = open & lines;
+                full = full & lines;
+            } else
+#endif
+            for (int p = 0; p < span_[along_]; ++p) {
+                const Line& l = f.along[p];
+                open.w[W == 1 ? 0 : p >> 6] |= ((l.word(2 + (W == 1 ? 0 : i >> 6)) >> (i & 63)) & 1) << (p & 63);
+                full.w[W == 1 ? 0 : p >> 6] |= ((l.word(2 + W + (W == 1 ? 0 : i >> 6)) >> (i & 63)) & 1) << (p & 63);
             }
         }
-        const int from = base_[1 - s];
-        const BoardSet within = BoardSet::below(from + span_[1 - s]).minus(BoardSet::below(from + from_[1 - s]));
         LineCells<LW> c;
         c.unknown = widen(open, 1 - s);
-        c.full = root_cells_[s][base_[s] + i].full.minus(within) | widen(full, 1 - s);
+        c.full = widen(full, 1 - s) | root_cells_[s][base_[s] + i].full;
         return c;
     }
 
@@ -1039,32 +1083,31 @@ private:
         asked_ += static_cast<unsigned>(dirty.count());
         x.dirty[s] = Set{};
         x.touched[s] = x.touched[s] | dirty;
-        Line* const own = f.line[s];
-        Line* const other = f.line[1 - s];
-        // In registers: a vector read of words just stored one by one waits for the store queue.
-        std::uint64_t cross0 = 0, cross1 = 0;
+        typename Line::Words changed{};
         for (int b = 0; b < W; ++b)
         for (std::uint64_t d = dirty.w[b]; d != 0; d &= d - 1) {
             const int i = 64 * b + __builtin_ctzll(d);
-            Line& l = own[i];
-            const SweepLine* e = table_.find(l.hash);
-            if (__builtin_expect(e == nullptr, 0)) e = miss(s, base_[s] + i, cells(f, s, i), l.hash);
+            const __m128i hash = ALONG ? f.along[i].hash() : f.across[i];
+            const SweepLine* e = table_.find(hash);
+            if (__builtin_expect(e == nullptr, 0)) e = miss(s, base_[s] + i, cells(f, s, i), hash);
             const std::uint64_t cells = e->cells();
             const unsigned state = static_cast<unsigned>(cells >> 56);
             if (state == SweepLine::kDead) return false;
-            x.asked[s][i] = Asked{l.hash, e->lang()};
+            x.asked[s][i] = Asked{hash, e->lang()};
             if (state == 0) continue;
-            const int iw = W == 1 ? 0 : i >> 6, ib = i & 63;
-            __m128i h = l.hash;
-            std::uint64_t settled[W] = {}, filled[W] = {};
+            // Of a line across the sweep its hash and, from none on, the cells settled here.
+            const typename Line::Words before = ALONG ? f.along[i].v : Line::of(hash);
+            typename Line::Words h = before;
             const auto take = [&](int p, std::uint64_t v) __attribute__((always_inline)) {
-                h = _mm_xor_si128(h, constant(1 - s, p, v));
-                const __m128i crossing = _mm_xor_si128(other[p].hash, constant(s, i, v));
-                other[p].hash = crossing;
-                table_.prefetch(crossing);
-                if (!ALONG) {
-                    f.open[iw * lines_ + p] ^= 1ULL << ib;
-                    f.full[iw * lines_ + p] |= v << ib;
+                h ^= constant(1 - s, p, v);
+                if (ALONG) {
+                    const __m128i crossing = _mm_xor_si128(f.across[p], load128(&constant(s, i, v)));
+                    f.across[p] = crossing;
+                    table_.prefetch(crossing);
+                } else {
+                    const typename Line::Words crossing = f.along[p].v ^ constant(s, i, v);
+                    f.along[p].v = crossing;
+                    table_.prefetch(static_cast<std::uint64_t>(crossing[0]));
                 }
             };
             if (__builtin_expect(state == SweepLine::kMany, 0)) {
@@ -1073,11 +1116,9 @@ private:
                 const Set cells_here = window(cells, 1 - s), full_here = window(full, 1 - s);
 #pragma GCC unroll 2
                 for (int w = 0; w < W; ++w) {
-                    settled[w] = cells_here.w[w];
-                    filled[w] = full_here.w[w];
-                    for (std::uint64_t m = settled[w]; m != 0; m &= m - 1) {
+                    for (std::uint64_t m = cells_here.w[w]; m != 0; m &= m - 1) {
                         const int b = __builtin_ctzll(m);
-                        take(64 * w + b, (filled[w] >> b) & 1);
+                        take(64 * w + b, (full_here.w[w] >> b) & 1);
                     }
                 }
             } else {
@@ -1087,24 +1128,14 @@ private:
                     const int p = static_cast<int>(c & 0xFF) >> 1;
                     const std::uint64_t v = c & 1;
                     c >>= 8;
-                    settled[W == 1 ? 0 : p >> 6] |= 1ULL << (p & 63);
-                    filled[W == 1 ? 0 : p >> 6] |= v << (p & 63);
                     take(p, v);
                 } while (--n != 0);
             }
-            cross0 |= settled[0];
-            if (W == 2) cross1 |= settled[W - 1];
-            if (ALONG) {
-#pragma GCC unroll 2
-                for (int w = 0; w < W; ++w) {
-                    f.open[w * lines_ + i] ^= settled[w];
-                    f.full[w * lines_ + i] |= filled[w];
-                }
-            }
-            l.hash = h;
+            changed |= before ^ h;
+            if (ALONG) f.along[i].v = h;
+            else f.across[i] = low128(h);
         }
-        x.dirty[1 - s].w[0] |= cross0;
-        if (W == 2) x.dirty[1 - s].w[W - 1] |= cross1;
+        for (int w = 0; w < W; ++w) x.dirty[1 - s].w[w] |= static_cast<std::uint64_t>(changed[2 + w]);
         return true;
     }
     // Brings the key and the live lines up to date after a settle() that did
@@ -1113,7 +1144,7 @@ private:
         const Frame f = x.f;
         __m128i key = f.h->key;
         for (int s = 0; s < 2; ++s) {
-            Line* const own = f.line[s];
+            __m128i* const con = f.con[s];
             Set live = f.h->live[s];
 #pragma GCC unroll 2
             for (int b = 0; b < W; ++b) {
@@ -1124,9 +1155,8 @@ private:
                     if (__builtin_expect(same(lang, unasked()), 0)) lang = language(s, base_[s] + i, cells(f, s, i), x.asked[s][i].key);
                     const std::uint64_t alive = !_mm_testz_si128(lang, lang);
                     const __m128i c = _mm_and_si128(line_share(MOVED ? seed_here_[s][i] : seed_[s][i], lang), _mm_set1_epi64x(-static_cast<long long>(alive)));
-                    Line& l = own[i];
-                    key = _mm_add_epi64(key, _mm_sub_epi64(c, l.con));
-                    l.con = c;
+                    key = _mm_add_epi64(key, _mm_sub_epi64(c, con[i]));
+                    con[i] = c;
                     closed |= (alive ^ 1) << (i & 63);
                 }
                 live.w[b] &= ~closed;
@@ -1187,26 +1217,20 @@ private:
         return open != 0;
     }
     void begin(Settle& x, const Frame& f, int row, int col, std::int8_t val) const {
-        Line &r = f.line[0][row], &c = f.line[1][col];
-        r.hash = _mm_xor_si128(r.hash, constant(1, col, val));
-        c.hash = _mm_xor_si128(c.hash, constant(0, row, val));
-        const int i = along_ == 0 ? row : col, p = along_ == 0 ? col : row, w = W == 1 ? 0 : p >> 6;
-        f.open[w * lines_ + i] ^= 1ULL << (p & 63);
-        f.full[w * lines_ + i] |= static_cast<std::uint64_t>(val) << (p & 63);
+        const int i = along_ == 0 ? row : col, p = along_ == 0 ? col : row;
+        const typename Line::Words own = f.along[i].v ^ constant(1 - along_, p, static_cast<std::uint64_t>(val));
+        const __m128i crossing = _mm_xor_si128(f.across[p], load128(&constant(along_, i, static_cast<std::uint64_t>(val))));
+        f.along[i].v = own;
+        f.across[p] = crossing;
         x.f = f;
         x.touched[0] = x.touched[1] = Set{};
         x.dirty[0] = Set::only(row);
         x.dirty[1] = Set::only(col);
-        // The row's own cells leave this column as it is.
-        table_.prefetch(c.hash);
-        table_.prefetch(r.hash);
+        table_.prefetch(crossing);
+        table_.prefetch(static_cast<std::uint64_t>(own[0]));
     }
 
-    Set open_cells(const Frame& f, int i) const {
-        Set c;
-        for (int w = 0; w < W; ++w) c.w[w] = f.open[w * lines_ + i];
-        return c;
-    }
+    Set open_cells(const Frame& f, int i) const { return f.along[i].open(); }
 
     // The first line in the sweep's order, then its first or its last open cell. Not shipped: first
     // the cells of the line that last had a dead value (lookups: medium/18297 +7%, hard/3867
@@ -1280,14 +1304,22 @@ private:
         // every crossing line is reached. Against one by one, cycles hard/3867
         // -3%, medium/18297, hard/23210 and easy_large/7382 -3 to +1%.
         if constexpr (W == 1) {
-            const int from = from_[along_] & ~7, to = span_[along_];
+            const int from = first & ~7, to = left.last() + 1;
+            const Line* const lines = f.along;
+            alignas(64) std::uint64_t open_[64];
+            const __m512i odd = _mm512_set_epi64(0, 0, 0, 0, 14, 10, 6, 2);
+            for (int i = from; i < to; i += 8) {
+                const __m512i a = _mm512_permutex2var_epi64(_mm512_load_si512(lines + i), odd, _mm512_load_si512(lines + i + 2));
+                const __m512i b = _mm512_permutex2var_epi64(_mm512_load_si512(lines + i + 4), odd, _mm512_load_si512(lines + i + 6));
+                _mm512_store_si512(open_ + i, _mm512_maskz_mov_epi64(static_cast<__mmask8>(left.w[0] >> i), _mm512_inserti64x4(a, _mm512_castsi512_si256(b), 1)));
+            }
             const std::uint64_t all = f.h->live[1 - along_].w[0] & rg.lines[1 - along_].w[0];
             std::uint64_t reached = start_cross.w[0];
             while (reached != all) {
                 const __m512i joined = _mm512_set1_epi64(static_cast<long long>(reached));
                 __m512i more = _mm512_setzero_si512();
                 for (int i = from; i < to; i += 8) {
-                    const __m512i open = _mm512_load_si512(f.open + i);
+                    const __m512i open = _mm512_load_si512(open_ + i);
                     more = _mm512_mask_or_epi64(more, _mm512_test_epi64_mask(open, joined), more, open);
                 }
                 const std::uint64_t next = static_cast<std::uint64_t>(_mm512_reduce_or_epi64(more));
@@ -1303,7 +1335,7 @@ private:
             }
             const __m512i joined = _mm512_set1_epi64(static_cast<long long>(reached));
             std::uint64_t own = 0;
-            for (int i = from; i < to; i += 8) own |= static_cast<std::uint64_t>(_mm512_test_epi64_mask(_mm512_load_si512(f.open + i), joined)) << i;
+            for (int i = from; i < to; i += 8) own |= static_cast<std::uint64_t>(_mm512_test_epi64_mask(_mm512_load_si512(open_ + i), joined)) << i;
             c.lines[along_].w[0] = own & left.w[0];
             left.w[0] &= ~own;
             return c;
@@ -1771,13 +1803,11 @@ private:
         const Set left = f.h->live[along_] & rg.lines[along_];
         if (!left.any()) return;
         const int line = first_line(st_.sweep_dir, left), cell = first_cell(f, line);
-        const int row = along_ == 0 ? line : cell, col = along_ == 0 ? cell : line;
-        const __m128i r = f.line[0][row].hash, c = f.line[1][col].hash;
+        const std::uint64_t own = f.along[line].word(0), across = static_cast<std::uint64_t>(_mm_cvtsi128_si64(f.across[cell]));
 #pragma GCC unroll 2
         for (int val = 0; val < 2; ++val) {
-            const __m128i a = _mm_xor_si128(r, constant(1, col, val)), b = _mm_xor_si128(c, constant(0, row, val));
-            table_.prefetch(a);
-            table_.prefetch(b);
+            table_.prefetch(own ^ static_cast<std::uint64_t>(constant(1 - along_, cell, static_cast<std::uint64_t>(val))[0]));
+            table_.prefetch(across ^ static_cast<std::uint64_t>(constant(along_, line, static_cast<std::uint64_t>(val))[0]));
         }
     }
     __attribute__((always_inline)) void prefetch_state(const Frame& f, const Region& rg) const { st_.state_cache.prefetch(state_key(f, rg)); }
@@ -1787,7 +1817,7 @@ private:
         __m128i sum = _mm_setzero_si128();
         for (int s = 0; s < 2; ++s)
             for (int b = 0; b < W; ++b)
-                for (std::uint64_t m = rg.lines[s].w[b]; m != 0; m &= m - 1) sum = _mm_add_epi64(sum, f.line[s][64 * b + __builtin_ctzll(m)].con);
+                for (std::uint64_t m = rg.lines[s].w[b]; m != 0; m &= m - 1) sum = _mm_add_epi64(sum, f.con[s][64 * b + __builtin_ctzll(m)]);
         return sum;
     }
 
@@ -1817,14 +1847,17 @@ private:
     SolveState& st_;
     std::vector<Mark> marks_;  // the states passed on the path that the table gets once counted
     const std::vector<const LineSpec*>* specs_[2];
-    int n_[2], base_[2] = {}, span_[2] = {}, from_[2] = {};  // the region's numbers begin at line base_ of the board, its lines are from_ up to span_
+    int n_[2], base_[2] = {}, span_[2] = {};  // the region's numbers begin at line base_ of the board, its lines are below span_
     __m128i tag_[2][kMaxFastCells], seed_[2][kMaxFastCells];
     alignas(64) __m128i cell_[kMaxFastCells][2];  // by position and value
-    alignas(64) __m128i here_[2][MOVED ? 64 * W : 1][2];      // cell_ and seed_ from the region's first line on
+    Line here_[MOVED ? 2 : 1][64 * W][2];         // what a cell settled so xors onto its line, from the region's first on
     __m128i seed_here_[2][MOVED ? 64 * W : 1];
     std::uint64_t twice_[2] = {};                 // 2 * base_ in each byte of SweepLine::cells()
-    int lines_ = 0, along_ = 0;  // along_: the sweep goes along rows (0) or columns (1)
+    int along_ = 0;  // along_: the sweep goes along rows (0) or columns (1)
+    // The root, by the board's lines, to be laid out for a direction.
     LineCells<LW> root_cells_[2][kMaxFastCells];
+    __m128i root_hash_[2][kMaxFastCells], root_con_[2][kMaxFastCells], root_key_;
+    std::size_t frames_ = 0;
     std::size_t off_[4] = {}, frame_bytes_ = 0, most_bytes_ = 0, mem_bytes_ = 0;  // most_bytes_: the largest frame's
     std::unique_ptr<unsigned char, void (*)(void*)> mem_{nullptr, std::free};
     std::vector<std::unique_ptr<unsigned char, void (*)(void*)>> slots_;  // the frames of estimates
