@@ -323,6 +323,12 @@ constexpr int kSmallNoProbe = 47;
 // instructions against 16-25G by the sampling's luck, 13.7G at best.
 // Two rounds of sampling before the first sweep and a correction learned from
 // finished sweeps gained nothing.
+// Not built: sweeping from both ends to a line where the states of the two
+// sides are joined. By estimates from 2048 samples of each large region, with
+// the best line to meet at, it would save nothing on extreme/2712,
+// medium/18297 and hard/23210, 7% of hard/3867's nodes, a fifth to a quarter
+// of extreme/30254's and insane/7785's and half of medium/38332's, before the
+// cost of the join and of the splits it rules out.
 // kSweepBelow (branch nodes, probes): at 130 hard/23210 goes from 501k and
 // 74k to 4.4M and 1.5M, hard/30532 from 0.5 s to 6.6 s; at 600 easy_large/7382
 // and medium/18297 no longer finish in 20 s (2.3 s and 15 s). Measured and

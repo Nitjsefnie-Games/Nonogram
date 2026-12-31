@@ -58,7 +58,9 @@ pgo: pgo-clean
 	# easy_large/7382 and easy_medium/12130 the largest of the rest; the
 	# node caps keep the training under 15 s. The state cache's yield gate
 	# is held inert so the training tree, and with it the profile, is the
-	# same on every build.
+	# same on every build. Not shipped: 2M nodes of hard/3867 and of
+	# medium/18297 and all of hard/23210 as well (cycles medium/18297 and
+	# easy_large/27174 -3%, easy_large/7382 +8%, three others within 2%).
 	NONOGRAM_STATE_CACHE_YIELD=0 NONOGRAM_MAX_NODES=150000 ./solver ../nonograms/hard/3867 > /dev/null
 	NONOGRAM_STATE_CACHE_YIELD=0 NONOGRAM_MAX_NODES=300000 ./solver ../nonograms/hard/30532 > /dev/null
 	NONOGRAM_STATE_CACHE_YIELD=0 ./solver ../nonograms/easy_large/7382 > /dev/null
