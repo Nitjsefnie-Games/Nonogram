@@ -1,3 +1,4 @@
+import argparse
 import time
 import sys
 from os import listdir
@@ -60,36 +61,34 @@ def benchmark(rows, cols, runs=5, max_solutions=None):
     return pic
 
 
+USAGE = """Usage: python solver.py <puzzle_file> [--benchmark] [--runs N] [--print] [--max N]
+
+Puzzle file format:
+  Row clues (one per line, space-separated numbers)
+  ---
+  Column clues (one per line, space-separated numbers)
+
+Options:
+  --benchmark  Run multiple times; reports time, solution count, rate
+               (combine with --max N to cap each run)
+  --runs N     Number of benchmark runs (default 5)
+  --print      Print progress and grid during solving
+  --max N      Stop after finding N solutions"""
+
+
 def main():
-    if len(sys.argv) < 2:
-        print("Usage: python solver.py <puzzle_file> [--benchmark] [--runs N] [--print] [--max N]")
-        print("\nPuzzle file format:")
-        print("  Row clues (one per line, space-separated numbers)")
-        print("  ---")
-        print("  Column clues (one per line, space-separated numbers)")
-        print("\nOptions:")
-        print("  --benchmark  Run multiple times; reports time, solution count, rate")
-        print("               (combine with --max N to cap each run)")
-        print("  --runs N     Number of benchmark runs (default 5)")
-        print("  --print      Print progress and grid during solving")
-        print("  --max N      Stop after finding N solutions")
-        sys.exit(1)
-
-    filename = sys.argv[1]
-    do_benchmark = '--benchmark' in sys.argv
-    print_progress = '--print' in sys.argv
-
-    runs = 5
-    if '--runs' in sys.argv:
-        idx = sys.argv.index('--runs')
-        if idx + 1 < len(sys.argv):
-            runs = int(sys.argv[idx + 1])
-
-    max_solutions = None
-    if '--max' in sys.argv:
-        idx = sys.argv.index('--max')
-        if idx + 1 < len(sys.argv):
-            max_solutions = int(sys.argv[idx + 1])
+    parser = argparse.ArgumentParser(add_help=False, usage=USAGE.partition("\n")[0].removeprefix("Usage: "))
+    parser.add_argument("puzzle_file", nargs="?")
+    parser.add_argument("-h", "--help", action="store_true")
+    parser.add_argument("--benchmark", action="store_true")
+    parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--print", action="store_true", dest="print_progress")
+    parser.add_argument("--max", type=int)
+    args = parser.parse_args()
+    if args.help or args.puzzle_file is None:
+        print(USAGE)
+        sys.exit(0 if args.help else 1)
+    filename, print_progress, max_solutions = args.puzzle_file, args.print_progress, args.max
 
     rows, cols = load_clues(filename)
 
@@ -97,8 +96,8 @@ def main():
         print(f"Invalid clues: {filename}")
         sys.exit(1)
 
-    if do_benchmark:
-        pic = benchmark(rows, cols, runs, max_solutions=max_solutions)
+    if args.benchmark:
+        pic = benchmark(rows, cols, args.runs, max_solutions=max_solutions)
     else:
         print(f"Puzzle size: {len(rows)} rows x {len(cols)} cols")
         print("Solving...")
