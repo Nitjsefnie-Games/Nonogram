@@ -1390,9 +1390,13 @@ public:
         }
         return nullptr;
     }
+    // Both lines, as the first is often full of others long before the table is:
+    // medium/38332 -8 to -11% cycles, hard/3867 -4%, five others level or less.
+    // Not shipped: a mark at the lines that a key has found full, so that the
+    // second need not be read behind the others (level, also with this).
     void prefetch(Key k) const {
         __builtin_prefetch(&slots_[slot_of(k.a, 0)]);
-        if (crowded_) __builtin_prefetch(&slots_[slot_of(k.b, 0)]);
+        __builtin_prefetch(&slots_[slot_of(k.b, 0)]);
     }
     // To be called with what find() returned, once the search has used it.
     void used(const u128* hit) {
