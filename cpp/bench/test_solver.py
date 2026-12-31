@@ -25,8 +25,9 @@ def test_count_mode_matches_enumeration():
 
 def test_count_with_a_state_table_that_overflows():
     env = {**os.environ, "NONOGRAM_STATE_CACHE_MB": "0"}  # 4096 entries
-    run = subprocess.run(["cpp/solver", "nonograms/trivial/35648"], cwd=ROOT, env=env, capture_output=True, text=True, check=True)
-    assert "Found 2,378,430 solution" in run.stdout
+    for puzzle, count in ("trivial/35648", "2,378,430"), ("hard/30532", "2,241,231,360,000"):  # small counts, and some past 2^31
+        run = subprocess.run(["cpp/solver", f"nonograms/{puzzle}"], cwd=ROOT, env=env, capture_output=True, text=True, check=True)
+        assert f"Found {count} solution" in run.stdout
 
 
 def test_count_with_a_tuned_order_of_lines():
