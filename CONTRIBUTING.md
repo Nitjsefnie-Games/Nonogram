@@ -212,6 +212,12 @@ Two counters are far less noisy than wall time and settle most decisions:
 perf stat -e instructions:u,branch-misses:u ./solver <puzzle> --anytime --max 100000
 ```
 
+`bench/measure.py` reads them for several binaries side by side: `count`
+(instructions, and the count against the header), `time` (interleaved rounds,
+with a core shielded only while they run), `rank` (the finished corpus by
+cycles) and `far` (the puzzles past it). `bench/ann.py` prints the hottest
+instructions of one function from a `perf record` file.
+
 Instructions retired repeat to 7 digits run to run. A count run sets
 `NONOGRAM_STATE_CACHE_YIELD=0` (as `nodes.py` does) so the state cache's
 gate is inert and the count is the cache always on. Until 2026-09-26 that
