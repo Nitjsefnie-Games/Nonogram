@@ -601,7 +601,6 @@ constexpr int kMemoWords = 3;
 const bool g_probe_memo = env_knob("PROBE_MEMO") != nullptr;
 bool g_memo_enabled = false;              // this puzzle fits the memo: fast mode, H + W <= 192
 #else
-constexpr bool g_probe_memo = false;
 constexpr bool g_memo_enabled = false;    // every memo hook folds away
 #endif
 int g_memo_H = 0, g_memo_words = 0;
