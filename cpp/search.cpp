@@ -1391,6 +1391,10 @@ public:
     // eviction happens only with both lines full, so a scan stops at the first
     // empty slot. In a full table a miss reads every slot: with two windows of
     // four lines each, insane/7785 took a quarter more cycles for the same nodes.
+    // Not shipped: the second line in the first's 4 KB page, for one TLB miss
+    // instead of two: over four sampling seeds extreme/30254 took 5% fewer nodes
+    // and 11% fewer cycles, but extreme/2712 13% more nodes and 12% more cycles,
+    // and hard/3867 at 4 MB, over ten, 30% more nodes.
     __attribute__((always_inline)) const Slot* find(Key k) const {
         for (const std::uint64_t h : {k.a, k.a >> 32}) {
             const Slot* const l = line(h);
