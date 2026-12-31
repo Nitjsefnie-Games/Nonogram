@@ -3916,6 +3916,12 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
             // in the corpus worse by more than 7 nodes, counts and strategy
             // labels unchanged. Preferring the imbalanced pair instead gives
             // 8,114 / 10,305.
+            // Not shipped: a score that falls with the distance from the cell
+            // settled last (easy_large/27174 -19% instructions at best,
+            // medium/18297 ten times as many); the best of the cells probed
+            // when half or a third of them in ProbeOrder settled nothing, or of
+            // those and the 8 or 32 best of the parent (instructions from half
+            // to five times, by puzzle and setting, no setting better overall).
             // Anytime mode is the exception: on an enumeration that never
             // finishes the objective is solutions per second, and the
             // greedy max (deepest dive first) delivers them 11% faster on
