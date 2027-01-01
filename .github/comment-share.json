@@ -20,8 +20,8 @@
     2110
   ],
   "cpp/bench/harness.py": [
-    913,
-    3150
+    876,
+    3364
   ],
   "cpp/bench/ndom.py": [
     277,
@@ -36,16 +36,16 @@
     429
   ],
   "cpp/bench/shield.sh": [
-    920,
-    3060
+    624,
+    2764
   ],
   "cpp/bench/to_non.py": [
     162,
     642
   ],
   "cpp/bench/unshield.sh": [
-    511,
-    1707
+    248,
+    1444
   ],
   "picture.py": [
     733,
