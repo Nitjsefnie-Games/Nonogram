@@ -350,14 +350,16 @@ constexpr double kSweepLoyal = 1.4, kSweepHold = 4.0;
 // by its bound on the keys, and after them one that is thought to take fewer
 // fillings that way than kNodeFillings for each node of the best sweep:
 // kBoundFillings times the bound to the power kBoundPower. That was within a factor
-// of 4 for most of 22 regions of ten puzzles with bounds of 7e5 to 1.2e10; past
-// kMostKeysEver two of extreme/30254, 9e10 and 1.3e11, ran out of room. It is given
-// up after as many fillings as take about as long as the sweep, kLayersNode a
-// node. Not shipped: one on trial too, as none was small enough (+1 to +5%
-// instructions on eight puzzles); by cycles over 8 sampling seeds a kMostKeys of 2e7
-// (easy_small/4774 and easy_small/30983 twice as many, hard/23210 -8%) and of 1e9
-// (hard/23210 +48%).
-constexpr double kMostKeys = 2e8, kMostKeysEver = 2e10, kNodeFillings = 12, kBoundFillings = 5.6, kBoundPower = 0.65;
+// of 4 for most of 22 regions of ten puzzles with bounds of 7e5 to 1.2e10. At a
+// kMostKeysEver of 2e10 insane/7785 takes twice the cycles (4 sampling seeds), as
+// its regions of 3.0e10 and 3.4e10 are swept; from 1.2e11 on extreme/30254 takes
+// twice as many, for regions of 115M to 268M fillings and 3 GiB. It is given up
+// after as many fillings as take about as long as the sweep, kLayersNode a node. Not
+// shipped: one on trial too (level on 14 puzzles after the estimates, up to +1.4%
+// instructions before them as well); by cycles over 8 sampling seeds a kMostKeys of
+// 2e7 (easy_small/4774 and easy_small/30983 twice as many, hard/23210 -8%) and of
+// 1e9 (hard/23210 +48%).
+constexpr double kMostKeys = 2e8, kMostKeysEver = 5e10, kNodeFillings = 12, kBoundFillings = 5.6, kBoundPower = 0.65;
 constexpr std::uint64_t kLayersNode = 32, kMostFillings = 10000000;
 constexpr double kSweepStep = 1.2;  // a direction's next run takes it to this many times the nodes it had, at least
 constexpr double kSweepFirst = 0.25;  // and its first to this share of its estimate
