@@ -32,12 +32,17 @@ def run(variant, puzzle, cap, prefix=("nice", "-n", "19")):
     events = ("instructions:u", "cycles:u", "cycles:k", "cache-misses:u")
     cmd = [*prefix, "perf", "stat", "-x,", "-e", ",".join(events),
            "timeout", str(cap), binary, os.path.join(NONO, puzzle)]
-    r = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
-    fields = [line.split(",") for line in r.stderr.splitlines()]
-    value = {f[2]: int(f[0]) / 1e9 for f in fields if len(f) > 2 and f[0].isdigit()}
-    if len(value) < len(events):
-        raise SystemExit(f"{variant} on {puzzle}: {r.stderr.strip()[-300:]}")
-    return r.stdout, [value[e] for e in events]
+    # A short run may end before perf gets the counters that others use as well.
+    tries = 10
+    while True:
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
+        fields = [line.split(",") for line in r.stderr.splitlines()]
+        value = {f[2]: int(f[0]) / 1e9 for f in fields if len(f) > 2 and f[0].isdigit()}
+        if len(value) == len(events) and value[events[0]] > 0:
+            return r.stdout, [value[e] for e in events]
+        tries -= 1
+        if tries == 0 or "<not counted>" not in r.stderr:
+            raise SystemExit(f"{variant} on {puzzle}: {r.stderr.strip()[-300:]}")
 
 
 def verdict(puzzle, out):

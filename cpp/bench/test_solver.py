@@ -127,6 +127,22 @@ def test_probe_order(tmp_path):
     assert passes(binary)
 
 
+def test_measure_runs_again_what_perf_did_not_count(tmp_path):
+    """The first run comes back as a short one does while others use the counters."""
+    perf = tmp_path / "perf"
+    perf.write_text(f"""#!/bin/sh
+if [ -e {tmp_path}/ran ]; then n=3000000000 c=2000000000; else n=0 c='<not counted>'; fi
+touch {tmp_path}/ran
+echo 'Found 1 solution(s)'
+printf '%s,,%s,1,100.00,,\\n' "$n" instructions:u "$c" cycles:u "$c" cycles:k "$c" cache-misses:u >&2
+""")
+    perf.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+    run = subprocess.run([sys.executable, "cpp/bench/measure.py", "count", "trivial/1", "cpp/solver"],
+                         cwd=ROOT, env=env, capture_output=True, text=True, check=False)
+    assert "ins     3.00" in run.stdout and "cyc     2.00" in run.stdout, run.stdout + run.stderr
+
+
 def test_start_order():
     """The functions a run comes to, by first use, and none that it does not, then the variables, those it changes first."""
     run = subprocess.run([sys.executable, "cpp/bench/start_order.py", "cpp/solver", "nonograms/trivial/1", "nonograms/easy_large/36917"],
