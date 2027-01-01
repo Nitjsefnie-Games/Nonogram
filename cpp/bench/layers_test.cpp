@@ -1,5 +1,5 @@
 // LayerCount against trying every filling: random boards of up to 4 by 5, cells
-// known here and there, from all four ends, in one go and in many.
+// known here and there, by rows and by columns, in one go and in many.
 #include "../layers.hpp"
 
 #include <cstdio>
@@ -30,7 +30,7 @@ std::uint64_t column(std::uint64_t board, int c, int height, int width) {
 int main() {
     std::mt19937_64 random(1);
     int living = 0;
-    for (int round = 0; round < 400; ++round) {
+    for (int round = 0; round < 800; ++round) {
         const int height = 1 + static_cast<int>(random() % 4), width = 1 + static_cast<int>(random() % 5), n = height * width;
         const std::uint64_t all = (1ULL << n) - 1, board = random() & (round % 2 == 0 ? random() : all) & all, known = random() & random() & random() & all;
         std::vector<std::vector<unsigned char>> clues;
@@ -50,13 +50,13 @@ int main() {
             const bool row = static_cast<int>(i) < height;
             const int at = static_cast<int>(i) - (row ? 0 : height);
             const auto cells = [&](std::uint64_t of) { return row ? of >> (at * width) & ((1ULL << width) - 1) : column(of, at, height, width); };
-            lines[row ? 0 : 1].push_back(LayerCount::Line{clues[i].data(), static_cast<int>(clues[i].size()), cells(all & ~known), cells(board & known)});
+            lines[row ? 0 : 1].push_back(LayerCount::Line{clues[i], cells(all & ~known), cells(board & known)});
         }
-        for (int dir = 0; dir < 4; ++dir) {
-            LayerCount layers(lines[dir >> 1], lines[1 - (dir >> 1)], (dir & 1) != 0);
+        for (int dir = 0; dir < 2; ++dir) {
+            LayerCount layers(lines[dir], lines[1 - dir]);
             const bool whole = random() % 2 == 0;
             for (std::uint64_t most = whole ? ~0ULL : 0; !layers.run(most); ++most) {}
-            std::uint64_t got = 0;
+            unsigned __int128 got = 0;
             if (!layers.count(got) || got != want || layers.bound() < static_cast<double>(layers.keys())) {
                 std::printf("round %d, %d by %d, direction %d: %llu instead of %llu, bound %g\n", round, height, width, dir, static_cast<unsigned long long>(got), static_cast<unsigned long long>(want), layers.bound());
                 return 1;
