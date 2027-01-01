@@ -437,14 +437,47 @@ public:
     }
 
     std::vector<LayerCount::Line> lines(int s) const override {
-        std::vector<LayerCount::Line> lines;
-        if (LW > 1 || n_[1 - s] > LayerCount::kMaxCells) return lines;
-        const std::vector<char>& in = s == 0 ? st_.region_row : st_.region_col;
-        for (int i = 0; i < n_[s]; ++i) {
+        const auto& in = s == 0 ? st_.region_row : st_.region_col;
+        const auto taken = [&](const std::vector<char>& region, int s_, int i) { return (region.empty() || region[static_cast<std::size_t>(i)]) && root_cells_[s_][i].unknown.any(); };
+        int from[2], to[2];  // of each side, the lines between which the region lies
+        for (int a = 0; a < 2; ++a) {
+            const std::vector<char>& region = a == 0 ? st_.region_row : st_.region_col;
+            from[a] = 0; to[a] = n_[a];
+            while (from[a] < to[a] && !taken(region, a, from[a])) ++from[a];
+            while (from[a] < to[a] && !taken(region, a, to[a] - 1)) --to[a];
+        }
+        const int first = from[1 - s], end = to[1 - s], cells = end - first;
+        if (cells <= 0 || cells > LayerCount::kMaxCells) return {};
+        std::vector<LayerCount::Line> lines(static_cast<std::size_t>(to[s] - from[s]));
+        for (int i = from[s]; i < to[s]; ++i) {
+            if (!taken(in, s, i)) continue;
             const BlockSpec& clue = (*specs_[s])[static_cast<std::size_t>(i)]->blocks;
             if (!clue.takes(n_[1 - s])) return {};
             const LineCells<LW>& c = root_cells_[s][i];
-            lines.push_back(LayerCount::Line{clue.len, clue.blocks, in.empty() || in[static_cast<std::size_t>(i)] ? c.unknown.w[0] : 0, c.full.w[0]});
+            LayerCount::Line& line = lines[static_cast<std::size_t>(i - from[s])];
+            for (int p = first; p < end; ++p) {
+                line.open |= std::uint64_t{c.unknown.has(p)} << (p - first);
+                line.full |= std::uint64_t{c.full.has(p)} << (p - first);
+            }
+            // The blocks before those cells and behind them are left out, and of one
+            // that reaches in, its cells outside.
+            line.len.assign(clue.len, clue.len + clue.blocks);
+            int block[2] = {0, clue.blocks};  // those that stay
+            for (const int step : {1, -1}) {
+                int& b = block[step < 0];
+                int run = 0;
+                for (int p = step > 0 ? 0 : n_[1 - s] - 1; p != (step > 0 ? first : end - 1); p += step) {
+                    if (c.full.has(p)) ++run;
+                    else if (run > 0) { b += step; run = 0; }
+                }
+                if (run == 0) continue;
+                const int edge = step > 0 ? first : end - 1, k = step > 0 ? b : b - 1;
+                if (k < 0 || k >= clue.blocks || c.unknown.has(edge)) return {};
+                if (c.full.has(edge)) line.len[static_cast<std::size_t>(k)] = static_cast<unsigned char>(line.len[static_cast<std::size_t>(k)] - run);
+                else b += step;
+            }
+            if (block[0] > block[1]) return {};
+            line.len.assign(line.len.begin() + block[0], line.len.begin() + block[1]);
         }
         return lines;
     }

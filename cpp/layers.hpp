@@ -24,46 +24,50 @@ public:
     static constexpr double kMostKeys = 2e7;
 
     // A line of the board: its clue, its unknown cells and its FULL ones.
-    struct Line { const unsigned char* len = nullptr; int blocks = 0; std::uint64_t open = 0, full = 0; };
+    struct Line { std::vector<unsigned char> len; std::uint64_t open = 0, full = 0; };
 
-    // Takes the lines `along` in turn, from the last one if `back`, `cross` being
-    // those they cross. Lines without an unknown cell are as good as filled.
-    LayerCount(const std::vector<Line>& along, const std::vector<Line>& cross, bool back) {
-        std::vector<int> lines;  // those with unknown cells, as they are taken
+    // Takes the lines `along` in turn, `cross` being those they cross. Lines without
+    // an unknown cell are as good as filled.
+    LayerCount(const std::vector<Line>& along, const std::vector<Line>& cross) {
         const int n = static_cast<int>(along.size());
-        for (int k = 0; k < n; ++k) {
-            const int i = back ? n - 1 - k : k;
-            if (along[static_cast<std::size_t>(i)].open != 0) lines.push_back(i);
+        for (int i = 0; i < n; ++i)
+            if (along[static_cast<std::size_t>(i)].open != 0) lines_.push_back(i);
+        for (std::size_t c = 0; c < cross.size(); ++c) {
+            if (cross[c].open == 0) continue;
+            for (const int i : lines_) fits_ = fits_ && (along[static_cast<std::size_t>(i)].open >> c & 1) == (cross[c].open >> i & 1);
+            for (Side& s : sides_) s.crossings.push_back(crossing(cross[c], static_cast<int>(c), n, along, &s == &sides_[1]));
         }
-        std::vector<Crossing> crossings;
-        for (std::size_t c = 0; c < cross.size(); ++c)
-            if (cross[c].open != 0) crossings.push_back(crossing(cross[c], static_cast<int>(c), n, along, back));
-        for (const Crossing& c : crossings)
-            for (const int i : lines) fits_ = fits_ && (along[static_cast<std::size_t>(i)].open >> c.cell & 1) == (cross[static_cast<std::size_t>(c.cell)].open >> i & 1);
-        bound_ = fits_ ? most_keys(along, lines, crossings) : HUGE_VAL;
+        bound_ = fits_ ? most_keys(along, lines_, sides_[0].crossings) : HUGE_VAL;
         if (bound_ > kMostKeys) return;
-        layers_.reserve(lines.size());
-        for (std::size_t t = 0; t < lines.size(); ++t) layers_.push_back(layer(along[static_cast<std::size_t>(lines[t])], static_cast<int>(cross.size()), crossings, t));
+        for (Side& s : sides_) {
+            s.layers.reserve(lines_.size());
+            for (std::size_t t = 0; t < lines_.size(); ++t) {
+                const int i = lines_[&s == &sides_[1] ? lines_.size() - 1 - t : t];
+                s.layers.push_back(layer(along[static_cast<std::size_t>(i)], static_cast<int>(cross.size()), s.crossings, t));
+            }
+            s.from.reset(kMinSlots);
+            s.from.slots[0].ways = 1;  // the one key 0
+            s.from.used = 1;
+        }
+        to_.reset(kMinSlots);
     }
 
     // No fewer keys than it can meet: those whose crossing lines have as many of
-    // their unknown cells FULL as the clues of the lines taken ask for. The same
-    // from either end. Past kMostKeys there is nothing to run.
+    // their unknown cells FULL as the clues of the lines taken ask for. Past
+    // kMostKeys there is nothing to run.
     double bound() const { return fits_ ? bound_ : HUGE_VAL; }
     std::uint64_t fillings() const { return fillings_; }
     std::uint64_t keys() const { return keys_; }  // met so far
 
-    // Goes on until `most` fillings are made in all. True when it is through.
+    // Goes on until `most` fillings are made in all. True when the ends have met.
+    // The end with fewer keys takes the next line.
     bool run(std::uint64_t most) {
-        if (at_ == 0 && next_ == 0) {
-            from_.reset(kMinSlots);
-            from_.slots[0].ways = 1;  // the one key 0
-            to_.reset(kMinSlots);
-        }
-        for (; at_ < layers_.size(); ++at_, next_ = 0) {
-            const Layer& layer = layers_[at_];
-            for (const std::size_t n = from_.slots.size(); next_ < n; ++next_) {
-                const Slot s = from_.slots[next_];
+        while (sides_[0].at + sides_[1].at < lines_.size()) {
+            if (next_ == 0) on_ = sides_[1].from.used < sides_[0].from.used;
+            Side& side = sides_[on_];
+            const Layer& layer = side.layers[side.at];
+            for (const std::size_t n = side.from.slots.size(); next_ < n; ++next_) {
+                const Slot s = side.from.slots[next_];
                 if (s.ways == 0) continue;
                 if (fillings_ > most) return false;
                 ++keys_;
@@ -73,16 +77,38 @@ public:
                 if (s.ways != 0) put(s);
                 s.ways = 0;
             }
-            std::swap(from_, to_);
+            std::swap(side.from, to_);
             to_.reset(kMinSlots);
+            ++side.at;
+            next_ = 0;
         }
         return true;
     }
-    // Once run() is through. False when the count does not fit.
-    bool count(std::uint64_t& ways) const {
+    // Once run() is through: each key of one end with those of the other that go on
+    // where it stops. False when a count does not fit.
+    bool count(unsigned __int128& ways) const {
         ways = 0;
-        for (const Slot& s : from_.slots) ways += s.ways;  // one key, or none
-        return !overflown_;
+        if (overflown_) return false;
+        std::vector<Joint> joints[2];
+        if (!join(joints)) return false;
+        const int fewer = sides_[1].from.used < sides_[0].from.used;
+        const std::vector<Half> few = halves(sides_[fewer], joints[fewer]), many = halves(sides_[1 - fewer], joints[1 - fewer]);
+        int shift = 63;
+        while (shift > 1 && few.size() >> (64 - shift) != 0) --shift;
+        std::vector<std::uint32_t> begin((1ULL << (64 - shift)) + 1);
+        for (const Half& h : few) ++begin[(mix(h.key) >> shift) + 1];
+        for (std::size_t b = 1; b < begin.size(); ++b) begin[b] += begin[b - 1];
+        std::vector<Half> sorted(few.size());
+        std::vector<std::uint32_t> at(begin.begin(), begin.end() - 1);
+        for (const Half& h : few) sorted[at[mix(h.key) >> shift]++] = h;
+        for (const Half& h : many) {
+            const std::size_t b = mix(h.key) >> shift;
+            unsigned __int128 others = 0;
+            for (std::uint32_t k = begin[b]; k < begin[b + 1]; ++k)
+                if (sorted[k].key == h.key && (sorted[k].bars & h.bars) == 0) others += sorted[k].ways;
+            if (others > ~static_cast<unsigned __int128>(0) / h.ways || __builtin_add_overflow(ways, others * h.ways, &ways)) return false;
+        }
+        return true;
     }
 
 private:
@@ -93,8 +119,8 @@ private:
         std::uint64_t gaps = 1, ends = 0, inside = 0;  // ends: a block's last cell
         int states = 1;
         Clue(const Line& l, bool back) {
-            for (int j = 0; j < l.blocks; ++j) {
-                const int n = l.len[back ? l.blocks - 1 - j : j];
+            for (std::size_t j = 0; j < l.len.size(); ++j) {
+                const int n = l.len[back ? l.len.size() - 1 - j : j];
                 inside |= ((1ULL << (n - 1)) - 1) << states;
                 states += n;
                 ends |= 1ULL << (states - 1);
@@ -175,7 +201,7 @@ private:
             if (filled < keys.size()) all += keys[filled];
             if (all > kMostKeys) return HUGE_VAL;
             const Line& l = along[static_cast<std::size_t>(lines[t])];
-            for (int j = 0; j < l.blocks; ++j) filled += l.len[j];
+            for (const unsigned char b : l.len) filled += b;
             filled -= static_cast<std::size_t>(__builtin_popcountll(l.full));
         }
         return all;
@@ -217,6 +243,10 @@ private:
         return y;
     }
 
+    static std::uint64_t mix(std::uint64_t key) {
+        key *= 0x9E3779B97F4A7C15ULL;
+        return (key ^ key >> 32) * 0xD6E8FEB86659FD93ULL;
+    }
     struct Slot { std::uint64_t key = 0, ways = 0; };  // ways: 0 in an empty one
     struct Table {
         std::vector<Slot> slots;
@@ -227,10 +257,7 @@ private:
             shift = 64 - __builtin_ctzll(n);
             used = 0;
         }
-        std::size_t place(std::uint64_t key) const {
-            key *= 0x9E3779B97F4A7C15ULL;
-            return static_cast<std::size_t>(((key ^ key >> 32) * 0xD6E8FEB86659FD93ULL) >> shift);
-        }
+        std::size_t place(std::uint64_t key) const { return static_cast<std::size_t>(mix(key) >> shift); }
         Slot& find(std::uint64_t key) {
             std::size_t i = place(key);
             while (slots[i].ways != 0 && slots[i].key != key) i = (i + 1) & (slots.size() - 1);
@@ -276,8 +303,8 @@ private:
         const std::uint64_t key = static_cast<std::uint64_t>(_mm256_extract_epi64(sum, 0));
         const std::uint64_t full = static_cast<std::uint64_t>(_mm256_extract_epi64(sum, 3));
         const std::uint64_t must = ((1ULL << y.cells) - 1) & ~static_cast<std::uint64_t>(_mm256_extract_epi64(sum, 2));  // be FULL
-        const int blocks = y.line.blocks;
-        const unsigned char* const len = y.line.len;
+        const int blocks = static_cast<int>(y.line.len.size());
+        const unsigned char* const len = y.line.len.data();
         if (blocks == 0) {
             if (must == 0) add(key, s.ways);
             return;
@@ -332,12 +359,94 @@ private:
         }
     }
 
-    std::vector<Layer> layers_;
+    // What the lines taken from one end leave, and the way on from there.
+    struct Side { std::vector<Crossing> crossings; std::vector<Layer> layers; Table from; std::size_t at = 0; };  // from: the keys before line `at`
+
+    // Where the ends have met a crossing line's state is a place in its clue, and
+    // those of both ends there go together but for one case: between two blocks the
+    // cell before may end a block and the cell behind begin the next one, not both.
+    // place: -1 for none; bars: what the other end may not have.
+    struct Joint { int place = -1; bool bars = false; };  // of a state; 64 to a crossing line
+    struct Half { std::uint64_t key = 0, bars = 0, ways = 0; };  // a key with places in place of states
+
+    bool join(std::vector<Joint>* joints) const {
+        const std::size_t n = lines_.size(), met = sides_[0].at, count = sides_[0].crossings.size();
+        for (int e = 0; e < 2; ++e) joints[e].assign(64 * count, Joint{});
+        for (std::size_t c = 0; c < count; ++c) {
+            const std::vector<std::vector<Step>>&there = sides_[0].crossings[c].steps, &back = sides_[1].crossings[c].steps;
+            std::vector<std::uint64_t> with{1}, before;  // the states of the other end that go with each
+            for (std::size_t t = n; t-- > met; with.swap(before)) {
+                before.assign(there[t].size(), 0);
+                for (std::size_t s = 0; s < there[t].size(); ++s) {
+                    for (const int Step::*cell : {&Step::empty, &Step::full}) {
+                        if (there[t][s].*cell < 0) continue;
+                        for (std::uint64_t m = with[static_cast<std::size_t>(there[t][s].*cell)]; m != 0; m &= m - 1) {
+                            const int b = back[n - 1 - t][static_cast<std::size_t>(__builtin_ctzll(m))].*cell;
+                            if (b >= 0) before[s] |= 1ULL << b;
+                        }
+                    }
+                }
+            }
+            std::vector<std::uint64_t> places;
+            Joint *const a = &joints[0][64 * c], *const b = &joints[1][64 * c];
+            for (std::size_t s = 0; s < with.size(); ++s) {
+                if (with[s] == 0) continue;
+                std::size_t p = 0;
+                while (p < places.size() && (places[p] & with[s]) == 0) ++p;
+                if (p == places.size()) places.push_back(0);
+                places[p] |= with[s];
+                a[s].place = static_cast<int>(p);
+            }
+            for (std::size_t s = 0; s < with.size(); ++s) {
+                if (with[s] == 0) continue;
+                const std::uint64_t all = places[static_cast<std::size_t>(a[s].place)];
+                a[s].bars = with[s] != all;
+                for (std::uint64_t m = all; m != 0; m &= m - 1) {
+                    Joint& o = b[__builtin_ctzll(m)];
+                    o.place = a[s].place;
+                    o.bars |= (with[s] & m & -m) == 0;
+                }
+            }
+            for (std::size_t s = 0; s < with.size(); ++s)
+                for (int o = 0; o < 64; ++o)
+                    if ((with[s] >> o & 1) != (a[s].place >= 0 && a[s].place == b[o].place && !(a[s].bars && b[o].bars))) return false;
+        }
+        return true;
+    }
+    std::vector<Half> halves(const Side& side, const std::vector<Joint>& joints) const {
+        std::vector<Half> halves;
+        halves.reserve(side.from.used);
+        const std::size_t count = side.crossings.size();
+        std::vector<int> bits(count), places(count);
+        for (std::size_t c = 0; c < count; ++c) {
+            bits[c] = width(side.crossings[c], side.at);
+            places[c] = width(sides_[0].crossings[c], sides_[0].at);
+        }
+        for (const Slot& s : side.from.slots) {
+            if (s.ways == 0) continue;
+            Half h{0, 0, s.ways};
+            std::uint64_t key = s.key;
+            bool living = true;
+            for (std::size_t c = 0; c < count; ++c) {
+                const Joint& j = joints[64 * c + (key & ((1ULL << bits[c]) - 1))];
+                key >>= bits[c];
+                living &= j.place >= 0;
+                h.key = h.key << places[c] | static_cast<std::uint64_t>(j.place & 63);
+                h.bars |= std::uint64_t{j.bars} << c;
+            }
+            if (living) halves.push_back(h);
+        }
+        return halves;
+    }
+
+    std::vector<int> lines_;  // those with unknown cells
+    Side sides_[2];  // from the first line, and from the last
     double bound_ = 0;
     bool fits_ = true, overflown_ = false;
-    std::size_t at_ = 0, next_ = 0;  // the layer and the slot of from_ it has come to
+    int on_ = 0;  // the end that takes a line, and the slot it has come to
+    std::size_t next_ = 0;
     std::uint64_t fillings_ = 0, keys_ = 0;
-    Table from_, to_, spare_;  // the keys before the layer and those behind it
+    Table to_, spare_;  // the keys behind that line
     Slot waiting_[kWaiting];
     unsigned turn_ = 0;
 };
