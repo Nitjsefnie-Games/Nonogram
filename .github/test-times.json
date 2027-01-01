@@ -5,17 +5,20 @@
       "cpp/bench/test_docs.py": [
         0.36,
         3.54,
-        3.42
+        3.42,
+        5.75
       ],
       "cpp/bench/test_harvest.py": [
         16.62,
         21.47,
         12.45,
-        12.05
+        12.05,
+        19.29
       ],
       "cpp/bench/test_python_solver.py": [
         5.7,
-        9.39
+        9.39,
+        12.03
       ],
       "cpp/bench/test_solver.py": [
         11.69,
