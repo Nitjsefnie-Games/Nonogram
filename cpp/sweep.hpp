@@ -196,7 +196,8 @@ public:
     virtual void load(const Picture& pic) = 0;
     // The parts of that region, the largest first, or none when it is one.
     virtual std::vector<RegionPart> parts(const Picture& pic) const = 0;
-    // Its rows or columns for LayerCount; none when they are too long for it.
+    // Its rows or columns for LayerCount, as far as the region reaches; none when that
+    // is too long for it.
     virtual std::vector<LayerCount::Line> lines(int s) const = 0;
     // The table gets that region's count, found otherwise than by run().
     virtual void counted(u128 count, std::uint64_t nodes) = 0;
@@ -437,20 +438,21 @@ public:
     }
 
     std::vector<LayerCount::Line> lines(int s) const override {
-        const auto& in = s == 0 ? st_.region_row : st_.region_col;
-        const auto taken = [&](const std::vector<char>& region, int s_, int i) { return (region.empty() || region[static_cast<std::size_t>(i)]) && root_cells_[s_][i].unknown.any(); };
+        const auto taken = [&](int side, int i) {
+            const std::vector<char>& in = side == 0 ? st_.region_row : st_.region_col;
+            return (in.empty() || in[static_cast<std::size_t>(i)]) && root_cells_[side][i].unknown.any();
+        };
         int from[2], to[2];  // of each side, the lines between which the region lies
         for (int a = 0; a < 2; ++a) {
-            const std::vector<char>& region = a == 0 ? st_.region_row : st_.region_col;
             from[a] = 0; to[a] = n_[a];
-            while (from[a] < to[a] && !taken(region, a, from[a])) ++from[a];
-            while (from[a] < to[a] && !taken(region, a, to[a] - 1)) --to[a];
+            while (from[a] < to[a] && !taken(a, from[a])) ++from[a];
+            while (from[a] < to[a] && !taken(a, to[a] - 1)) --to[a];
         }
         const int first = from[1 - s], end = to[1 - s], cells = end - first;
         if (cells <= 0 || cells > LayerCount::kMaxCells) return {};
         std::vector<LayerCount::Line> lines(static_cast<std::size_t>(to[s] - from[s]));
         for (int i = from[s]; i < to[s]; ++i) {
-            if (!taken(in, s, i)) continue;
+            if (!taken(s, i)) continue;
             const BlockSpec& clue = (*specs_[s])[static_cast<std::size_t>(i)]->blocks;
             if (!clue.takes(n_[1 - s])) return {};
             const LineCells<LW>& c = root_cells_[s][i];
@@ -473,8 +475,10 @@ public:
                 if (run == 0) continue;
                 const int edge = step > 0 ? first : end - 1, k = step > 0 ? b : b - 1;
                 if (k < 0 || k >= clue.blocks || c.unknown.has(edge)) return {};
-                if (c.full.has(edge)) line.len[static_cast<std::size_t>(k)] = static_cast<unsigned char>(line.len[static_cast<std::size_t>(k)] - run);
-                else b += step;
+                unsigned char& len = line.len[static_cast<std::size_t>(k)];
+                if (!c.full.has(edge)) { b += step; continue; }
+                if (len <= run) return {};
+                len = static_cast<unsigned char>(len - run);
             }
             if (block[0] > block[1]) return {};
             line.len.assign(line.len.begin() + block[0], line.len.begin() + block[1]);
