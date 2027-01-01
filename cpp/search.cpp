@@ -312,11 +312,13 @@ constexpr int kSmallNoProbe = 47;
 // learned from finished ones (no gain); taking the border line with the fewest
 // unknowns next, up to 9x the nodes of the best direction; keying only the nodes
 // where a sweep enters a new line, 1.1x (easy_large/12534) to 2.3x (medium/38332)
-// the nodes. Not built: sweeping from both ends to a line where the states of the
-// two sides are joined. By estimates from 2048 samples, before the cost of the
-// join, it would save nothing on extreme/2712, medium/18297 and hard/23210, 7% of
-// hard/3867's nodes, a fifth to a quarter of extreme/30254's and insane/7785's and
-// half of medium/38332's.
+// the nodes; sweeping a root of so few cells whole instead of branching on it once
+// (instructions over 4 to 8 seeds: medium/38332 +17%, easy_medium/38583 -40%, seven
+// others within 10%). Not built: sweeping from both ends to a line where the states
+// of the two sides are joined. By estimates from 2048 samples, before the cost of
+// the join, it would save nothing on extreme/2712, medium/18297 and hard/23210, 7%
+// of hard/3867's nodes, a fifth to a quarter of extreme/30254's and insane/7785's
+// and half of medium/38332's.
 constexpr int kSweepBelow = 250;
 constexpr int kSweepRace = 2000;
 // Where states are met again (see kTuneRare), the direction that won last first
@@ -376,6 +378,9 @@ constexpr double kSpread[] = {2.0, 1.4, 0.9};
 // then runs for most of a sweep (medium/18297 -8% over 28 seeds, two others level;
 // the mean of the two +3%, and 128 samples +50%, as those are weighed otherwise
 // than the other directions' 32).
+// Not shipped, medium/18297 over 12 seeds: 32 or 128 samples to tune by, tuning from
+// 25000 or 100000 nodes on, swaps for any gain (+2 to +19%); two passes at a time,
+// swaps for a tenth alone (level); each direction tuned once (+28%).
 // Not shipped: tuning whatever the hits (hard/3867 2.4 times the nodes,
 // medium/38332 1.8 times); the line with the fewest open cells or fillings among
 // the next two to six (medium/18297 down to -21%, but hard/23210 2.4 to 6.6 times);
