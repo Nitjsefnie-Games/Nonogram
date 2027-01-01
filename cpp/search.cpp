@@ -409,23 +409,45 @@ constexpr double kTuneRare = 24, kTuneFrom = 50000;
 constexpr std::uint64_t kTuneAfter = 1000;  // lookups
 constexpr std::uint64_t kTuneShare = 4;     // tuning takes one node in so many
 constexpr std::size_t kTuneSampled = 64;
-// Past kSweepBelow a sweep is a trial. Whether it beats probing varies by orders of
-// magnitude between regions of one size, so a region of up to kTrialBelow cells is
-// given back to probing when the estimate or the trial comes to kTrialCap times the
-// search's work so far (probes and branch nodes, less the trials given up). None
-// starts before kTrialStart of that work, nor while the trials given up outweigh
-// it, so they cost a bounded factor at worst. At a cap of 2 easy_medium/8098 takes
-// twice the instructions; at 6 (2 to 8 sampling seeds) insane/7785 -15%,
-// extreme/30254 -14%, medium/18297 +4%, extreme/2712 +12%, hard/23210 +18%,
-// hard/3867 +23%. Not shipped: a cap that grows with the search's work past a million
-// (three far puzzles level, 2 to 4 seeds); racing two directions to the end,
-// hard/3867 slower and medium/18297 1.5x the nodes; no size limit, easy_large/27174
-// -33% instructions but medium/18297 2.5x, easy_large/32291 7x and hard/30532 60x;
-// sweeping the root, which in its best direction would save hard/3867 a third and
-// insane/7785 a fifth, but from 2048 samples hard/3867's second best, four times as
-// long, is thought the best.
+// Past kSweepBelow a sweep is a trial, made once probes settle nothing more
+// (easy_large/7382 -15% instructions, 8 sampling seeds; others level). Whether it
+// beats probing varies by orders of magnitude between regions of one size, so a
+// region of up to kTrialBelow cells is given back to probing when the estimate or
+// the trial comes to kTrialCap times the search's work so far (probes and branch
+// nodes, less the trials given up). None starts before kTrialStart of that work,
+// nor while the trials given up outweigh it, so they cost a bounded factor at
+// worst. At a cap of 2 easy_medium/8098 takes twice the instructions; at 6 (2 to 8
+// sampling seeds) insane/7785 -15%, extreme/30254 -14%, medium/18297 +4%,
+// extreme/2712 +12%, hard/23210 +18%, hard/3867 +23%. Not shipped: a cap that grows
+// with the search's work past a million (three far puzzles level, 2 to 4 seeds);
+// racing two directions to the end, hard/3867 slower and medium/18297 1.5x the
+// nodes; no size limit, easy_large/27174 -33% instructions but medium/18297 2.5x,
+// easy_large/32291 7x and hard/30532 60x; sweeping the root, which in its best
+// direction would save hard/3867 a third and insane/7785 a fifth, but from 2048
+// samples hard/3867's second best, four times as long, is thought the best.
+// Without the two rules below other limits were no better: 750 to 790 medium/18297
+// -40% but extreme/2712 +47 to +77%, 900 medium/18297 8 times, easy_large/7382
+// +32%; past 800 cells under a cap of their own, medium/18297 3 to 8 times.
 constexpr int kTrialBelow = 800;
 constexpr double kTrialCap = 3.0;
+// An estimate stops at what the trial has left, so one that gets there counts
+// kTrialHopeless times as much; and before a trial is given up finer ones are made
+// where they cost under 1 / kFinerWorth of that. With the trials after the probes,
+// instructions: extreme/30254 -22% (8 seeds), extreme/2712 (16) and insane/7785 (4)
+// level. Without the finer ones extreme/2712 +20% (6), as a sweep of 10M nodes was
+// thought to take over 30M; without kTrialHopeless extreme/30254 -3%. Not shipped: a
+// cap of 5 instead (extreme/2712 +19%); trials before the probes until regions come
+// out dead (extreme/2712 +20%, 8); finer estimates as well once the direction that
+// won last outran its own (insane/7785 +10%, extreme/2712 +43%).
+constexpr double kTrialHopeless = 4.0;
+// Nor is one made where a branch is better: where regions without a solution took
+// most of the nodes of the trials that ended, and the two halves are thought to take
+// fewer than the whole, each kTrialHalves cells that a branch settles halving a
+// sweep. A branch cuts dead states short, but the living ones are counted in both
+// halves. Instructions over 8 seeds: medium/18297 -42%, easy_large/40244 -6%.
+// In living regions too extreme/2712 +60% (4); 30 and 40 cells instead of 20 cost
+// medium/18297 2%.
+constexpr double kTrialHalves = 20.0;
 constexpr std::uint64_t kTrialStart = 10000;
 std::uint64_t g_stat_race_roots = 0, g_stat_race_ran = 0;
 
@@ -1493,6 +1515,7 @@ struct SolveState {
     std::uint64_t probe_work = 0;    // probes of the passes run
     std::uint64_t trial_spent = 0;   // branch nodes of the trials given up
     std::uint64_t trials = 0, trials_won = 0;
+    std::uint64_t trial_nodes[2] = {};  // branch nodes of the trials that ended, by whether the region had a solution
     std::uint64_t useful_work() const { return probe_work + branch_nodes - trial_spent; }
     bool skip_probing = false;
     // Dead-work watchdog for the latched (no-probing) mode. A low yield of
@@ -2664,6 +2687,7 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
             }
             state.sweep_pref = dir;
             state.trials_won += trial;
+            if (trial) state.trial_nodes[state.result != 0] += state.branch_nodes - first_node;
             return true;
         }
         result = state.race_abort;
@@ -2757,7 +2781,8 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
         for (int d = 0; d < 4; ++d) if (d != dir) next = std::min(next, due(d, age[d]));
         const double least = due(dir, age[dir]);
         const double left = trial ? static_cast<double>(stop_at - std::min(stop_at, state.branch_nodes)) : HUGE_VAL;
-        if (least > left) {
+        const bool unsure = least > left && sweeper && finer + 1 < std::size(odds) && kFinerWorth * kFiner * spent < left;
+        if (least > left && !unsure) {
             given_up = true;
             break;
         }
@@ -2765,7 +2790,7 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
         const bool refines = sweeper && finer + 1 < std::size(odds) && !proven;
         const double pays = kFinerPays * kFiner * spent;
         const bool worth = least > kFinerWorth * kFiner * spent;
-        if (refines && ran >= pays && (worth || age[0] >= outrun(0) || age[1] >= outrun(1) || age[2] >= outrun(2) || age[3] >= outrun(3))) {
+        if (unsure || (refines && ran >= pays && (worth || age[0] >= outrun(0) || age[1] >= outrun(1) || age[2] >= outrun(2) || age[3] >= outrun(3)))) {
             const std::uint64_t before = state.branch_nodes;
             const std::size_t sampled = SweeperBase::kSampled * (finer == 0 ? kFiner : kFiner * kFiner);
             double best = left / kSweepHopeless;
@@ -2778,6 +2803,7 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
             for (const int d : near) {
                 age[d] = 0;
                 if (!state.crew) cost[d] = sweeper->estimate(d, kSweepHopeless * best, sampled);
+                if (cost[d] > left) cost[d] *= kTrialHopeless;
                 best = std::min(best, cost[d]);
                 if (d == won) cost[d] /= kSweepLoyal;
             }
@@ -3067,6 +3093,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
     int best_col = -1;
     std::int8_t best_first_val = FULL;
     bool sweeping = false;
+    bool on_trial = false;
     const bool splits_lines = state.count_mode && use_state_cache && g_fast_mode;
     if (state.count_mode) {
         // Splits the region's unknown cells into regions joined by an unknown
@@ -3225,7 +3252,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
         // most boards are solved by probes, which restart the node with each
         // pass.
         std::vector<RegionPart> parts = std::exchange(state.parts, {});
-        const bool on_trial = !state.skip_probing && state.sweep_dir < 0 && state.branch_depth > 0 && n_unknown > g_sweep_below && n_unknown <= g_trial_below
+        on_trial = !state.skip_probing && state.sweep_dir < 0 && state.branch_depth > 0 && n_unknown > g_sweep_below && n_unknown <= g_trial_below
             && state.useful_work() >= std::max(kTrialStart, state.trial_spent);
         if (on_trial && roots == 1 && splits_lines && parts.empty()) {
             if (!state.sweeper) make_sweeper(state, kw, mapped_rows, mapped_cols);
@@ -3363,12 +3390,6 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
                 if (state.state_cache.insert_any(state_key, total, state.branch_nodes - nodes_at_entry)) ++state.state_evictions;
             }
             return true;
-        }
-        if (on_trial) {
-            bool given_up = false;
-            const bool go_on = race_sweeps(mapped_rows, mapped_cols, pic, state, on_solution, trail, true, given_up);
-            if (!given_up) return go_on;
-            state.result = 0;
         }
         if (state.skip_probing || state.on_trial || (n_unknown <= g_sweep_below && state.branch_depth > 0)) {
             bool given_up = false;
@@ -3715,6 +3736,16 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
         if (splits_lines && engine && n_unknown > g_sweep_below) {
             state.parts = state.sweeper->parts(pic);
             if (!state.parts.empty()) return solve_backtrack(mapped_rows, mapped_cols, pic, state, on_solution, trail);
+        }
+        if (on_trial) {
+            const double known = H * W - pic.unknown_count;
+            const bool dead = state.trial_nodes[0] > state.trial_nodes[1];
+            if (!dead || std::exp2((known - best_pixels) / kTrialHalves) + std::exp2((known - best_other) / kTrialHalves) >= 1) {
+                bool given_up = false;
+                const bool go_on = race_sweeps(mapped_rows, mapped_cols, pic, state, on_solution, trail, true, given_up);
+                if (!given_up) return go_on;
+                state.result = 0;
+            }
         }
         if (g_debug_impl) {
             static thread_local std::vector<std::pair<int, std::int8_t>> forced;
