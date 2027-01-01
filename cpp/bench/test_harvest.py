@@ -87,6 +87,24 @@ def test_a_slow_puzzle_is_left_at_the_timeout(tmp_path):
     assert (tmp_path / "nonograms/partially_solved/101").is_file()
 
 
+@pytest.mark.parametrize("external", [False, True])
+def test_a_rebench_goes_on_after_a_slow_puzzle(monkeypatch, tmp_path, capsys, external):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "new").mkdir()
+    slow = tmp_path / "new" / "1"
+    slow.write_text("1\n" * 12 + "---\n" + "1\n" * 12)
+    (tmp_path / "new" / "2").write_text("1\n---\n1\n")
+    solver = tmp_path / "solver"
+    solver.write_text("#!/bin/sh\ncase $1 in */1) exec sleep 60;; esac\n"
+                      "echo 'Time: 0.1s'; echo 'Found 1 solution(s)'; echo 'Strategy: basic'\n")
+    solver.chmod(0o755)
+    before = slow.read_text()
+    categorize.rebench_folder("new", set(), solver_cmd=str(solver) if external else None, timeout_s=0.5)
+    assert "new/1: timeout (>0.5s)" in capsys.readouterr().out
+    assert slow.read_text() == before
+    assert (tmp_path / "nonograms/trivial/2").is_file()
+
+
 def test_the_first_puzzle_is_not_timed_with_the_compiler(tmp_path):
     """numba compiles the line kernels at the first puzzle after an install, which takes several seconds."""
     (tmp_path / "new").mkdir()

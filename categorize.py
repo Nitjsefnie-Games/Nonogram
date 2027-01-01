@@ -331,7 +331,7 @@ def solve_puzzle_text_external(clue_text, puzzle_id, solver_cmd, timeout_s=None)
     return n_solutions, strategy, elapsed, rows, cols
 
 
-def rebench_file(path, solver_cmd=None, repeat=1):
+def rebench_file(path, solver_cmd=None, repeat=1, timeout_s=None):
     try:
         rows, cols = load_clues(path)
     except Exception as exc:
@@ -343,14 +343,14 @@ def rebench_file(path, solver_cmd=None, repeat=1):
 
     if solver_cmd is None:
         start = time.perf_counter()
-        n_solutions, strategy = solve_with_strategy(rows, cols)
+        n_solutions, strategy = solve_with_strategy(rows, cols, timeout=timeout_s)
         elapsed = time.perf_counter() - start
     else:
         # Best of `repeat` runs: the fastest time is the one least disturbed
         # by whatever else the machine was doing; the count must not vary.
-        n_solutions, strategy, elapsed = _solve_via_external(solver_cmd, path)
+        n_solutions, strategy, elapsed = _solve_via_external(solver_cmd, path, timeout_s=timeout_s)
         for _ in range(repeat - 1):
-            n2, s2, t2 = _solve_via_external(solver_cmd, path)
+            n2, s2, t2 = _solve_via_external(solver_cmd, path, timeout_s=timeout_s)
             if n2 != n_solutions or s2 != strategy:
                 raise RuntimeError(f"{path}: runs disagree ({n_solutions} {strategy.value} vs {n2} {s2.value})")
             elapsed = min(elapsed, t2)
@@ -459,7 +459,7 @@ def previous_solve_time(path):
     return None
 
 
-def rebench_folder(root, excludes, solver_cmd=None, repeat=1):
+def rebench_folder(root, excludes, solver_cmd=None, repeat=1, timeout_s=None):
     print(f"Rebenching {root}")
     if excludes:
         print(f"Excluded folders (exact-name match): {sorted(excludes)}")
@@ -482,7 +482,11 @@ def rebench_folder(root, excludes, solver_cmd=None, repeat=1):
     rebenched = moved = 0
     paired = []  # (path, previous time, new time) for files that had a header
     for path in files:
-        ok, new_path, elapsed = rebench_file(path, solver_cmd=solver_cmd, repeat=repeat)
+        try:
+            ok, new_path, elapsed = rebench_file(path, solver_cmd=solver_cmd, repeat=repeat, timeout_s=timeout_s)
+        except SolverTimeout:
+            print(f"  {path}: timeout (>{timeout_s}s), left as it was")
+            continue
         if not ok:
             continue
         rebenched += 1
@@ -601,7 +605,8 @@ def main():
         solve_puzzle_text("1\n1\n---\n1\n1")
 
     if args.rebench:
-        rebench_folder(args.rebench, set(args.exclude), solver_cmd=args.solver_cmd, repeat=args.repeat)
+        rebench_folder(args.rebench, set(args.exclude), solver_cmd=args.solver_cmd, repeat=args.repeat,
+                       timeout_s=args.timeout)
         return
 
     if args.start is not None:
