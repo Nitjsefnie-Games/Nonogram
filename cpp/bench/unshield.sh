@@ -1,14 +1,11 @@
 #!/usr/bin/env bash
-# Reverse shield.sh: dissolve the bench partition and give its core back to
-# the top-level cgroups shield.sh took it from. A cgroup confined to a single
-# core was left alone by shield.sh and is left alone here, and no cgroup
-# gains any other core, so a restriction the operator set stays in force.
+# Undo shield.sh. A cgroup confined to a single core was left alone by it and is
+# left alone here, and no cgroup gains any other core, so a restriction the operator
+# set stays in force.
 set -u
 CG=${NONOGRAM_CGROUP_ROOT:-/sys/fs/cgroup}
 ONLINE_FILE=${NONOGRAM_CPU_ONLINE:-/sys/devices/system/cpu/online}
 IRQ=${NONOGRAM_IRQ_ROOT:-/proc/irq}
-# Every online core, e.g. "0-11". Was hardcoded 0-5, which on a 12-core box
-# confined every top-level cgroup and IRQ to half the machine on "unshield".
 ALL=$(cat "$ONLINE_FILE")
 
 expand() {
@@ -22,7 +19,6 @@ CORE=
 if [ -d "$CG/bench" ]; then
   CORE=$(cat "$CG/bench/cpuset.cpus" 2>/dev/null)
   echo member > "$CG/bench/cpuset.cpus.partition" 2>/dev/null
-  # move any stragglers back to root before removing
   if [ -f "$CG/bench/cgroup.procs" ]; then
     while read -r pid; do echo "$pid" > "$CG/cgroup.procs" 2>/dev/null; done < "$CG/bench/cgroup.procs"
   fi

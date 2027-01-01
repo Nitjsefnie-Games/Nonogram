@@ -1,30 +1,27 @@
 #pragma once
-// The sweep: counts a region by branching on its first unknown cell row by
-// row or column by column (see race_sweeps in search.cpp, which includes this
-// file inside its namespace). A sweep never probes and never scans for a cell,
-// so it needs only each line's hash and the cells of the lines it goes along:
-// each depth has its own frame of them, a child starts from a copy of its
-// parent's and nothing is ever reverted.
+// The sweep: counts a region by branching on its first unknown cell row by row or
+// column by column (see race_sweeps in search.cpp, which includes this file inside
+// its namespace). Each depth has a frame of its own, begun as a copy of its
+// parent's, so nothing is ever reverted.
 
 constexpr std::uint64_t kContradiction = 0x5555555555555555ULL;  // as a content's first delta: no cell settles by xor 1
 
-// What a sweep's table holds of a hash: 96 bits. Among 2^24 contents of a line
-// two then share a language hash with probability 2^-49 at most.
+// A sweep's table holds 96 bits of a hash: among 2^24 contents of a line two then
+// share a language hash with probability 2^-49 at most.
 inline __m128i low96(__m128i x) { return _mm_and_si128(x, _mm_set_epi32(0, -1, -1, -1)); }
 inline __m128i high96(__m128i x) { return _mm_and_si128(x, _mm_set_epi32(-1, -1, -1, 0)); }
 inline bool none(__m128i x) { return _mm_testz_si128(x, x); }
 
-// A line content just solved: the cells it settles and the hash of the
-// choices left to the others (language_hash) once they are settled.
+// The language hash is that of the choices left once the cells in delta are
+// settled.
 struct SolvedLine {
     __m128i key;             // hash of the line's tag and content
     __m128i lang;            // zero: no unknown cell left; unasked(): not worked out yet
     std::uint64_t delta[4];  // xor onto the content's key words
 };
 
-// The same as a sweep's table holds it, both slots of a key in one cache line.
-// Nine in ten contents settle no more than kFew cells, and those lie in the
-// entry; the others take both slots, the second as the cells and those FULL.
+// Nine in ten contents settle no more than kFew cells, and those lie in the entry;
+// the others take both slots, the second as the cells and those FULL.
 struct alignas(32) SweepLine {
     static constexpr int kFew = 7;
     static constexpr unsigned kMany = 0x40, kDead = 0x80;
@@ -32,8 +29,8 @@ struct alignas(32) SweepLine {
 
     bool is(__m128i key) const { return none(low96(_mm_xor_si128(a, key))); }
     __m128i lang() const { return high96(b); }
-    // Byte by byte the cells, twice the position and one more if FULL, and on
-    // top the state: how many they are, kMany or kDead.
+    // A byte for each cell, twice the position and one more if FULL, and on top
+    // the state: how many they are, kMany or kDead.
     std::uint64_t cells() const {
         std::uint64_t c;
         std::memcpy(&c, reinterpret_cast<const char*>(this) + 12, 8);
@@ -43,8 +40,8 @@ struct alignas(32) SweepLine {
     const std::uint64_t* many() const { return reinterpret_cast<const std::uint64_t*>(this + 1); }
 };
 
-// The same for a probe, which has no use for the choices. A line of up to 64
-// cells takes 32 bytes, so that both slots of a key are in one cache line.
+// 32 bytes for a line of up to 64 cells, so that both slots of a key are in one
+// cache line.
 template <int KW>
 struct alignas(KW <= 2 ? 32 : 64) ProbeLine {
     __m128i key;
@@ -52,17 +49,15 @@ struct alignas(KW <= 2 ? 32 : 64) ProbeLine {
     bool is(__m128i k) const { return none(_mm_xor_si128(key, k)); }
 };
 
-// Each key has two slots, side by side: the first holds what was last asked
-// for of the two. Few enough slots to stay near the L3 cache's share, and all
-// of them in use: a line is solved again in fewer cycles than its entry takes
-// from memory. With a sweep's entries of 64 bytes, a quarter to half full and
-// up to 512 MB large, hard/3867 took 15% more cycles, medium/18297 15% and
-// easy_large/27174 16% for 8% fewer instructions at most; 16 and 32 MB were up
-// to 7% slower than 64, and with these of 32 bytes level. Not shipped: a sweep's keys and hashes in one cache
-// line, the cells they settle in another (hard/3867 +25% cycles, and +73% with
-// those fetched only once asked for); a sweep's line keyed by the choices left
-// when last settled instead of its whole content (hard/3867 43% more misses, as
-// the key then depends on the way there).
+// Each key has two slots, the last one asked for first. Few enough to stay near the
+// L3 cache's share, as a line is solved again in fewer cycles than its entry takes
+// from memory: with entries of 64 bytes, 512 MB took hard/3867, medium/18297 and
+// easy_large/27174 15 to 16% more cycles for 8% fewer instructions at most, and 16
+// and 32 MB up to 7% more than 64 (level with these of 32 bytes). Not shipped: keys
+// and hashes in one cache line, the cells they settle in another (hard/3867 +25%
+// cycles, +73% with those fetched once asked for); a line keyed by the choices left
+// when last settled (hard/3867 43% more misses, as the key then depends on the way
+// there).
 template <class Line>
 class SweepLineTable {
 public:
@@ -79,9 +74,8 @@ public:
         std::swap(first, second);
         return &first;
     }
-    // The slot for a new key, to be solved into where it lies: a copy of an
-    // entry just written word by word waits until the words have left the
-    // store queue, behind every store before them.
+    // To be solved into where it lies: a copy of an entry just written word by
+    // word waits for the store queue.
     Line* insert(__m128i key) {
         if (++count_ * 4 > slots_.size() * 3 && slots_.size() < max_slots_) grow();
         Line* const e = make_room(key);
@@ -123,21 +117,14 @@ private:
     std::size_t mask_ = 0, count_ = 0, max_slots_ = 0;
 };
 
-// The same for a sweep's entries, with a key's two slots in one cache line.
-// Not shipped: hashes in which half of the cells leave out some of the bits
-// that choose the 4 KB page, so that like contents of a line lie in one page
-// (a virtual machine may split huge pages in its TLB): a third fewer TLB
-// misses, but hard/3867 +3% and medium/18297 +4 to +7% cycles.
-// Nor its first entry and mask in locals of answer(), which reads them again
-// after every store (+0.6 to +3.2% instructions on five puzzles); nor fetching
-// with the non-temporal hint, to leave the nearer caches to the frames (cycles
-// hard/3867 +1%, medium/18297 +2%). Not built: entries of 16 bytes. 97% of
-// hard/3867's misses are contents never met before, and its cycles are level
-// from 16 to 64 MB but for the lines solved again. Nor a table of the last 8k
-// to 16k entries in front, which would answer 82 to 86% of the lookups: cycles
-// +28 to +49% on hard/3867 and medium/18297 when the far entry was fetched only
-// once missed, +15 to +19% when fetched along, +20 to +36% when the near one
-// lacked it.
+// Not shipped: hashes that keep like contents of a line in one 4 KB page (a third
+// fewer TLB misses, but hard/3867 +3% and medium/18297 +4 to +7% cycles); its first
+// entry and mask in locals of answer() (+0.6 to +3.2% instructions on five
+// puzzles); fetching with the non-temporal hint (cycles hard/3867 +1%, medium/18297
+// +2%); a table of the last 8k to 16k entries in front, which would answer 82 to
+// 86% of the lookups (hard/3867 and medium/18297 +15 to +49% cycles, by when the
+// far entry is fetched). Not built: entries of 16 bytes, as 97% of hard/3867's
+// misses are contents never met before.
 class SweepTable {
 public:
     void init(std::size_t budget_bytes) {
@@ -197,53 +184,47 @@ private:
     std::size_t mask_ = 0, count_ = 0, max_pairs_ = 0;
 };
 
-// Cells of a region whose lines leave them their choices whatever the region's
-// other cells hold, by row and by column: the region's count is the product of
-// its parts', though they share lines.
+// Cells of a region, by row and by column, whose lines leave them their choices
+// whatever its other cells hold: the region's count is the product of its parts',
+// though they share lines.
 struct RegionPart { Cells<2> cells[2][kMaxFastCells]; int unknown = 0; };
 
 class SweeperBase {
 public:
     virtual ~SweeperBase() = default;
-    // Takes the current region of the picture as the sweep's root.
+    // The current region of the picture becomes the sweep's root.
     virtual void load(const Picture& pic) = 0;
     // The parts of that region, the largest first, or none when it is one.
     virtual std::vector<RegionPart> parts(const Picture& pic) const = 0;
     // Counts it in state.sweep_dir's direction into state.result; false when
-    // stopped (as solve_backtrack).
+    // stopped.
     virtual bool run() = 0;
-    // About how many nodes a sweep of it in direction `dir` takes, from
-    // `sampled` states of each layer; past `enough` it stops looking and
-    // returns what it has.
+    // About how many nodes a sweep in direction `dir` takes, from `sampled`
+    // states of each layer; past `enough` it returns what it has.
     static constexpr std::size_t kSampled = 32;
     virtual double estimate(int dir, double enough, std::size_t sampled = kSampled) = 0;
-    // Goes once through the lines of a sweep of it in direction `dir` and swaps
-    // each two neighbours that take fewer states the other way round, for this
-    // sweep and those after it. True when it swapped any.
+    // Swaps each two neighbouring lines that take fewer states the other way
+    // round, for every later sweep in direction `dir`. True when it swapped
+    // any.
     virtual bool tune(int dir, std::size_t sampled) = 0;
-    // Takes over the orders of another sweeper of the same picture.
+    // Takes over the lines' orders of another sweeper of the same picture.
     virtual void follow(const SweeperBase& other) = 0;
-    // Back to the lines as they lie, in every direction.
     virtual void untune() = 0;
 
-    // Takes the picture as the board to probe on, at a node of this branch
-    // depth, and forgets the bounds. `grown`: the node's last board with more
-    // cells settled. False when none is: what was probed on it holds.
+    // The board to probe on, at a node of this branch depth. `grown`: the
+    // node's last board with more cells settled. False when none is: what was
+    // probed on it holds.
     virtual bool load_probes(const Picture& pic, int depth, bool grown) = 0;
-    // The known cells once (row, col) is settled FULL and EMPTY with all that
-    // follows, -1 for a contradiction. The probe of a value that an earlier
-    // probe since load_probes settled, itself filling fewer cells than the
-    // best of its time, is skipped: line propagation is monotone, so that
-    // value is consistent and fills no more, and any fill below best stands
-    // in for it. (next_row, next_col) is the cell probed after this one.
-    // Not shipped: leaving out the probe of a value that any probe of this board
-    // has settled once the other value fills less than best or contradicts
-    // (easy_large/27174 -0.2% instructions, medium/18297 and hard/23210 level),
-    // as the value probed first mostly fills more than best.
-    // agree: both values settle some other cell alike, see settle_agreed().
+    // The known cells once (row, col) is FULL and EMPTY with all that follows,
+    // -1 for a contradiction. Skipped is the probe of a value that an earlier
+    // probe since load_probes settled, itself filling fewer cells than the best
+    // of its time: line propagation is monotone, so that value is consistent
+    // and fills no more, and any fill below best stands in for it. (next_row,
+    // next_col) is the cell probed after this one. agree: see settle_agreed().
+    // Not shipped: skipping too where the other value fills less than best or
+    // contradicts (easy_large/27174 -0.2% instructions, two others level).
     struct Fills { std::int16_t full, empty; bool agree = false; };
     virtual Fills probe(int row, int col, int next_row, int next_col, int best) = 0;
-    // What the last probe of the cell came to.
     virtual Fills probed(int row, int col) const = 0;
     // Settles on the picture the cells that both values of the last probe
     // settled alike: whichever is right, they are.
@@ -254,21 +235,19 @@ template <int W> struct LineWords;
 template <> struct LineWords<1> { typedef long long T __attribute__((vector_size(32))); };
 template <> struct LineWords<2> { typedef long long T __attribute__((vector_size(64))); };
 
-// W: the words of a set of the region's lines or cells. On a board of more than
-// 64 lines a sweep numbers both from the region's first, so that a region of no
-// more than that takes one word (hard/3867 -15% instructions), as nearly all do;
-// the others go to a sweeper of two.
+// W: the words of a set of the region's lines or cells. On a board of more than 64
+// lines a sweep numbers both from the region's first, so that nearly all regions
+// take one word (hard/3867 -15% instructions); the others go to a sweeper of two.
 template <int KW, int W = 1>
 class Sweeper final : public SweeperBase {
     static constexpr int LW = (KW + 1) / 2;  // 64-bit words of a set of the board's lines
     using Set = Cells<W>;
     using BoardSet = Cells<LW>;
     static constexpr bool MOVED = W < LW;  // the region's numbers are not the board's
-    // lines: its rows and its columns. base: what the frame's key holds beside
-    // the region.
+    // base: what the frame's key holds beside the region.
     struct Region { Set lines[2]; __m128i base; bool whole; };
-    // A line along the sweep: its hash and its cells in the region. A cell
-    // settles by one xor onto it (see here_), and one onto the hash of the line across.
+    // A line along the sweep. A cell settles by one xor onto it (see here_),
+    // and one onto the hash of the line across.
     struct alignas(32 * W) Line {
         using Words = typename LineWords<W>::T;
         Words v;  // the hash, the unknown cells, the FULL ones
@@ -276,7 +255,7 @@ class Sweeper final : public SweeperBase {
         std::uint64_t word(int k) const { return reinterpret_cast<const std::uint64_t*>(this)[k]; }
         Set open() const { Set c; for (int w = 0; w < W; ++w) c.w[w] = word(2 + w); return c; }
         Set full() const { Set c; for (int w = 0; w < W; ++w) c.w[w] = word(2 + W + w); return c; }
-        // The hash alone. By reference, as returning 64 bytes without AVX-512 draws a warning.
+        // By reference, as returning 64 bytes without AVX-512 draws a warning.
         static void put(__m128i hash, Words& v) {
 #ifdef __AVX512F__
             if constexpr (W == 2) { v = reinterpret_cast<Words>(_mm512_zextsi128_si512(hash)); return; }
@@ -298,11 +277,11 @@ class Sweeper final : public SweeperBase {
         return _mm_set_epi64x(v[1], v[0]);
     }
     struct Head { __m128i key; Set live[2]; };  // live: the lines with unknown cells
-    // Not shipped: cells beside every line's hash (3% fewer instructions, but a frame
-    // a fifth larger and cycles level), nor cells alone, hashed at each lookup
-    // (a third smaller, 3 to 6% more cycles).
     // across: the hashes of the lines the sweep crosses. con: what each row and
-    // each column adds to the state key.
+    // each column adds to the state key. Not shipped: cells beside every line's
+    // hash (3% fewer instructions, but a frame a fifth larger and cycles
+    // level); cells alone, hashed at each lookup (a third smaller, 3 to 6% more
+    // cycles).
     struct Frame { Head* h; Line* along; __m128i *across, *con[2]; };
 
 public:
@@ -318,7 +297,7 @@ public:
         budget_ = budget;
     }
 
-    // What sweeps alone use, made for the first: most puzzles that need probes need no more.
+    // Apart, as most puzzles that need probes need no sweep.
     __attribute__((noinline)) void init_sweeps() {
         table_.init(budget_);
         ::new (static_cast<void*>(&order_)) Order;
@@ -392,7 +371,6 @@ public:
         }
         root_key_ = key;
         root_ = Region{{window(live[0], 0), window(live[1], 1)}, _mm_setzero_si128(), unknown == pic.unknown_count};
-        // solve_real counts a solution when the whole picture is solved.
         large_ = unknown > g_sweep_below;
         marks_.clear();
         frames_ = static_cast<std::size_t>(pic.unknown_count) + 3;
@@ -433,7 +411,6 @@ public:
                 for (int w = 0; w < LW; ++w)
                     for (std::uint64_t m = open[i].w[w]; m != 0; m &= m - 1) f(i, 64 * w + __builtin_ctzll(m));
         };
-        // The region is joined by its cells, so without a cut between two it is one.
         if (!cut) return {};
         each_cell([&](int row, int col) { up[static_cast<std::size_t>(part(0, row, col))] = part(1, col, row); });
         int last = -1;
@@ -462,10 +439,10 @@ public:
     }
 
     // A sweep's nodes come in layers, by their first unknown cell. Of each
-    // layer `sampled` states at most are kept, each with a weight, the number
-    // of states it stands for, and searched one node further, into later
-    // layers (Chen's estimate of a tree, on a graph: sample() joins what
-    // meets). A state that the table holds costs its node only.
+    // layer `sampled` states at most are kept, each weighted by the number it
+    // stands for, and searched one node further (Chen's estimate of a tree, on
+    // a graph: sample() joins what meets). A state that the table holds costs
+    // its node only.
     double estimate(int dir, double enough, std::size_t sampled) override {
         if (wide_) return wider_->estimate(dir, enough, sampled);
         start(dir);
@@ -482,8 +459,8 @@ public:
         std::vector<int> places;  // of the region's lines
         for (int k = 0; k < span_[along_]; ++k)
             if (root_.lines[along_].has(order_.line[k])) places.push_back(k);
-        // The states where the first line of a pair begins, where it ends, and
-        // where both have, with the states in between.
+        // first, second, last: the states where the first line of a pair
+        // begins, where it ends, and where both have.
         Layers first = std::exchange(layers_, {}), second = copied(first), last;
         layers_.swap(second);
         double one = advance(dir, places[0] + 1, HUGE_VAL, sampled), two = 0;
@@ -546,8 +523,8 @@ public:
         for (int w = 0; w < LW; ++w) c.w[w] = st_.part->cells[s][i].w[w];
         return c;
     }
-    // Line i of side s with none but the part's cells unknown: the others as in
-    // any filling, in a row not always as in the columns.
+    // Line i of side s with the cells beside the part as in some filling, in a
+    // row not always as in the columns.
     LineCells<LW> only_part(int s, int i, LineCells<LW> c) {
         const BoardSet mine = part_cells(s, i);
         if (!mine.any()) return LineCells<LW>{BoardSet{}, c.full};
@@ -564,7 +541,6 @@ public:
         return c;
     }
 
-    // Makes ready for a sweep in direction `dir`.
     void start(int dir) {
         along_ = dir >> 1;
         ends_ = all_ends_.get() + dir * kMaxFastCells + base_[along_];
@@ -630,7 +606,6 @@ public:
         prefetch_fixpoint(fixpoint(next_row, next_col, EMPTY));
         const std::uint64_t noted = noted_[Board::place(col >> 5, row)] >> (2 * (col & 31));
         int full = known_, empty = known_;
-        // Turn by turn, as settle_both() does.
         Probe &x = probes_[0], &y = probes_[1];
         if (noted & 1) { g_stat_probe_skips += g_debug_stats; x.open = false; }
         else full = begin_probe(x, row, col, FULL, h);
@@ -668,7 +643,7 @@ public:
     }
 
 private:
-    // The unknown cells of a word of the rows that both probes settled alike.
+    // In a word of the rows.
     std::uint64_t agreed(int at) const {
         const std::uint64_t a = probes_[0].board.k[0][at], b = probes_[1].board.k[0][at];
         return a & b & ~board_.k[0][at] & ~((a ^ b) << 1) & kUnknownBits;
@@ -676,9 +651,9 @@ private:
     // --- Probes ---
     // A board as cell masks: per side and key word, one word per line with two
     // bits per cell, 0 unknown, 2 EMPTY, 3 FULL (a key xor the key of the
-    // line's blank). The union of two boards is an or, eight words at a time. Lines
-    // of two words have both side by side, to be hashed and settled as one; of the
-    // others the first words of all lines come first, then the second ones.
+    // line's blank), so the union of two boards is an or. Lines of two words
+    // have both side by side, to be hashed and settled as one; of the others
+    // the first words of all lines come first, then the second ones.
     static constexpr int kLines = 32 * KW;
     static constexpr bool PAIRS = KW == 2;
     static constexpr int kPlanes = PAIRS ? 1 : KW;
@@ -690,14 +665,13 @@ private:
     };
     int wide(int s) const { return (PAIRS ? 2 : 1) * span(s); }  // the words of a plane
     // Where the last long probe of a cell to a value ended, at which node. What
-    // a value implies on a board it implies on every board that only grew from
-    // it, so a probe at that node or below starts from there, and one that
-    // settles the cell to the value takes all of it at once. Not shipped: two or
-    // four a value by the node's depth, so that a node's do not replace its
-    // parent's (easy_large/27174: 8 and 14% fewer lookups, cycles +1 and +8%);
-    // joining the longest one of a cell just settled during a probe too, as few
-    // are longer than what the probe has by then (4% fewer lookups, instructions
-    // easy_large/27174 +19%, medium/18297 +1%).
+    // a value implies on a board it implies on every board grown from it, so a
+    // probe at that node or below starts from there, and one that settles the
+    // cell to the value takes all of it at once. Not shipped: two or four a
+    // value by the node's depth (easy_large/27174: 8 and 14% fewer lookups,
+    // cycles +1 and +8%); joining the longest one of a cell settled during a
+    // probe too (4% fewer lookups, instructions easy_large/27174 +19%,
+    // medium/18297 +1%).
     struct Fixpoint { std::uint32_t node = 0; std::int16_t depth = 0, fill = 0; };  // a board has at most 2^14 cells
     static constexpr int kLongProbe = 8;  // lookups from which a probe is kept
 
@@ -733,14 +707,13 @@ private:
     void key(const Board& b, int s, int i, std::uint64_t* k) const {
         for (int w = 0; w < KW; ++w) k[w] = b.at(s, w, i) ^ blank_.at(s, w, i);
     }
-    // The hash of the line's key, with the cells of `more` settled as well in word mw.
+    // With the cells of `more` settled as well in word mw.
     __m128i hash(const Board& b, int s, int i, int mw = 0, std::uint64_t more = 0) const {
         if constexpr (PAIRS) return hash(pair_tag_[s][i], load128(&b.at(s, 0, i)), _mm_setzero_si128());
         auto word = [&](int w) { return static_cast<long long>(b.at(s, w, i) ^ blank_.at(s, w, i) ^ (w == mw ? more : 0)); };
         return hash(tag_[s][i], KW == 1 ? _mm_cvtsi64_si128(word(0)) : _mm_set_epi64x(word(KW == 1 ? 0 : 1), word(0)),
                     KW <= 2 ? _mm_setzero_si128() : KW == 3 ? _mm_cvtsi64_si128(word(KW - 1)) : _mm_set_epi64x(word(KW - 1), word(KW <= 2 ? 0 : 2)));
     }
-    // The hashes of the cell's row and column with the cell FULL, then EMPTY.
     void open(int row, int col, __m128i* h) {
         for (int val = FULL; val >= EMPTY; --val) {
             if constexpr (PAIRS) {
@@ -757,8 +730,6 @@ private:
         }
     }
 
-    // A probe under way on a board of its own: open while lines are asked
-    // for, as in a Settle.
     struct Probe {
         Board board;
         BoardSet dirty[2];
@@ -805,7 +776,6 @@ private:
             }
             apply(x.board, 0, row, forced[0], dirty[1]);
             apply(x.board, 1, col, forced[1], dirty[0]);
-            // The longest probe known of the cells settled so far.
             const Fixpoint* most = nullptr;
             for (int s = 0; s < 2; ++s) {
                 for (int w = 0; w < KW; ++w) {
@@ -826,7 +796,7 @@ private:
         ask(x);
         return 0;
     }
-    // One turn of x. False when it is at its end, dead or alive.
+    // False when x is at its end, dead or alive.
     bool go_on(Probe& x) {
         const ProbeLine<KW>* e;
         for (int j = 0; j < x.m; ++j) {
@@ -844,7 +814,7 @@ private:
         }
         return ask(x);
     }
-    // Asks the table for the dirty lines of the side whose turn it is. False when there is none.
+    // False when no line is dirty.
     bool ask(Probe& x) {
         if (!x.dirty[1 - x.s].any()) {
             x.m = 0;
@@ -867,7 +837,6 @@ private:
         x.m = m;
         return true;
     }
-    // The result of a probe that has come to its end.
     int end_probe(Probe& x, int best) {
         x.open = false;
         if (x.dead) return -1;
@@ -953,7 +922,6 @@ private:
         __m128i* const line = reinterpret_cast<__m128i*>(&b.at(s, 0, i));
         _mm_store_si128(line, _mm_or_si128(_mm_load_si128(line), cells));
     }
-    // Settles what line i of side s is forced to and flags the lines crossing it.
     void apply(Board& probed, int s, int i, const std::uint64_t* delta, BoardSet& cross) const {
         if constexpr (PAIRS) {
             const std::uint64_t d[2] = {delta[0], delta[1]};
@@ -985,13 +953,13 @@ private:
     }
 
     // --- Sweeps ---
-    // What a cell known to be v adds to the hash of a line that line i of side s crosses there.
+    // What a cell known to be v adds to a line that line i of side s crosses
+    // there.
     __attribute__((always_inline)) const typename Line::Words& constant(int s, int i, std::uint64_t v) const { return here_[MOVED ? s : 0][i][v].v; }
     void lay_constants(int s, int base) {
         for (int i = 0; i < std::min(64 * W, kMaxFastCells - base); ++i)
             for (int v = 0; v < 2; ++v) here_[s][i][v] = Line::of(cell_[base + i][v], Set::only(i), v == FULL ? Set::only(i) : Set{});
     }
-    // The region's part of a set of the board's lines of side s, and back.
     Set window(const BoardSet& c, int s) const {
         if constexpr (!MOVED) return c;
         else return Set{{static_cast<std::uint64_t>((static_cast<u128>(c.w[1]) << 64 | c.w[0]) >> base_[s])}};
@@ -1003,7 +971,6 @@ private:
         for (int w = 0; w < LW; ++w) r.w[w] = static_cast<std::uint64_t>(x >> (64 * w));
         return r;
     }
-    // Lays a frame out for the region and the direction.
     void lay_out() {
         off_[0] = round(sizeof(Head));
         off_[1] = off_[0] + static_cast<std::size_t>((span_[along_] + 7) & ~7) * sizeof(Line);  // by eight lines, as component() reads them
@@ -1012,8 +979,8 @@ private:
         frame_bytes_ = off_[3] + round(static_cast<std::size_t>(span_[1]) * sizeof(__m128i));
     }
     // Not shipped: several searches of one sweep in turn on stacks of their
-    // own, each handing over once it has asked for memory (hard/3867: 2 of
-    // them +11% cycles, 3 +20%, with twice the cache misses).
+    // own, each handing over once it has asked for memory (hard/3867: 2 of them
+    // +11% cycles, 3 +20%).
     static std::size_t round(std::size_t n) { return (n + 63) & ~std::size_t{63}; }
     Frame frame(int d) const { return frame_at(mem_.get() + static_cast<std::size_t>(d) * frame_bytes_); }
     Frame frame_at(unsigned char* p) const {
@@ -1027,11 +994,11 @@ private:
         const std::size_t end = static_cast<std::size_t>(hi) * sizeof(T);
         for (std::size_t i = (static_cast<std::size_t>(lo) * sizeof(T)) & ~std::size_t{63}; i < end; i += 64) std::memcpy(b + i, a + i, 64);
     }
-    // Region rg of the board at rest in frame a. A solved line is not looked up
-    // again, so its hash is not read, but cells() takes its cells for the lines crossing it.
-    // Not shipped: `con` copied only once a settle has ended well (hard/3867 +4% cycles, others level).
-    // Not shipped: copying only the lines the last two settles changed once a
-    // value was dead (medium/18297 -1% cycles, hard/3867 level).
+    // A solved line is not looked up again, so its hash is not copied, but
+    // cells() takes its cells for the lines crossing it. Not shipped: `con`
+    // copied only once a settle has ended well (hard/3867 +4% cycles, others
+    // level); only the lines the last two settles changed copied once a value
+    // was dead (medium/18297 -1% cycles, hard/3867 level).
     __attribute__((always_inline)) void copy(const Frame& a, const Frame& b, const Region& rg) const {
         b.h->key = a.h->key;  // in the pieces it was written in, as copy_words()
         for (int s = 0; s < 2; ++s) b.h->live[s] = a.h->live[s];
@@ -1045,10 +1012,10 @@ private:
     }
 
     // Of a probe's line. Four AES rounds between the first and the second pair
-    // of words: two contents then collide with probability 2^-113 at most, and
+    // of words: two contents collide with probability 2^-113 at most, and
     // contents of up to two words not at all. A sweep's line has its tag xor a
-    // random value for each known cell instead, kept up cell by cell: two
-    // contents collide in its table with probability 2^-96.
+    // random value for each known cell instead, kept up cell by cell: 2^-96 in
+    // its table.
     static __m128i hash(__m128i t, __m128i k01, __m128i k23) {
         __m128i x = _mm_xor_si128(k01, t);
         x = _mm_aesenc_si128(_mm_aesenc_si128(x, t), t);
@@ -1065,8 +1032,7 @@ private:
             std::memcpy(cells + p, &b, 8);
         }
     }
-    // Solves line i of side s with key words k into e.delta and, for a
-    // sweep, leaves its language hash to language().
+    // Solves key words k into e; a sweep's language hash is left to language().
     template <int L, class Entry>
     __attribute__((always_inline)) void solve_blocks(const BlockSpec& spec, int n, const std::uint64_t* k, Entry& e) {
         constexpr bool SWEEP = std::is_same_v<Entry, SolvedLine>;
@@ -1129,8 +1095,8 @@ private:
         for (int w = 0; w < KW; ++w)
             k[w] = _pdep_u64(c.unknown.w[w / 2] >> (32 * (w & 1)), kUnknownBits) | _pdep_u64(c.full.w[w / 2] >> (32 * (w & 1)), ~kUnknownBits);
     }
-    // The language hash of a line that the table holds without, by the hash
-    // `h` of a content that comes to the cells c.
+    // The language hash of a line that the table holds without, by the hash `h`
+    // of its content.
     __attribute__((noinline)) __m128i language(int s, int i, const LineCells<LW>& c, __m128i h) {
         std::uint64_t u = last_unasked_;
         while (u + kUnaskedKept > last_unasked_ && !same(unasked_key_[u % kUnaskedKept], h)) --u;
@@ -1184,8 +1150,8 @@ private:
         return table_.insert(line, cells >> 56 == SweepLine::kMany ? &rest : nullptr);
     }
 
-    // The cells of a region's line in a frame, gathered from the lines crossing
-    // it unless the sweep goes along it. Those beside the region are the root's.
+    // The cells of a region's line in a frame. Those beside the region are the
+    // root's.
     LineCells<LW> cells(const Frame& f, int s, int i) const {
         Set open, full;
         if (s == along_) {
@@ -1217,38 +1183,33 @@ private:
         return c;
     }
 
-    // What update_key() takes of a line's last lookup.
     struct Asked { __m128i key, lang; };
-    // A settle under way in frame f, side by side in turn. A line is fetched
-    // from the table as soon as a cell of it is settled, for its side's next
-    // turn. With one more settled in the same turn that was in vain, but a loop
-    // over the dirty lines to fetch them ends after some four, mispredicted
-    // (hard/3867 +10% cycles, medium/18297 +3%), and in groups of four or eight,
-    // which end alike, it fetches too late: a third fewer page walks, but
-    // medium/18297 +18 to +25% cycles, medium/38332 +9 to +13%. Those in vain are
-    // cheap: 10M more of them from memory cost hard/3867 and medium/18297 0.5%.
+    // A settle under way in frame f. A line is fetched from the table as soon
+    // as a cell of it is settled; with one more settled in the same turn that
+    // was in vain, which is cheap: 10M more of them from memory cost hard/3867
+    // and medium/18297 0.5%. Fetched instead in a loop over the dirty lines,
+    // whose end is mispredicted, hard/3867 took 10% more cycles and
+    // medium/18297 3%; in groups of four or eight medium/18297 18 to 25% and
+    // medium/38332 9 to 13%.
     struct Settle {
         Frame f;
         Set dirty[2], touched[2];  // touched: the lines looked up so far
         alignas(64) Asked asked[2][kMaxFastCells];
     };
     // Settles what the dirty lines of side s force and flags the lines crossing
-    // it. False on a contradiction. ALONG: the sweep goes along the lines of side s.
-    // Not shipped, cycles level: taking first the lines with two or more new
-    // cells, as one with a single new cell never contradicts (medium/18297 -7%
-    // lookups), or first those in their key's first slot. Nor a memo of the
-    // cells that force nothing in a line as it was before the settle, which
-    // can answer 36 to 60% of the lookups: the misses stay, and cycles grow by
-    // 7 to 24% on four puzzles. Nor settling a line's first cell without a
-    // branch, as half of the lookups force nothing (a seventh fewer mispredicted
-    // branches, but medium/18297 +5% cycles, hard/3867 +8%). Nor listing what
-    // all lines of a turn force before settling any of it (a quarter fewer
-    // mispredicted branches, but 7 to 14% more instructions: medium/18297 +3%
-    // cycles, hard/3867 level). Nor taking first the lines within two or four of
-    // the sweep's own (medium/18297 -16% lookups, but in more turns: cycles
-    // level, hard/3867 +6 to +12%), nor leaving the others until its line is
-    // done (medium/38332 +50% lookups). Nor a function of its own for each side,
-    // for fewer spills (+1 to +5% instructions, cycles level).
+    // it. False on a contradiction. ALONG: the sweep goes along the lines of
+    // side s. Not shipped: taking first the lines with two or more new cells
+    // (medium/18297 -7% lookups, cycles level), or those in their key's first
+    // slot (level); a memo of the cells that force nothing in a line as it was
+    // before the settle (answers 36 to 60% of the lookups, cycles +7 to +24% on
+    // four puzzles); settling a line's first cell without a branch (a seventh
+    // fewer mispredicted branches, cycles medium/18297 +5%, hard/3867 +8%);
+    // listing what all lines of a turn force before settling any of it (a
+    // quarter fewer mispredicted, medium/18297 +3% cycles, hard/3867 level);
+    // taking first the lines within two or four of the sweep's own
+    // (medium/18297 -16% lookups, cycles level, hard/3867 +6 to +12%), or
+    // leaving the others until its line is done (medium/38332 +50% lookups); a
+    // function of its own for each side (+1 to +5% instructions, cycles level).
     template <bool ALONG>
     __attribute__((always_inline)) bool answer(Settle& x, int s) {
         const Frame f = x.f;
@@ -1268,7 +1229,8 @@ private:
             if (state == SweepLine::kDead) return false;
             x.asked[s][i] = Asked{hash, e->lang()};
             if (state == 0) continue;
-            // Of a line across the sweep its hash and, from none on, the cells settled here.
+            // Of a line across the sweep its hash and, from none on, the cells
+            // settled here.
             typename Line::Words before;
             if (ALONG) before = f.along[i].v;
             else Line::put(hash, before);
@@ -1313,8 +1275,8 @@ private:
         for (int w = 0; w < W; ++w) x.dirty[1 - s].w[w] |= static_cast<std::uint64_t>(changed[2 + w]);
         return true;
     }
-    // Brings the key and the live lines up to date after a settle() that did
-    // not end in a contradiction (half of medium/18297's do, with 3 in 4 of the lookups).
+    // Apart from settle(), as half of medium/18297's end in a contradiction,
+    // with 3 in 4 of the lookups.
     __attribute__((always_inline)) void update_key(const Settle& x) {
         const Frame f = x.f;
         __m128i key = f.h->key;
@@ -1341,11 +1303,10 @@ private:
         f.h->key = key;
     }
 
-    // Settles the cell and all that follows from it, up to update_key(). False on a contradiction.
-    // Not shipped: looking up first the lines that led to the cell's last
-    // contradiction. medium/18297's average one then takes 18 lookups instead
-    // of 31, but those saved are in the nearest cache: cycles there -2%,
-    // hard/3867 +3%.
+    // Up to update_key(). False on a contradiction. Not shipped: looking up
+    // first the lines that led to the cell's last contradiction (medium/18297
+    // 18 lookups instead of 31 for one, but in the nearest cache: cycles -2%,
+    // hard/3867 +3%).
     bool settle(Settle& x, const Frame& f, int row, int col, std::int8_t val) {
         begin(x, f, row, col, val);
         for (int s = 0; s == along_ ? answer<true>(x, s) : answer<false>(x, s); ) {
@@ -1354,11 +1315,10 @@ private:
         }
         return false;
     }
-    // Settles the cell FULL in x and EMPTY in y, turn by turn: what one has
-    // asked for arrives while the other goes on. Bits 0 and 1 of the result:
-    // whether x and y end without a contradiction, with update_key() done.
-    // FULL is searched first, and its entry of the state table, mostly in no
-    // cache, is fetched as soon as its key is known.
+    // FULL in x and EMPTY in y, turn by turn: what one has asked for arrives
+    // while the other goes on. Bits 0 and 1 of the result: whether x and y end
+    // without a contradiction, with update_key() done. FULL is searched first,
+    // so its entry of the state table is fetched as soon as its key is known.
     __attribute__((always_inline)) unsigned settle_both(Settle& x, const Frame& full, Settle& y, const Frame& empty, int row, int col, const Region& rg) {
         return along_ == 0 ? settle_both<0>(x, full, y, empty, row, col, rg) : settle_both<1>(x, full, y, empty, row, col, rg);
     }
@@ -1407,11 +1367,9 @@ private:
 
     Set open_cells(const Frame& f, int i) const { return f.along[i].open(); }
 
-    // The first line in the sweep's order, then its first or its last open cell. Not shipped: first
-    // the cells of the line that last had a dead value (lookups: medium/18297 +7%, hard/3867
-    // level); the cell or the line whose lines ended the most settles lately,
-    // though medium/18297 finds only 2% of its states in the table (instructions
-    // 1.8 to 6.7 times).
+    // Not shipped: first the cells of the line that last had a dead value
+    // (lookups: medium/18297 +7%, hard/3867 level); the cell or the line whose
+    // lines ended the most settles lately (instructions 1.8 to 6.7 times).
     int first_line(int dir, const Set& lines) const {
         const int next = dir & 1 ? lines.last() : lines.first();
         return __builtin_expect(tuned_, 0) ? soonest(lines, next) : next;
@@ -1423,7 +1381,7 @@ private:
         for (Set sooner = lines & order_.before[best]; sooner.any(); sooner = lines & order_.before[best]) best = sooner.first();
         return best;
     }
-    // Brings the rest of an order up to date with its lines.
+    // Brings rank and before up to date with line.
     void arrange() {
         Order& o = order_;
         Set taken;
@@ -1440,23 +1398,23 @@ private:
         arrange();
         tuned_ = true;
     }
-    // Whichever cells of a line a sweep takes first, it comes to the same
-    // states behind the line, so the end to begin at is a matter of the
-    // lookups up to there alone. Each line tries both ends for kTries searches
-    // each and then takes the one that was cheaper so far. Over sampling seeds,
-    // instructions against always the first cell: easy_large/7382 -23%,
-    // hard/23210 -15%, medium/18297 -7%, insane/7785 -9%, extreme/30254 -3%.
-    // Not shipped: trying the other end again for an eighth or a sixteenth of
-    // the searches, at doubling intervals (medium/38332 +10% to +20%, as states inside a line
-    // are not met again from the other end); four and eight orders to choose
-    // from, by the crossing lines' slack or from the middle out (no better).
+    // Whichever end of a line a sweep begins at, it comes to the same states
+    // behind the line, so only the lookups up to there differ. Each line tries
+    // both for kTries searches each, then takes the one cheaper so far. Over
+    // sampling seeds, instructions against always the first cell:
+    // easy_large/7382 -23%, hard/23210 -15%, medium/18297 -7%, insane/7785 -9%,
+    // extreme/30254 -3%. Not shipped: trying the other end again for an eighth
+    // or a sixteenth of the searches (medium/38332 +10% to +20%, as states
+    // inside a line are not met again from there); four and eight orders to
+    // choose from, by the crossing lines' slack or from the middle out (no
+    // better).
     struct Ends { double cost[2] = {}, searches[2] = {}; bool last = false; };
     static constexpr double kTries = 32;
     int first_cell(const Frame& f, int line) const {
         const Set open = open_cells(f, line);
         return ends_[line].last ? open.last() : open.first();
     }
-    // The cells of a line in the order it takes them, and back.
+    // The place of a cell in the order its line takes them, and back.
     int mirrored(int line, int cell) const { return ends_[line].last ? kMaxFastCells - 1 - cell : cell; }
     void enter(int line) {
         Ends& e = ends_[line];
@@ -1467,17 +1425,16 @@ private:
     }
 
     // Splits off `left`, lines of region rg that the sweep goes along, their
-    // first independent region: those joined to the first of them by unknown
-    // cells, and the lines crossing them there. Not shipped: beginning at the
-    // line with the most open cells; not looking for a split until the sweep
-    // is through with a line (instructions and cycles level).
+    // first independent region. Not shipped: beginning at the line with the
+    // most open cells; not looking for a split until the sweep is through with
+    // a line (instructions and cycles level).
     Region component(const Frame& f, Set& left, [[maybe_unused]] const Region& rg) {
         const int first = left.first();
         const Set start = Set::only(first), start_cross = open_cells(f, first);
 #ifdef __AVX512F__
-        // All lines a pass, as whether one is joined is hard to predict, until
-        // every crossing line is reached. Against one by one, cycles hard/3867
-        // -3%, medium/18297, hard/23210 and easy_large/7382 -3 to +1%.
+        // All lines a pass, as whether one is joined is hard to predict.
+        // Against one by one, cycles hard/3867 -3%, medium/18297, hard/23210
+        // and easy_large/7382 -3 to +1%.
         if constexpr (W == 1) {
             const int from = first & ~7, to = left.last() + 1;
             const Line* const lines = f.along;
@@ -1543,60 +1500,55 @@ private:
         return c;
     }
 
-    // A subtree done at branch depth `depth`.
     static void explored(int depth) { g_explored_mass += half_pow(static_cast<std::uint64_t>(depth)) * g_mass_scale; }
 
     // Counts the region in frame `at`, reached by a branch on a cell of line
     // `from` if any; frame `spare` and those from `free` on are not in use. A
     // node with one value dead is no branch (98% of medium/18297's and 59% of
-    // hard/3867's): the search goes on with the other value in place, without a
-    // look for a split. Of the states in such a row
-    // the table gets the first few and, by their key, one in 16 of the rest:
-    // with none of them hard/3867 has 22% more nodes, with all of them
-    // medium/18297 takes 6% more cycles. Not shipped: leaving states of one node
-    // out of the table (medium/38332 +22% nodes, hard/23210 +14%, easy_large/7382
-    // +12%, medium/18297 level); looking a state up only
-    // after the first turns of its settles, while its entry arrives
-    // (medium/38332 +2 to +21% cycles, four others level or slower), or the
-    // second value's before the first is searched (medium/38332 +13%); proving
-    // the next cells of a row with one value dead from the same state, two to
-    // six at once, then settling them together. A value dead later in the row is
-    // dead there in 97 of 100 cases, but the proof is longer (medium/18297 +41%
-    // lookups, hard/3867 +31%); going on with the living value while the other's
-    // proof still runs (hard/3867 +5 to +25% cycles). Nor testing the 1 to 16 cells after one whose
-    // values both live, to settle those forced before the branch instead of in
-    // both its subtrees (medium/18297 up to 40% fewer nodes but +17% to +60%
-    // instructions, hard/3867 and hard/23210 +60% and more). Nor giving a state
-    // up when the FULL cells of its first k rows and l columns, counted by rows
-    // and by columns, cannot be as many (0.4% of medium/18297's states, 3% of
-    // hard/23210's). Nor keeping of each dead state the lines its proof needs,
-    // to know another state by them alone (32 of medium/18297's 54 lines: 9% of
-    // the states found, at best 10% fewer nodes for +59% instructions), nor
-    // skipping a branch's other value when the first died without its cell (1%
-    // fewer nodes). Nor remembering of each cell's value the lines its last proof
-    // of death went by and what they had left, the last four times: that knows
-    // again 18% of medium/18297's dead values and 6% of hard/3867's, for +1% and
-    // +9% instructions. Nor clauses, the few cells whose values made a value dead,
-    // learned from its settle's implications: the last eight of each value know
-    // two thirds of the dead ones again, but those are the settles whose lines
-    // are in the nearest cache, and learning takes 12k cycles (from every dead
-    // value medium/18297, hard/3867 and hard/23210 +40 to +70%, from one in 16 or
-    // 64 level). Nor such clauses for whole dead subtrees, resolved back to the
-    // branch (medium/18297 11% fewer of them, nodes level). Nor one in 4 of the
-    // rest instead of 16 (cycles over two sets of eight sampling seeds: hard/3867
-    // -4% and +6%, extreme/30254 -5% and level, easy_large/7382 +7%).
-    // What is left behind a line often comes to a subproblem counted before but on
-    // other lines, so there a state is also looked up and stored by its shape_key(),
-    // some 540 instructions for 14 lines. Over eight sampling seeds, instructions:
+    // hard/3867's): the search goes on with the other value in place. Of the
+    // states in such a row the table gets the first few and, by their key, one
+    // in 16 of the rest: with none of them hard/3867 has 22% more nodes, with
+    // all of them medium/18297 takes 6% more cycles, with one in 4 three puzzles
+    // -5 to +7%.
+    //
+    // Not shipped:
+    // - states of one node left out of the table: medium/38332 +22% nodes, hard/23210 +14%,
+    //   easy_large/7382 +12%, medium/18297 level;
+    // - a state looked up after the first turns of its settles, while its entry arrives:
+    //   medium/38332 +2 to +21% cycles, four others level or slower; the second value's
+    //   before the first is searched: medium/38332 +13%;
+    // - the next two to six cells of a row with one value dead proved from the same state,
+    //   then settled together: 97 in 100 are dead there too, but by a longer proof
+    //   (medium/18297 +41% lookups, hard/3867 +31%);
+    // - going on with the living value while the other's proof runs: hard/3867 +5 to +25%
+    //   cycles;
+    // - the 1 to 16 cells after a branch's tested before it, to settle the forced ones once:
+    //   medium/18297 up to 40% fewer nodes but +17 to +60% instructions, hard/3867 and
+    //   hard/23210 +60% and more;
+    // - giving a state up when the FULL cells of its first rows and columns cannot be as
+    //   many: 0.4% of medium/18297's states, 3% of hard/23210's;
+    // - the lines a dead state's proof needs, to know others by them: 9% of medium/18297's
+    //   states found, at best 10% fewer nodes for +59% instructions; skipping a branch's
+    //   other value when the first died without its cell: 1% fewer nodes;
+    // - the lines the last four proofs of a value's death went by: 18% of medium/18297's
+    //   dead values known again and 6% of hard/3867's, for +1% and +9% instructions;
+    // - clauses learned from dead values: two thirds of them known again, but by settles in
+    //   the nearest cache, and learning takes 12k cycles (medium/18297, hard/3867 and
+    //   hard/23210 +40 to +70%; from one in 16 or 64 level); for whole dead subtrees,
+    //   resolved back to the branch: nodes level.
+    //
+    // What is left behind a line often comes to a subproblem counted before on
+    // other lines, so there a state also goes by its shape_key(), some 540
+    // instructions for 14 lines. Over eight sampling seeds, instructions:
     // hard/3867 -15%, easy_large/36950 -32%, hard/23210 -10%, medium/38332 -5%,
-    // medium/18297 level, easy_large/40244 +3%. A table that evicts takes none of
-    // them: a state had two entries there, and the work of an entry, which each hit
-    // raises, told shape_asked() nothing (medium/38332 with a table of 4 MB:
-    // instructions +1%, cycles +4%). Not shipped: states of up to 48 lines
-    // (hard/3867 +1%); the shape alone where a line begins, without the state's own
-    // key (easy_large/36950 +37%, medium/38332 +16%); also within a row of values
-    // that leave one alive (level); mirrored shapes too, counted alone
-    // (easy_medium/12130 19% of its nodes, medium/38332 7%, others none).
+    // medium/18297 level, easy_large/40244 +3%. A table that evicts takes none,
+    // as a state has two entries there and the work of an entry, which each hit
+    // raises, tells shape_asked() nothing (medium/38332 with 4 MB: cycles +4%).
+    // Not shipped: states of up to 48 lines (hard/3867 +1%); the shape alone
+    // where a line begins (easy_large/36950 +37%, medium/38332 +16%); also
+    // within a row of values that leave one alive (level); mirrored shapes too,
+    // counted alone (easy_medium/12130 19% of its nodes, medium/38332 7%,
+    // others none).
     static constexpr int kShapeLines = 32;
     static constexpr double kShapeWorth = 64;  // lines of a key that one branch node saved pays for
     static constexpr double kShapeWindow = 1 << 17;
@@ -1680,8 +1632,8 @@ private:
                 if (g_debug_stats) ++g_stat_nodes;
                 if ((++st_.branch_nodes & 0xFFFF) == 0 && g_progress_interval > 0.0 && !(CREW && st_.helper != 0)) maybe_print_progress();
                 // Both values are settled before either is searched, the second
-                // in this node's frame: their entries of the state table,
-                // mostly in no cache, arrive meanwhile.
+                // in this node's frame: their entries of the state table arrive
+                // meanwhile.
                 copy(f, g, rg);
                 const std::uint64_t asked = asked_;
                 const unsigned ok = settle_both(settle_[0], g, settle_[1], f, row, col, rg);
@@ -1728,7 +1680,8 @@ private:
             if (latched) {
                 for (std::uint64_t n = st_.branch_depth - depth_at_entry; ; --n) {
                     st_.note_latched_subtree(total == 0);
-                    // The watchdog wants probing back: a large region is given back to it.
+                    // The watchdog wants probing back: a large region is given
+                    // back to it.
                     if (!st_.skip_probing && large_ && !st_.on_trial) {
                         st_.race_abort = true;
                         return false;
@@ -1748,13 +1701,12 @@ private:
     bool insert(StateTable::Key k, u128 count, std::uint64_t nodes) { return CREW ? st_.state_cache.insert_shared(k, count, nodes) : st_.state_cache.insert(k, count, nodes); }
     // The cell where a search last ended, both its values dead, often ends the
     // next one too, before the sweep gets there. False when it ends the search
-    // of frame f; with one value dead f goes on with the other. A test that
-    // ends no search is wasted, so an end pays for kEndPays tests, and out of
-    // credit one node in 64 has one. Over sampling seeds, instructions:
-    // medium/18297 -15%, hard/3867 and medium/38332 level, which without the
-    // credit take 12% and 24% more. Not shipped: the last 2, 4 or 8 such cells
-    // (medium/18297 -14%, -11%, -7%); branching on the cell instead of testing
-    // it (hard/3867 seven times the instructions).
+    // of frame f; with one value dead f goes on with the other. An end pays for
+    // kEndPays tests, and out of credit one node in 64 has one. Over sampling
+    // seeds, instructions: medium/18297 -15%, hard/3867 and medium/38332 level,
+    // which without the credit take 12% and 24% more. Not shipped: the last 2,
+    // 4 or 8 such cells (medium/18297 -14%, -11%, -7%); branching on the cell
+    // instead (hard/3867 seven times the instructions).
     static constexpr int kEndPays = 5;
     __attribute__((always_inline)) bool outlives_last_end(Frame& f, Frame& g, int& at, int& spare, const Region& rg) {
         if (credit_ < 0 && (++untested_ & 63) != 0) return true;
@@ -1777,8 +1729,8 @@ private:
         return false;
     }
 
-    // The two searches below a node that branched on a cell of `line`, in frames `full` and `empty`.
-    // The threads of a crew part here, each taking the values its own way round.
+    // `line`: of the cell branched on, for frames `full` and `empty`. The
+    // threads of a crew part here, each taking the values its own way round.
     template <bool CREW>
     bool branch(int full, int empty, int free, const Region& rg, u128& total, int line) {
         int first = 0;
@@ -1801,7 +1753,7 @@ private:
         return true;
     }
 
-    // Counts the regions of a node one by one: `first`, and those of the rows in `rest`.
+    // `first`, and the regions of the rows in `rest`.
     template <bool CREW>
     __attribute__((noinline)) bool split(int at, int spare, int free, const Region& first, Set rest, u128& total, const Region& rg) {
         const Frame f = frame(at);
@@ -1815,8 +1767,8 @@ private:
         for (std::size_t i = 0; i < parts.size() && total != 0; ++i) {
             ++st_.region_calls;
             st_.path_push(static_cast<char>('a' + (i & 15)));
-            // The regions share no line, so each is searched on the frame the
-            // one before it left.
+            // The regions share no line, so each goes on in the frame the one
+            // before it left.
             parts[i].base = _mm_sub_epi64(f.h->key, region_key(f, parts[i]));
             if (!node<CREW>(at, spare, free, parts[i])) return false;
             st_.path_pop();
@@ -1832,7 +1784,8 @@ private:
     static constexpr double kNear = 16, kApart = 6;
     static constexpr double kTuneGain = 0.95;  // a swap leaves at most this share of the states
     static constexpr std::size_t kPartners = 32;
-    // jump: an ancestor further up, so that few steps lead to any (Myers' skew-binary list).
+    // jump: an ancestor further up, so that few steps lead to any (Myers'
+    // skew-binary list).
     struct Ancestor { int parent, jump, depth; double weight; };
     int descend(int parent, double weight) {
         const Ancestor& p = lineage_[static_cast<std::size_t>(parent)];
@@ -1852,12 +1805,10 @@ private:
         }
         return a;
     }
-    // A state of a layer, reached from the searched state `parent`.
     struct Sample { StateTable::Key key; double weight; int parent; unsigned char* frame; Region rg; };
 
     using Layers = std::map<int, std::vector<Sample>>;  // by first unknown cell, in the sweep's order
     int layer_of(const Frame& f, int line) const { return order_.rank[line] * kMaxFastCells + mirrored(line, first_cell(f, line)); }
-    // Begins at the root alone.
     void sample_root(int dir) {
         salt_ = static_cast<std::uint64_t>(_mm_cvtsi128_si64(frame(0).h->key)) * 0xD6E8FEB86659FD93ULL;
         unsigned char* const root = slot();
@@ -1885,9 +1836,9 @@ private:
         free_.push_back(m);
     }
     // The states thought to be in the layers of the lines up to the `stop`th,
-    // which it searches, or `enough` of them.
-    // Not shipped: fetching the next sample's frame and state while one settles.
-    // Estimates take 15% of hard/3867's cycles, but that left them level.
+    // which it searches, or `enough` of them. Not shipped: fetching the next
+    // sample's frame and state while one settles (level, though estimates take
+    // 15% of hard/3867's cycles).
     double advance(int dir, int stop, double enough, std::size_t sampled) {
         double total = 0;
         while (!layers_.empty() && total <= enough && layers_.begin()->first / kMaxFastCells < stop) {
@@ -1927,7 +1878,6 @@ private:
         }
         return to;
     }
-    // Puts the samples where the order as it is now has them.
     void sort_layers(int dir) {
         Layers to;
         for (const auto& l : layers_) {
@@ -1956,18 +1906,17 @@ private:
     }
     // Joins the equal states of a layer, adds the number of states it is
     // thought to have to `total` and keeps `sampled` of them at most, each with
-    // a chance by its weight.
-    // Two samples of weights a and b whose last common ancestor has weight c
-    // are both there with a chance of c / ab, so where they meet they stand
-    // for ab / c such meetings. Near relatives meet all over a layer, and all
-    // its states shrink by them; far ones meet in a state that many paths
-    // lead to, and only that state does. With every meeting taken for a chance
-    // one hard/3867 was estimated 10 to 20 times too short in one direction.
-    // With more samples near relatives are told apart well enough to shrink
-    // their own state only, which matters where few states have most of the
-    // paths: log2 of the error from 256 samples 1.7 to 1.0 on insane/7785's regions.
-    // Not shipped: kApart growing with the samples, to 9 at 2048
-    // (extreme/2712 +18% instructions over three sampling seeds).
+    // a chance by its weight. Two samples of weights a and b whose last common
+    // ancestor has weight c are both there with a chance of c / ab, so where
+    // they meet they stand for ab / c such meetings. Near relatives meet all
+    // over a layer, and all its states shrink by them; far ones meet in a state
+    // that many paths lead to, and only that state does. With every meeting
+    // taken for a chance one hard/3867 was estimated 10 to 20 times too short
+    // in one direction. With more samples near relatives shrink their own state
+    // only, which matters where few states have most of the paths: log2 of the
+    // error from 256 samples 1.7 to 1.0 on insane/7785's regions. Not shipped:
+    // kApart growing with the samples, to 9 at 2048 (extreme/2712 +18%
+    // instructions over three sampling seeds).
     std::vector<Sample> sample(std::vector<Sample> in, double& total, std::size_t sampled) {
         std::sort(in.begin(), in.end(), [](const Sample& a, const Sample& b) { return a.key.a != b.key.a ? a.key.a < b.key.a : a.key.b < b.key.b; });
         std::vector<Sample> out;
@@ -1979,7 +1928,6 @@ private:
             s.weight = 0;
             for (std::size_t j = i; j < end; ++j) {
                 double popular = 1;
-                // Of many partners kPartners, evenly spread, stand for all.
                 const std::size_t others = end - i - 1, asked = std::min(others, kPartners);
                 const double each = asked == 0 ? 0 : static_cast<double>(others) / static_cast<double>(asked);
                 for (std::size_t t = 0; t < asked; ++t) {
@@ -2010,9 +1958,9 @@ private:
         return out;
     }
 
-    // The key of what a state comes to: its lines and their open cells go by
-    // their places among each other alone, so that it is the same wherever on
-    // the board they lie. component() has just gone over the frame.
+    // Lines and open cells go by their places among each other alone, so that
+    // the key is the same wherever on the board they lie. component() has just
+    // gone over the frame.
     StateTable::Key shape_key(const Frame& f, const Region& rg) const {
         const Set lines[2] = {f.h->live[0] & rg.lines[0], f.h->live[1] & rg.lines[1]};
         __m128i sum = _mm_setzero_si128();
@@ -2033,7 +1981,6 @@ private:
         }
         return StateTable::normalize(static_cast<std::uint64_t>(_mm_cvtsi128_si64(sum)), static_cast<std::uint64_t>(_mm_extract_epi64(sum, 1)));
     }
-    // The open cells that a line the sweep crosses has in `lines`.
     Set open_across(const Frame& f, int i, const Set& lines) const {
         Set open;
 #ifdef __AVX512F__
@@ -2054,7 +2001,6 @@ private:
         const __m128i k = _mm_sub_epi64(f.h->key, rg.base);
         return StateTable::normalize(static_cast<std::uint64_t>(_mm_cvtsi128_si64(k)), static_cast<std::uint64_t>(_mm_extract_epi64(k, 1)));
     }
-    // What the next node on frame f asks the line table for first.
     __attribute__((always_inline)) void prefetch_next(const Frame& f, const Region& rg) const {
         const Set left = f.h->live[along_] & rg.lines[along_];
         if (!left.any()) return;
@@ -2068,7 +2014,6 @@ private:
     }
     __attribute__((always_inline)) void prefetch_state(const Frame& f, const Region& rg) const { st_.state_cache.prefetch(state_key(f, rg)); }
 
-    // What a region's lines add to the key.
     static __m128i region_key(const Frame& f, const Region& rg) {
         __m128i sum = _mm_setzero_si128();
         for (int s = 0; s < 2; ++s)
@@ -2142,8 +2087,8 @@ private:
     std::unique_ptr<std::uint64_t[], FreeDeleter> kept_;  // their boards, fixpoint_words_ each
     std::size_t fixpoint_words_ = 0;
 
-    // What sweeps alone use of a size, behind the rest: puzzles that never sweep
-    // take no pages for it. In a union, what init_sweeps() makes.
+    // What sweeps alone use, behind the rest: puzzles that never sweep take no
+    // pages for it. In a union, what init_sweeps() makes.
     int orders_[4][kMaxFastCells];     // the board's lines by direction, as a sweep takes them
     union { Order order_; };                      // of the direction under way
     alignas(64) std::uint64_t open_[64];  // the lines component() has gone over, by their open cells (AVX-512 alone)

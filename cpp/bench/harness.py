@@ -22,7 +22,7 @@ NONO = os.path.join(os.path.dirname(ROOT), "nonograms")
 SOLVER = os.path.join(ROOT, "solver")
 RUN = os.path.join(ROOT, "bench", "run.sh")
 
-# Gate: run to completion, verify exact count + strategy. Keep total < ~30s.
+# Keep the total under ~30s.
 GATE = [
     "easy_large/3250", "easy_large/3162", "easy_large/3094", "easy_large/2606",
     "easy_large/2040", "easy_large/2403", "easy_large/3371", "easy_large/1837",
@@ -30,7 +30,7 @@ GATE = [
     "easy_medium/108", "easy_large/3163",
     "easy_large/10242",
 ]
-# Bench: timing targets. (path, extra_args)
+# (path, extra_args)
 BENCH = [
     ("easy_medium/108", []),       # enumeration, 564k solutions
     ("easy_large/3163", []),      # single-solution deep backtrack
@@ -71,9 +71,8 @@ def do_gate(extra=(), isolated=True):
     for p in GATE:
         gn, gs = golden(p)
         n, s, t = run(p, extra, isolated)
-        # --anytime keeps lookahead probing on, so the strategy it reports may
-        # legitimately differ from the golden (default-mode) one; the solution
-        # count never may.
+        # --anytime keeps probing on, so its strategy may differ from the golden
+        # one; the solution count never may.
         good = (n == gn and (s == gs or extra))
         ok = ok and good
         print(f"  [{'OK ' if good else 'FAIL'}] {p:22s} n={n} (gold {gn}) strat={s} (gold {gs})  {t:.3f}s")

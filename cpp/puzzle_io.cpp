@@ -17,14 +17,13 @@ namespace {
 // std::isspace of the C locale.
 bool is_space(char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
 
-// Strip leading and trailing ASCII whitespace (mirrors Python str.strip()).
+// As Python's str.strip().
 std::string_view strip(std::string_view s) {
     while (!s.empty() && is_space(s.front())) s.remove_prefix(1);
     while (!s.empty() && is_space(s.back())) s.remove_suffix(1);
     return s;
 }
 
-// Parse a whitespace-separated list of ints. Throws on malformed tokens.
 std::vector<int> parse_ints(std::string_view line) {
     std::vector<int> out;
     out.reserve(line.size() / 2 + 1);
@@ -57,8 +56,8 @@ std::vector<int> parse_ints(std::string_view line) {
     return out;
 }
 
-// The whole file. Not by a stream: the stream library doubles the program's
-// size and sets up its locales at every start, an eighth of a small puzzle's run.
+// Not by a stream: the stream library doubles the program's size and sets up its
+// locales at every start, an eighth of a small puzzle's run.
 std::string read_file(const std::string& path) {
     std::FILE* const f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) throw std::runtime_error(path + ": " + std::strerror(errno));
@@ -71,11 +70,7 @@ std::string read_file(const std::string& path) {
     return text;
 }
 
-// "Fits" check matching lines.check_line in Python:
-//   1-element clue: clue[0] <= size
-//   multi-element:  sum(clue) + len(clue) - 1 <= size
-//   empty clue: trivially fits (we never enter the multi-element branch
-//   negatively: -1 vs unsigned size_t needs care).
+// As lines.check_line in Python.
 bool clue_fits(const std::vector<int>& clue, std::size_t size) {
     if (clue.empty()) {
         return true;
@@ -104,9 +99,8 @@ std::string misfit(const char* kind, const std::vector<std::vector<int>>& clues,
 PuzzleClues load_clues(const std::string& path) {
     const std::string text = read_file(path);
 
-    // Mirror the Python parser exactly: accumulate into a local "cols"
-    // vector, swap with "rows" on each '---'. Net result for a file with
-    // a single '---': first section ends up in rows, second in cols.
+    // As the Python parser: every '---' swaps the two, so with a single one the
+    // first section ends up in rows, the second in cols.
     std::vector<std::vector<int>> rows;
     std::vector<std::vector<int>> cols;
 
