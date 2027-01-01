@@ -4,12 +4,14 @@
     "ubuntu-latest-py3.15": {
       "cpp/bench/test_docs.py": [
         0.36,
-        3.54
+        3.54,
+        3.42
       ],
       "cpp/bench/test_harvest.py": [
         16.62,
         21.47,
-        12.45
+        12.45,
+        12.05
       ],
       "cpp/bench/test_python_solver.py": [
         5.7,
