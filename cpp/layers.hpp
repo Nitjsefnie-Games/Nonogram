@@ -259,7 +259,7 @@ private:
         return y;
     }
 
-    static constexpr std::size_t kMinSlots = 1024, kMostSlots = 1 << 24;  // 64 MiB, and up to three times 128 MiB of keys
+    static constexpr std::size_t kMinSlots = 1024, kMostSlots = 1 << 25;  // 128 MiB, and up to three times 256 MiB of keys
     static constexpr unsigned kWaiting = 32;
 
     // The keys are in the order they were met. The table has their places there,
@@ -268,7 +268,8 @@ private:
     // thirds to five sixths empty on hard/3867, that takes 45% more cycles. They must
     // not be read by their hash: those of the next line, each one of them plus one of
     // a few sums, would then pile up in the table.
-    static constexpr int kTagBits = 8;
+    static constexpr int kTagBits = 7;
+    static_assert(kMostSlots <= 1ULL << (32 - kTagBits), "a key's place runs into the tag");
     std::uint32_t tag(std::uint64_t hash) const { return static_cast<std::uint32_t>(hash >> (to_shift_ - 32)) & ~0U << (32 - kTagBits); }
     void make_places(std::size_t n) {
         places_.assign(n, 0);
