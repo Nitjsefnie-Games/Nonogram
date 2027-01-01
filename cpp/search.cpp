@@ -371,6 +371,11 @@ constexpr double kSpread[] = {2.0, 1.4, 0.9};
 // ahead. The samples count the paths to a state, not the states, so this holds only
 // where few states are met again: with fewer than one lookup in kTuneRare a hit.
 // Instructions over eight sampling seeds: medium/18297 -24%, easy_large/40244 -4%.
+// The tuned direction keeps its estimate if the next one is higher, as tuning only
+// shortens it: 32 samples can come out five times too high, and another direction
+// then runs for most of a sweep (medium/18297 -8% over 28 seeds, two others level;
+// the mean of the two +3%, and 128 samples +50%, as those are weighed otherwise
+// than the other directions' 32).
 // Not shipped: tuning whatever the hits (hard/3867 2.4 times the nodes,
 // medium/38332 1.8 times); the line with the fewest open cells or fillings among
 // the next two to six (medium/18297 down to -21%, but hard/23210 2.4 to 6.6 times);
@@ -2703,7 +2708,7 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
                 const int dir = static_cast<int>(std::min_element(cost, cost + 4) - cost);
                 const bool tuned = sweeper->tune(dir, kTuneSampled);
                 state.tuned += state.branch_nodes - untuned;
-                if (tuned) cost[dir] = sweeper->estimate(dir, HUGE_VAL);
+                if (tuned) cost[dir] = std::min(cost[dir], sweeper->estimate(dir, HUGE_VAL));
             }
         }
         spent = static_cast<double>(state.branch_nodes - before);
