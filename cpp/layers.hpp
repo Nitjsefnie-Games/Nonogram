@@ -41,14 +41,7 @@ public:
             sides_[0].crossings.push_back(crossing(cross[c], static_cast<int>(c), n, along, false));
         }
         bound_ = fits_ ? most_keys(along, lines_, sides_[0].crossings, most) : HUGE_VAL;
-        if (bound_ > most) return;
-        for (std::size_t c = 0; c < cross.size(); ++c)
-            if (cross[c].open != 0) sides_[1].crossings.push_back(crossing(cross[c], static_cast<int>(c), n, along, true));
-        for (Side& s : sides_) {
-            for (std::size_t t = 0; t < lines_.size(); ++t) fits_ = fits_ && places(s.crossings, t).back().byte < kPlanes;
-            s.from.push_back(Key{0, 1});
-        }
-        ways_ = lines_.empty();
+        if (bound_ <= most) cross_ = cross;
     }
 
     // No fewer keys than it can meet: those whose crossing lines have as many of
@@ -57,12 +50,20 @@ public:
     std::uint64_t fillings() const { return fillings_; }
     std::uint64_t keys() const { return keys_; }  // met so far
 
-    // False when it takes more than `most` fillings, or a table gets too large; there
-    // is no going on then.
+    // Once, where bound() is not past `most`. False when it takes more than `most`
+    // fillings, or a key or a table gets too large; there is no going on then.
     // The end that is thought to have the less to do takes the next line. The fillings
     // of the last one are only looked up among the other end's keys, as most go with
     // none of them.
     bool run(std::uint64_t most) {
+        for (std::size_t c = 0; c < cross_.size(); ++c)
+            if (cross_[c].open != 0) sides_[1].crossings.push_back(crossing(cross_[c], static_cast<int>(c), static_cast<int>(along_.size()), along_, true));
+        for (Side& s : sides_) {
+            for (std::size_t t = 0; t < lines_.size(); ++t)
+                if (places(s.crossings, t).back().byte >= kPlanes) return false;
+            s.from.push_back(Key{0, 1});
+        }
+        ways_ = lines_.empty();
         most_ = most;
         bool last = false;
         for (on_ = 0; !lines_.empty() && on_ < 2; ++on_) look_ahead();
@@ -118,7 +119,36 @@ private:
     // cell, -1 for none, and the unknown cells among the lines taken before that
     // it has FULL.
     struct Step { int empty = -1, full = -1, before = -1; };
-    struct Crossing { int cell = 0; std::vector<std::vector<Step>> steps; std::vector<bool> open; };  // cell: its place on the lines taken; open: whether it is unknown there
+    // Those of each line taken, one after the other from the last line on.
+    class Steps {
+    public:
+        struct Of {
+            Step *first, *last;
+            Step* begin() const { return first; }
+            Step* end() const { return last; }
+            std::size_t size() const { return static_cast<std::size_t>(last - first); }
+            bool empty() const { return first == last; }
+            Step& operator[](std::size_t s) const { return first[s]; }
+        };
+        explicit Steps(std::size_t lines = 0) { begins_.reserve(lines + 1); all_.reserve(8 * lines); }
+        std::size_t size() const { return begins_.size() - 1; }
+        bool empty() const { return size() == 0; }
+        Of operator[](std::size_t t) { return {all_.data() + begins_[size() - 1 - t], all_.data() + begins_[size() - t]}; }
+        Of operator[](std::size_t t) const { return const_cast<Steps&>(*this)[t]; }
+        // To the line before the others, its place among its own.
+        int add(const Step& step) {
+            const std::size_t first = static_cast<std::size_t>(begins_.back());
+            std::size_t s = first;
+            while (s < all_.size() && (all_[s].empty != step.empty || all_[s].full != step.full)) ++s;
+            if (s == all_.size()) all_.push_back(step);
+            return static_cast<int>(s - first);
+        }
+        void close() { begins_.push_back(static_cast<int>(all_.size())); }
+    private:
+        std::vector<Step> all_;
+        std::vector<int> begins_{0};
+    };
+    struct Crossing { int cell = 0; Steps steps; std::uint64_t open = 0; };  // cell: its place on the lines taken; open: whether it is unknown there
 
     // States that leave the same choices are one.
     static Crossing crossing(const Line& l, int cell, int n, const std::vector<Line>& along, bool back) {
@@ -130,13 +160,11 @@ private:
             const std::uint64_t r = reached[k];
             reached[k + 1] = (may(k, false) ? (r & clue.gaps) | (r & clue.ends) << 1 : 0) | (may(k, true) ? (r & clue.filled()) << 1 : 0);
         }
-        Crossing c;
-        c.cell = cell;
+        Crossing c{cell, Steps(static_cast<std::size_t>(n)), 0};
         int after[64], state[64];
         for (int s = 0; s < clue.states; ++s) after[s] = (clue.accepting() >> s & 1) != 0 ? 0 : -1;
         for (int k = n - 1; k >= 0; --k) {
             std::fill_n(state, clue.states, -1);
-            std::vector<Step> steps;
             const bool taken = along[static_cast<std::size_t>(place(k))].open != 0;
             for (std::uint64_t m = reached[k]; m != 0; m &= m - 1) {
                 const int s = __builtin_ctzll(m);
@@ -148,23 +176,19 @@ private:
                     state[s] = std::max(step.empty, step.full);
                     continue;
                 }
-                const auto same = std::find_if(steps.begin(), steps.end(), [&](const Step& o) { return o.empty == step.empty && o.full == step.full; });
-                state[s] = static_cast<int>(same - steps.begin());
-                if (same == steps.end()) steps.push_back(step);
+                state[s] = c.steps.add(step);
             }
             std::copy_n(state, clue.states, after);
             if (!taken) continue;
-            c.steps.push_back(std::move(steps));
-            c.open.push_back((l.open >> place(k) & 1) != 0);
+            c.steps.close();
+            c.open = c.open << 1 | (l.open >> place(k) & 1);
         }
-        std::reverse(c.steps.begin(), c.steps.end());
-        std::reverse(c.open.begin(), c.open.end());
         if (!c.steps.empty() && !c.steps[0].empty()) c.steps[0][0].before = 0;
         for (std::size_t t = 0; t + 1 < c.steps.size(); ++t) {
             for (const Step& s : c.steps[t]) {
                 if (s.before < 0) continue;
                 if (s.empty >= 0) c.steps[t + 1][static_cast<std::size_t>(s.empty)].before = s.before;
-                if (s.full >= 0) c.steps[t + 1][static_cast<std::size_t>(s.full)].before = s.before + c.open[t];
+                if (s.full >= 0) c.steps[t + 1][static_cast<std::size_t>(s.full)].before = s.before + static_cast<int>(c.open >> t & 1);
             }
         }
         return c;
@@ -172,14 +196,15 @@ private:
     static double most_keys(const std::vector<Line>& along, const std::vector<int>& lines, const std::vector<Crossing>& crossings, double most) {
         double all = 0;
         std::size_t filled = 0;
-        std::vector<double> keys, more;  // by those FULL so far
+        std::vector<double> keys, more;  // by those FULL so far, of which more than `filled` are not asked for
         for (std::size_t t = 0; t < lines.size(); ++t) {
             keys.assign(1, 1.0);
             for (const Crossing& c : crossings) {
-                more.assign(keys.size() + t, 0.0);
-                for (const Step& s : c.steps[t])
-                    if (s.before >= 0)
-                        for (std::size_t k = 0; k < keys.size(); ++k) more[k + static_cast<std::size_t>(s.before)] += keys[k];
+                more.assign(std::min(keys.size() + t, filled + 1), 0.0);
+                for (const Step& s : c.steps[t]) {
+                    const std::size_t by = s.before < 0 ? more.size() : static_cast<std::size_t>(s.before);
+                    for (std::size_t k = by; k < std::min(keys.size() + by, more.size()); ++k) more[k] += keys[k - by];
+                }
                 keys.swap(more);
             }
             if (filled < keys.size()) all += keys[filled];
@@ -747,7 +772,7 @@ private:
             crossings[c].states = states(other.crossings[c], other.at);
             way(ways[0], from[c].byte, to[c].byte, c);
             way(ways[1], from[c].byte, side.crossings[c].cell >> 3, c);
-            const std::vector<std::vector<Step>>&ahead = side.crossings[c].steps, &back = other.crossings[c].steps;
+            const Steps &ahead = side.crossings[c].steps, &back = other.crossings[c].steps;
             std::vector<std::uint64_t> with{1}, before;  // the other end's states that go with each
             for (std::size_t t = n; --t > side.at; with.swap(before)) {
                 before.assign(ahead[t].size(), 0);
@@ -845,7 +870,7 @@ private:
         return as;
     }
 
-    std::vector<Line> along_;
+    std::vector<Line> along_, cross_;
     int cells_;
     std::vector<int> lines_;  // those with unknown cells
     Side sides_[2];  // from the first line, and from the last

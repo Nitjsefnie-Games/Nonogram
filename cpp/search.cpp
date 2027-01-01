@@ -2703,7 +2703,7 @@ bool count_layers(SolveState& state, double nodes) {
     if (most < kMostKeys) return false;
     const std::vector<LayerCount::Line> rows = state.sweeper->lines(0), cols = state.sweeper->lines(1);
     if (rows.empty() || cols.empty()) return false;
-    LayerCount by_rows(rows, cols, most), by_cols(cols, rows, most);
+    LayerCount by_rows(rows, cols, most), by_cols(cols, rows, std::min(most, by_rows.bound()));
     LayerCount& layers = by_rows.bound() <= by_cols.bound() ? by_rows : by_cols;
     if (layers.bound() > most) return false;
     u128 count = 0;
