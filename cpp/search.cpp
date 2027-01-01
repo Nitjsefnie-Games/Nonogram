@@ -316,10 +316,11 @@ constexpr int kSmallNoProbe = 47;
 // sweeping a root of so few cells whole instead of branching on it once
 // (instructions over 4 to 8 seeds: medium/38332 +17%, easy_medium/38583 -40%, seven
 // others within 10%). Not built: sweeping from both ends to a line where the states
-// of the two sides are joined. By estimates from 2048 samples, before the cost of
-// the join, it would save nothing on extreme/2712, medium/18297 and hard/23210, 7%
-// of hard/3867's nodes, a fifth to a quarter of extreme/30254's and insane/7785's
-// and half of medium/38332's.
+// of the two sides are joined. Both ways a sweep has about as many states at a line,
+// and most of them at the same one: counted exactly, before the cost of the join, it
+// would save none of hard/3867's and extreme/30254's nodes, 2% of insane/7785's and
+// 3% of medium/38332's. Nor do stronger keys: of the states that begin a line on
+// medium/38332 98 in 100 leave another set of fillings than any other there.
 constexpr int kSweepBelow = 250;
 constexpr int kSweepRace = 2000;
 // Where states are met again (see kTuneRare), the direction that won last first
@@ -345,6 +346,11 @@ constexpr double kSweepAgain = 0.5, kSweepAgainMost = 100000;
 // twice the instructions over 6 seeds, hard/23210 -4% over 20, medium/18297 -1%
 // over 24).
 constexpr double kSweepLoyal = 1.4, kSweepHold = 4.0;
+// Before the estimates a small region is counted line by line instead: for at most
+// kMostFillings, kLayersNode of which take about as long as a branch node. Not
+// shipped: one on trial too, as none was small enough (+1 to +5% instructions on
+// eight puzzles).
+constexpr std::uint64_t kLayersNode = 32, kMostFillings = 10000000;
 constexpr double kSweepStep = 1.2;  // a direction's next run takes it to this many times the nodes it had, at least
 constexpr double kSweepFirst = 0.25;  // and its first to this share of its estimate
 // An estimate stops at this many times the least so far. Over four sampling seeds
@@ -2639,6 +2645,7 @@ void revert_branch(Picture& pic,
 }
 
 #include "odds.hpp"
+#include "layers.hpp"
 #include "sweep.hpp"
 
 void make_sweeper(SolveState& state, int key_words, const std::vector<const LineSpec*>& rows, const std::vector<const LineSpec*>& cols) {
@@ -2652,6 +2659,27 @@ void make_sweeper(SolveState& state, int key_words, const std::vector<const Line
 }
 
 #include "crew.hpp"
+
+// Counts the region that the sweeper has loaded line by line (see LayerCount), from
+// the end the last sweep began at. False when that is thought to take too long.
+// Not shipped: the direction that a sample of the keys thinks best, as it misses most
+// of their meetings (100 to 1000 times too many keys); first looking whether each
+// line ahead still has a filling (easy_medium/8424 1.6M keys instead of 3.5M, but
+// its sweep has 64k nodes).
+bool count_layers(SolveState& state, int sweep_dir) {
+    const std::vector<LayerCount::Line> rows = state.sweeper->lines(0), cols = state.sweeper->lines(1);
+    if (rows.empty() || cols.empty()) return false;
+    LayerCount by_rows(rows, cols, sweep_dir == 1), by_cols(cols, rows, sweep_dir == 3);
+    LayerCount& layers = by_rows.bound() <= by_cols.bound() ? by_rows : by_cols;
+    if (layers.bound() > LayerCount::kMostKeys) return false;
+    std::uint64_t count = 0;
+    const bool done = layers.run(kMostFillings) && layers.count(count);
+    state.branch_nodes += layers.fillings() / kLayersNode;
+    if (!done) return false;
+    state.result = count;
+    state.sweeper->counted(count, layers.fillings() / kLayersNode);
+    return true;
+}
 
 // Counts the current region by a sweep: first in the direction that won last (see
 // kSweepAgain), then by estimates of all four, which take turns (see kSweepLoyal).
@@ -2741,6 +2769,11 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
     };
     const auto rare = [&] { return static_cast<double>(state.state_hits) * kTuneRare < static_cast<double>(state.state_lookups); };
     bool over = ends(state.sweep_pref, std::max<double>(g_sweep_race, rare() ? 0 : std::min(kSweepAgain * state.last_sweep, kSweepAgainMost)));
+    if (!over && !trial && sweeper && count_layers(state, state.sweep_pref)) {
+        over = true;
+        g_explored_mass = mass + half_pow(static_cast<std::uint64_t>(depth)) * scale;
+        if (region_row.empty()) state.solutions_found += static_cast<int>(std::min<u128>(state.result, 2));
+    }
     double cost[4] = {};  // the nodes each direction is thought to take
     double spent = 0;  // those the last estimates took
     if (!over) {

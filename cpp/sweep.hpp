@@ -196,6 +196,10 @@ public:
     virtual void load(const Picture& pic) = 0;
     // The parts of that region, the largest first, or none when it is one.
     virtual std::vector<RegionPart> parts(const Picture& pic) const = 0;
+    // Its rows or columns for LayerCount; none when they are too long for it.
+    virtual std::vector<LayerCount::Line> lines(int s) const = 0;
+    // The table gets that region's count, found otherwise than by run().
+    virtual void counted(u128 count, std::uint64_t nodes) = 0;
     // Counts it in state.sweep_dir's direction into state.result; false when
     // stopped.
     virtual bool run() = 0;
@@ -430,6 +434,22 @@ public:
         });
         std::sort(parts.begin(), parts.end(), [](const RegionPart& a, const RegionPart& b) { return a.unknown > b.unknown; });
         return parts;
+    }
+
+    std::vector<LayerCount::Line> lines(int s) const override {
+        std::vector<LayerCount::Line> lines;
+        if (LW > 1 || n_[1 - s] > LayerCount::kMaxCells) return lines;
+        const std::vector<char>& in = s == 0 ? st_.region_row : st_.region_col;
+        for (int i = 0; i < n_[s]; ++i) {
+            const BlockSpec& clue = (*specs_[s])[static_cast<std::size_t>(i)]->blocks;
+            if (!clue.takes(n_[1 - s])) return {};
+            const LineCells<LW>& c = root_cells_[s][i];
+            lines.push_back(LayerCount::Line{clue.len, clue.blocks, in.empty() || in[static_cast<std::size_t>(i)] ? c.unknown.w[0] : 0, c.full.w[0]});
+        }
+        return lines;
+    }
+    void counted(u128 count, std::uint64_t nodes) override {
+        st_.state_evictions += st_.state_cache.insert_any(StateTable::normalize(static_cast<std::uint64_t>(_mm_cvtsi128_si64(root_key_)), static_cast<std::uint64_t>(_mm_extract_epi64(root_key_, 1))), count, nodes);
     }
 
     bool run() override {

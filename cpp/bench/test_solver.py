@@ -108,6 +108,12 @@ def test_sweep_odds(tmp_path):
     assert passes(binary)
 
 
+def test_layer_count(tmp_path):
+    binary = str(tmp_path / "layers_test")
+    assert passes("g++", "-O2", "-march=native", "-std=c++17", "cpp/bench/layers_test.cpp", "-o", binary)
+    assert passes(binary)
+
+
 def test_probe_order(tmp_path):
     binary = str(tmp_path / "probe_order_test")
     assert passes("g++", "-O2", "-std=c++17", "cpp/bench/probe_order_test.cpp", "-o", binary)
