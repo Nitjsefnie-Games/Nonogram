@@ -482,6 +482,23 @@ constexpr double kTrialHopeless = 4.0;
 // medium/18297 2%.
 constexpr double kTrialHalves = 20.0;
 constexpr std::uint64_t kTrialStart = 10000;
+// By the same measure a branch is chosen in count mode while kDeadShare times as many
+// branch values had no solution as had one, from kDeadChildren such on: the cell
+// whose two halves are thought to take the fewest nodes together. Elsewhere it is the
+// cell whose lesser probe settles the most, as living states are counted in both
+// halves. Instructions over 8 sampling seeds: easy_large/27174 -67%, medium/18297
+// -37%, hard/30532 -10%, easy_large/40244 +3%, easy_large/32291 2.2 times. Not
+// shipped (over 6 or 8 draws of ties): everywhere, hard/30532 2.5 times, easy_large/7382
+// +40%; 15 cells instead of kTrialHalves easy_large/27174 +74%, 25 and 30
+// medium/18297 +17% and +28%; a share of 3 or 30 medium/18297 +6% and +16%;
+// fills in bits of the lines' fillings lost (easy_large/27174 3 to 33 times the
+// branches); ending a pass once 70% of its cells in a row settled nothing
+// (medium/18297 3.3 times).
+constexpr std::uint64_t kDeadChildren = 8, kDeadShare = 10;
+// That sum as a number of cells, at most the lesser of the two fills.
+inline double dead_score(int a, int b) {
+    return std::min(a, b) - kTrialHalves * std::log2(1 + std::exp2(-std::abs(a - b) / kTrialHalves));
+}
 std::uint64_t g_stat_race_roots = 0, g_stat_race_ran = 0;
 
 // NONOGRAM_BRANCH_K=<k> (stats build only): score branch cells by k*min - max. 4-8
@@ -1549,6 +1566,9 @@ struct SolveState {
     std::uint64_t trial_spent = 0;   // branch nodes of the trials given up
     std::uint64_t trials = 0, trials_won = 0;
     std::uint64_t trial_nodes[2] = {};  // branch nodes of the trials that ended, by whether the region had a solution
+    std::uint64_t children[2] = {};     // branch values searched, by whether they had a solution
+    // Whether the search mostly proves that there is none (see dead_score()).
+    bool proves_dead() const { return children[0] >= kDeadChildren && children[0] >= kDeadShare * children[1]; }
     std::uint64_t useful_work() const { return probe_work + branch_nodes - trial_spent; }
     bool skip_probing = false;
     // Dead-work watchdog for the latched (no-probing) mode. A low yield of
@@ -2926,6 +2946,7 @@ Pass probe_board(const std::vector<const LineSpec*>& mapped_rows, const std::vec
         return i;
     };
     const bool by_larger = state.keep_probing || g_branch_max;  // as the branch cell is chosen
+    const bool dead = state.proves_dead() && !by_larger;
     int best = -1, best_row = 0, best_col = 0;                  // the highest score of a cell still unknown
     Pass pass = Pass::kQuiet;
     for (int i = take(); i >= 0;) {
@@ -2940,7 +2961,8 @@ Pass probe_board(const std::vector<const LineSpec*>& mapped_rows, const std::vec
         // -4.4%, hard/23210 level.
         const bool agree = f.agree && state.count_mode && state.used_backtrack;
         if (full && empty && !agree) {
-            const int score = by_larger ? std::max(f.full, f.empty) : std::min(f.full, f.empty);
+            int score = by_larger ? std::max(f.full, f.empty) : std::min(f.full, f.empty);
+            if (dead && score > best) score = static_cast<int>(dead_score(f.full, f.empty));
             if (score > best) { best = score; best_row = row; best_col = col; }
             i = after;
             continue;
@@ -3662,7 +3684,8 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
         int best_pixels = -1;
         int best_other = INT_MAX;          // the larger probe fill of the best cell
         int best_lo = -1;                  // the smaller one (NONOGRAM_ANYTIME_TB experiment)
-        double best_score = -HUGE_VAL;     // NONOGRAM_BRANCH_K experiment only
+        double best_score = -HUGE_VAL;     // with balance_k or proves_dead() only
+        const bool proves_dead = state.proves_dead();
         bool have_best = false;
         // Forced cells are committed in place; the node restarts once, at the
         // end of a pass that committed any.
@@ -3778,8 +3801,8 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
                 better = hi > best_pixels;
                 if (g_anytime_tb == 1) better = better || (hi == best_pixels && lo > best_lo);
                 if (g_anytime_tb == 2) better = better || (hi == best_pixels && lo < best_lo);
-            } else if (state.balance_k > 0.0) {
-                const double sc = state.balance_k * lo - hi;
+            } else if (state.balance_k > 0.0 || proves_dead) {
+                const double sc = state.balance_k > 0.0 ? state.balance_k * lo - hi : lo > best_score ? dead_score(lo, hi) : lo;
                 better = sc > best_score;
                 if (better) best_score = sc;
             } else {
@@ -3907,6 +3930,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
             return false;
         }
         subtree_total += state.result;
+        if (state.count_mode) ++state.children[state.result != 0];
         g_counted_so_far += state.result;  // a finished child; taken back when this node returns its own total
         // A child that branched has accounted for its own subtree; only a leaf
         // child is added here.
