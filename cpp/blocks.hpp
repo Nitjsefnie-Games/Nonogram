@@ -14,8 +14,8 @@ template <int W>
 struct Cells {
     std::uint64_t w[W] = {};
     static Cells below(int n) { Cells c; for (int i = 0; i < W; ++i) c.w[i] = ~0ULL; return c.below_only(static_cast<unsigned>(n)); }
-    // Built in registers: a set changed word by word in memory and then read
-    // as one vector waits for the store queue.
+    // Built in registers: a set changed word by word in memory and then read as
+    // one vector waits for the store queue.
     static Cells only(int i) {
         Cells c;
         c.w[0] = W == 1 || i < 64 ? 1ULL << (i & 63) : 0;
@@ -28,7 +28,6 @@ struct Cells {
     int count() const { int n = 0; for (const std::uint64_t x : w) n += __builtin_popcountll(x); return n; }
     bool has(int i) const { return (w[W == 1 ? 0 : i >> 6] >> (i & 63)) & 1; }
     void add(int i) { w[W == 1 ? 0 : i >> 6] |= 1ULL << (i & 63); }
-    // The members below n.
     Cells below_only(unsigned n) const {
         Cells c;
         c.w[0] = _bzhi_u64(w[0], n);
@@ -43,26 +42,25 @@ struct Cells {
 #undef EACH_WORD
 };
 
-// The line solver for lines of up to 126 cells, by clue block instead of by
-// cell: a word holds a set of cells or of boundaries between cells, so a block
-// takes a few shifts wherever it can stand (LineSpec and solve_line_batch in
-// lines.hpp serve the other lines). W: 1 for lines of up to 62 cells, else 2.
+// The line solver for lines of up to 126 cells, by clue block instead of by cell,
+// with a word for a set of cells or of boundaries between cells (LineSpec and
+// solve_line_batch in lines.hpp serve the other lines). W: 1 for lines of up to 62
+// cells, else 2.
 struct BlockSpec {
     static constexpr int kMaxCells = 126;
     static constexpr int kMaxBlocks = 64;
     static constexpr int words(int n) { return n <= 62 ? 1 : 2; }
     // The lengths, then zeros: a load of eight from any block on stays inside.
-    // In bytes, and apart with those of the other clues: a page of memory less
-    // to fault in for every thirty lines.
+    // In bytes and apart with those of the other clues, for fewer page faults.
     const unsigned char* len = nullptr;
     int blocks = 0;
     int longest = 1;
-    // solve() takes the clue: not one that fits no such line, nor one with
-    // a 0 beside other blocks, which the automaton reads as a wider gap, nor a
+    // solve() takes the clue: not one that fits no such line, nor one with a 0
+    // beside other blocks, which the automaton reads as a wider gap, nor a
     // block a shift of one word cannot pass.
     bool usable = false;
 
-    // The zeroed room that a clue takes for len and before_.
+    // The zeroed bytes that a clue takes for len and before_.
     static std::size_t room(const std::vector<int>& clue) { return 2 * clue.size() + 9; }
 
     BlockSpec() = default;
@@ -81,14 +79,13 @@ struct BlockSpec {
     }
     bool takes(int n) const { return usable && n <= kMaxCells; }
 
-    // What a line's unknown cells are left with: those both FULL and EMPTY in
-    // some filling, and those FULL in one.
+    // open: the unknown cells both FULL and EMPTY in some filling. full: those
+    // FULL in one.
     template <int W>
     struct Left { Cells<W> open, full; };
 
 private:
     __extension__ typedef unsigned __int128 Bits;
-    // A set for each of eight blocks.
     typedef std::uint64_t Lanes __attribute__((vector_size(64)));
     template <int W>
     struct Wide { Lanes w[W]; };
@@ -99,8 +96,8 @@ private:
         Cells<W> get(int j) const { Cells<W> c; for (int w = 0; w < W; ++w) c.w[w] = v[w][j]; return c; }
         void set(int j, const Cells<W>& c) { for (int w = 0; w < W; ++w) v[w][j] = c.w[w]; }
         Wide<W> load(int j) const { Wide<W> c; for (int w = 0; w < W; ++w) c.w[w] = BlockSpec::load(v[w] + j); return c; }
-        // load() of sets just stored one by one: a load wider than the store
-        // it reads from waits until that has left the store queue.
+        // load() of sets just stored one by one: a load wider than the store it
+        // reads from waits for the store queue.
         Wide<W> collect(int j) const {
             Wide<W> c;
             for (int w = 0; w < W; ++w) {
@@ -116,7 +113,7 @@ private:
     struct Choices { const unsigned char* len; int blocks; Cells<W> open, full; Column<W> starts; };
 
 public:
-    // A solved line's language(), to be worked out if it is wanted.
+    // A solved line's language(), worked out only if it is wanted.
     class Later {
     public:
         __m128i language() const { return words_ == 1 ? BlockSpec::language(one_) : BlockSpec::language(two_); }
@@ -154,8 +151,8 @@ public:
         return later.words_ == 1 ? cuts<W>(later.one_, left.open.first()) : cuts<W>(later.two_, left.open.first());
     }
 
-    // n: the line's cells. False when no filling fits. With LANGUAGE, `later`
-    // is set when a cell is open.
+    // False when no filling fits. With LANGUAGE, `later` is set when a cell is
+    // open.
     template <bool LANGUAGE, int W>
     bool solve(int n, const Cells<W>& unknown, const Cells<W>& known_full, Left<W>& left, Later* later = nullptr) const {
         int k = blocks;  // the blocks left to place
@@ -199,7 +196,8 @@ private:
     template <int W>
     static int runs(const Cells<W>& x) { return x.minus(shl(x, 1)).count(); }
     // Whether the runs of x are as long as the blocks but the k from `from` on:
-    // with one blank kept behind each run they are the clue's packed_ but for those.
+    // with one blank kept behind each run they are the clue's packed_ but for
+    // those.
     template <int W>
     bool same_lengths(const Cells<W>& x, int from, int k) const {
         const Cells<W> kept = x | shl(x, 1);
@@ -221,14 +219,13 @@ private:
         return at;
     }
 
-    // solve() for the k blocks of `len`, the whole clue of a line of n cells.
     template <bool LANGUAGE, int W>
     bool place(int n, const unsigned char* len, int k, const Cells<W>& unknown, const Cells<W>& known_full, Left<W>& left, Later* later) const {
         const Cells<W> may_full = unknown | known_full, may_empty = Cells<W>::below(n).minus(known_full);
-        // Boundary p lies before cell p; a blank is added at both ends.
-        // up[j]: the boundaries that the first j blocks, each with the blank
-        // behind it, can be done by. down[j]: likewise the blocks from j on,
-        // each with the blank before it, boundaries counted from the end.
+        // Boundary p lies before cell p; a blank is added at both ends. up[j]:
+        // the boundaries that the first j blocks, each with the blank behind
+        // it, can be done by. down[j]: likewise the blocks from j on, each with
+        // the blank before it, boundaries counted from the end.
         Column<W> up, down, fits, fits_down;
         const int turn = 64 * W - 1 - n;  // turned round, boundary p is n - p
         Cells<W> blank = may_empty, blank_down = shr(reverse(may_empty), turn + 1);
@@ -236,7 +233,8 @@ private:
         blank_down.add(n);
         const Wide<W> wide_blank = all(blank), wide_down = all(blank_down);
         for (int g = 0; g < k; g += 8) {
-            // The starts of the runs of len cells that may be full, by doubling.
+            // The starts of the runs of len cells that may be full, by
+            // doubling.
             Wide<W> x = all(may_full);
             Lanes have = all(1);
             const Lanes l = load(len + g);
@@ -263,7 +261,8 @@ private:
         }
         if (!a.has(n + 1)) return false;
         // Turned round, down[j]'s boundary p lies before cell p too. A cell can
-        // be EMPTY where up[j] has just passed a blank that down[j] starts with.
+        // be EMPTY where up[j] has just passed a blank that down[j] starts
+        // with.
         Cells<W> f, e = shr(up.get(0), 1) & shr(reverse(down.get(0)), turn);
         for (int g = 0; g < k; g += 8) {
             const Lanes l = load(len + g);
@@ -292,17 +291,16 @@ private:
         return true;
     }
 
-    // The hash of the choices a line leaves its unknown cells: of the family
-    // of the sets of them that can be the FULL ones together. The family of
-    // the blocks from j on, with block j at t or later, is that with block j
-    // later and that with it at t; the hash of a set is the set itself, so
-    // what every member holds is xored on, and the hash of two such parts is
+    // The hash of the family of the sets of unknown cells that can be the FULL
+    // ones together, as language_hash in search.cpp has it for any line. The
+    // family of the blocks from j on, with block j at t or later, is that with
+    // block j later and that with it at t; the hash of a set is the set itself,
+    // so what every member holds is xored on, and the hash of two such parts is
     // the later one's xor a mix of the other's. Neither blocks nor known cells
-    // enter it: contents that leave the unknown cells the same choices hash
-    // the same (language_hash in search.cpp does this for any line). A cell
-    // goes by its place among the open ones, wherever the line was cut or lies.
-    // starts: where each block starts in some filling; full: the known FULL
-    // cells.
+    // enter it, and a cell goes by its place among the open ones, so contents
+    // that leave the same choices hash the same wherever the line was cut or
+    // lies. starts: where each block starts in some filling; full: the known
+    // FULL cells.
     template <int W>
     static __m128i language(const Choices<W>& c) {
         const unsigned char* const len = c.len;
@@ -419,7 +417,6 @@ private:
         return v;
 #endif
     }
-    // Reversed, then shifted down by `turn`.
     template <int W>
     static Wide<W> turned(const Wide<W>& x, int turn) {
         Wide<W> r;
@@ -427,8 +424,8 @@ private:
         if (W == 2 && turn >= 64) { r.w[0] = r.w[W - 1]; r.w[W - 1] = Lanes{}; turn -= 64; }
         return shr(r, all(static_cast<std::uint64_t>(turn)));
     }
-    // The boundaries reached from those of x over blanks: a carry runs up
-    // each run of blanks from its first boundary in x.
+    // The boundaries reached from those of x over blanks: a carry runs up each
+    // run of blanks from its first boundary in x.
     template <int W>
     static Cells<W> flood(const Cells<W>& x, const Cells<W>& blanks) {
         Cells<W> r;

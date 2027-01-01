@@ -1,16 +1,11 @@
 #!/usr/bin/env bash
-# Shield one CPU core for benchmarking. Reversible via unshield.sh.
-# Takes that core away from every other top-level cgroup, steers movable IRQs
-# off it, then makes /sys/fs/cgroup/bench an exclusive partition owning it.
-# A cgroup keeps every other core it had: none gains a core it was not
-# already allowed, so a restriction the operator set stays in force.
+# Shield one CPU core for benchmarking; unshield.sh undoes it. No cgroup gains a
+# core it was not already allowed, so a restriction the operator set stays in force.
 #
 # Usage: shield.sh [core]
-# Default: the core already shielded, else the highest online core that no
-# other top-level cgroup is confined to. A cgroup holding exactly one core (a
-# slice the operator reserved, say for interactive sessions) owns it, and that
-# core is never the default. A second, different core is refused until
-# unshield.sh has run.
+# Default: the core already shielded, else the highest online core that no other
+# top-level cgroup is confined to. A cgroup of exactly one core (reserved by the
+# operator, say for interactive sessions) owns it.
 set -u
 CG=${NONOGRAM_CGROUP_ROOT:-/sys/fs/cgroup}
 ONLINE_FILE=${NONOGRAM_CPU_ONLINE:-/sys/devices/system/cpu/online}
@@ -33,9 +28,8 @@ if [ $# -ge 1 ]; then
 elif [ -n "$BENCH" ]; then
   CORE=$BENCH   # already shielded: the same core again
 else
-  # Deliberately from the online set, not cpuset.cpus.effective: that set
-  # shrinks every time this script runs, so re-running it would shield a
-  # second core, then a third.
+  # Not from cpuset.cpus.effective: that set shrinks every time this script
+  # runs, so a second run would shield a second core.
   TAKEN=
   for f in "$CG"/*/cpuset.cpus; do
     [ "$f" = "$CG/bench/cpuset.cpus" ] && continue
