@@ -304,15 +304,16 @@ constexpr int kSmallNoProbe = 47;
 // best direction last (33.7G instructions against 16-25G by the sampling's luck,
 // 13.7G at best).
 //
-// kSweepBelow (branch nodes, probes): at 130 hard/23210 goes from 501k and 74k to
-// 4.4M and 1.5M, hard/30532 from 0.5 s to 6.6 s; at 600 easy_large/7382 and
-// medium/18297 no longer finish in 20 s (2.3 s and 15 s).
+// kSweepBelow (instructions over 2 to 4 sampling seeds): at 200 hard/3867 2.3 times,
+// hard/23210 +17%; at 150 +54% and +30%, easy_large/36950 +59%; at 350 hard/23210
+// +11%, easy_medium/8098 +26%.
 //
-// Not shipped: two rounds of sampling before the first sweep, or a correction
-// learned from finished ones (no gain); taking the border line with the fewest
-// unknowns next, up to 9x the nodes of the best direction; keying only the nodes
-// where a sweep enters a new line, 1.1x (easy_large/12534) to 2.3x (medium/38332)
-// the nodes; sweeping a root of so few cells whole instead of branching on it once
+// Not shipped: a correction of the estimates learned from finished sweeps (no gain);
+// taking the border line with the fewest unknowns next, up to 9x the nodes of the
+// best direction, or in each state that of the next two in the tuned order
+// (medium/18297 +19%; of the next eight over 6 times); keying only the nodes where a
+// sweep enters a new line, 1.1x (easy_large/12534) to 2.3x (medium/38332) the nodes;
+// sweeping a root of so few cells whole instead of branching on it once
 // (instructions over 4 to 8 seeds: medium/38332 +17%, easy_medium/38583 -40%, seven
 // others within 10%). Not built: sweeping from both ends to a line where the states
 // of the two sides are joined. By estimates from 2048 samples, before the cost of
@@ -432,20 +433,20 @@ constexpr std::size_t kTuneSampled = 64;
 // beats probing varies by orders of magnitude between regions of one size, so a
 // region of up to kTrialBelow cells is given back to probing when the estimate or
 // the trial comes to kTrialCap times the search's work so far (probes and branch
-// nodes, less the trials given up). None starts before kTrialStart of that work,
-// nor while the trials given up outweigh it, so they cost a bounded factor at
-// worst. At a cap of 2 easy_medium/8098 takes twice the instructions; at 6 (2 to 8
-// sampling seeds) insane/7785 -15%, extreme/30254 -14%, medium/18297 +4%,
-// extreme/2712 +12%, hard/23210 +18%, hard/3867 +23%. Not shipped: a cap that grows
-// with the search's work past a million (three far puzzles level, 2 to 4 seeds);
-// racing two directions to the end, hard/3867 slower and medium/18297 1.5x the
-// nodes; no size limit, easy_large/27174 -33% instructions but medium/18297 2.5x,
-// easy_large/32291 7x and hard/30532 60x; sweeping the root, which in its best
+// nodes, less the trials given up). None starts before kTrialStart of that work, nor
+// while the trials given up outweigh it, so they cost a bounded factor at worst. At
+// a cap of 6, before the two rules below (2 to 8 sampling seeds), insane/7785 -15%,
+// extreme/30254 -14%, extreme/2712 +12%, hard/3867 +23%. Not shipped: a cap that
+// grows with the search's work past a million (three far puzzles level, 2 to 4
+// seeds); racing two directions to the end, hard/3867 slower and medium/18297 1.5x
+// the nodes; no size limit, easy_large/27174 -33% instructions but medium/18297
+// 2.5x, easy_large/32291 7x and hard/30532 60x; sweeping the root, which in its best
 // direction would save hard/3867 a third and insane/7785 a fifth, but from 2048
-// samples hard/3867's second best, four times as long, is thought the best.
-// Without the two rules below other limits were no better: 750 to 790 medium/18297
-// -40% but extreme/2712 +47 to +77%, 900 medium/18297 8 times, easy_large/7382
-// +32%; past 800 cells under a cap of their own, medium/18297 3 to 8 times.
+// samples hard/3867's second best, four times as long, is thought the best. Other
+// limits (2 sampling seeds): 900 cells medium/18297 4.5 times, easy_large/7382 +20%,
+// easy_large/32291 +19%; 1200 cells 7 times, +30% and 5 times, hard/30532 6 times.
+// Other caps (3 and 4): 2 medium/18297 +7%, others level; 5 easy_large/40244 +19%,
+// hard/23210 +5%. kTrialStart at 3000: hard/23210 +54%, easy_large/40244 +9%.
 constexpr int kTrialBelow = 800;
 constexpr double kTrialCap = 3.0;
 // An estimate stops at what the trial has left, so one that gets there counts
