@@ -10,14 +10,17 @@
 class SweepOdds {
 public:
     explicit SweepOdds(double spread) {
-        double lives[kSteps];  // at step i: the chance not to be finished
-        for (int i = 0; i < kSteps; ++i) lives[i] = std::erfc(at(i) / (spread * M_LN2 * M_SQRT2)) / 2;
+        double lives[kSteps], nodes[kSteps];  // at step i: the chance not to be finished, and the nodes over the estimate
+        for (int i = 0; i < kSteps; ++i) {
+            lives[i] = std::erfc(at(i) / (spread * M_LN2 * M_SQRT2)) / 2;
+            nodes[i] = std::exp(at(i));
+        }
         for (int i = 0; i + 1 < kSteps; ++i) {
             cost_[i] = HUGE_VAL;
             // Summed from step i on: the difference of two sums from step 0 rounds to 0 in the far tail.
             double spent = 0;
             for (int j = i + 1; j < kSteps; ++j) {
-                spent += (lives[j] + lives[j - 1]) / 2 * (std::exp(at(j)) - std::exp(at(j - 1)));
+                spent += (lives[j] + lives[j - 1]) / 2 * (nodes[j] - nodes[j - 1]);
                 cost_[i] = std::min(cost_[i], spent / std::max(lives[i] - lives[j], 1e-300));
             }
         }
