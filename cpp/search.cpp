@@ -347,8 +347,8 @@ constexpr double kSweepAgain = 0.5, kSweepAgainMost = 100000;
 // twice the instructions over 6 seeds, hard/23210 -4% over 20, medium/18297 -1%
 // over 24).
 constexpr double kSweepLoyal = 1.4, kSweepHold = 4.0;
-// Before the estimates a small region is counted line by line instead (LayerCount),
-// by its bound on the keys, and after them one that is thought to take fewer
+// After kSweepTried nodes a small region is counted line by line instead (LayerCount),
+// by its bound on the keys, and after the estimates one that is thought to take fewer
 // fillings that way than kNodeFillings for each node of the best sweep:
 // kBoundFillings times the bound to the power kBoundPower. That was within a factor
 // of 4 for most of 22 regions of ten puzzles with bounds of 7e5 to 1.2e10. At a
@@ -357,10 +357,15 @@ constexpr double kSweepLoyal = 1.4, kSweepHold = 4.0;
 // twice as many, for regions of 115M to 268M fillings and 3 GiB. It is given up
 // after as many fillings as take about as long as the sweep, kLayersNode a node. Not
 // shipped: one on trial too (level on 14 puzzles after the estimates, up to +1.4%
-// instructions before them as well); by cycles over 8 sampling seeds a kMostKeys of
-// 2e7 (easy_small/4774 and easy_small/30983 twice as many, hard/23210 -8%) and of
-// 1e9 (hard/23210 +48%).
-constexpr double kMostKeys = 2e8, kMostKeysEver = 5e10, kNodeFillings = 12, kBoundFillings = 5.6, kBoundPower = 0.65;
+// instructions before them as well). Instructions over 8 sampling seeds: a kMostKeys
+// of 2e8 hard/3867 +13%, as one region of 3.9M fillings is swept first; of 3e9
+// +33%, as one of 12M is given up. After a sweep of kSweepRace nodes instead,
+// easy_medium/108 and trivial/35648 twice as many and five others +20 to +45%; after
+// one of 50 to 300 nodes level. Nor is it made longer by what the bound says of the
+// fillings, 0.003 to 0.03 nodes for each: easy_large/5281 no longer takes twice as
+// many, but easy_medium/30110 three times and easy_small/4774 +28%.
+constexpr int kSweepTried = 100;
+constexpr double kMostKeys = 1e9, kMostKeysEver = 5e10, kNodeFillings = 12, kBoundFillings = 5.6, kBoundPower = 0.65;
 constexpr std::uint64_t kLayersNode = 32, kMostFillings = 10000000;
 constexpr double kSweepStep = 1.2;  // a direction's next run takes it to this many times the nodes it had, at least
 constexpr double kSweepFirst = 0.25;  // and its first to this share of its estimate
@@ -424,7 +429,10 @@ constexpr double kSpread[] = {2.0, 1.4, 0.9};
 // them alone, so the order is tuned pair by pair from the same samples
 // (SweeperBase::tune), once the first estimates think a sweep of kTuneFrom nodes is
 // ahead. The samples count the paths to a state, not the states, so this holds only
-// where few states are met again: with fewer than one lookup in kTuneRare a hit.
+// where few states are met again: with fewer than one lookup in kTuneRare a hit. With
+// probing switched off that is asked only after kTuneLatched lookups, as a first sweep
+// meets few states in its first nodes and many later: hard/23210 +12% over 16 seeds
+// when asked at 2200, medium/18297 +8% over 8 when never.
 // Instructions over eight sampling seeds: medium/18297 -24%, easy_large/40244 -4%.
 // The tuned direction keeps its estimate if the next one is higher, as tuning only
 // shortens it: 32 samples can come out five times too high, and another direction
@@ -442,7 +450,7 @@ constexpr double kSpread[] = {2.0, 1.4, 0.9};
 // +6% (4), and that only with a swap for no less than half the cost and the
 // estimates made on the lines as they lie, else extreme/2712 +41%.
 constexpr double kTuneRare = 24, kTuneFrom = 50000;
-constexpr std::uint64_t kTuneAfter = 1000;  // lookups
+constexpr std::uint64_t kTuneAfter = 1000, kTuneLatched = 20000;  // lookups
 constexpr std::uint64_t kTuneShare = 4;     // tuning takes one node in so many
 constexpr std::size_t kTuneSampled = 64;
 // Past kSweepBelow a sweep is a trial, made once probes settle nothing more
@@ -555,7 +563,7 @@ const std::size_t g_probe_window = env_knob("PROBE_WINDOW") ? std::strtoull(env_
 const double g_probe_thresh = env_knob("PROBE_THRESH") ? std::atof(env_knob("PROBE_THRESH")) : 0.01;
 // NONOGRAM_DEAD_WINDOW / NONOGRAM_DEAD_FRAC: the dead-work watchdog's.
 const std::uint64_t g_dead_window = env_knob("DEAD_WINDOW") ? std::strtoull(env_knob("DEAD_WINDOW"), nullptr, 10) : 4096;
-const double g_dead_frac = env_knob("DEAD_FRAC") ? std::atof(env_knob("DEAD_FRAC")) : 0.9;
+const double g_dead_frac = env_knob("DEAD_FRAC") ? std::atof(env_knob("DEAD_FRAC")) : 0.95;
 // NONOGRAM_NO_STATE_CACHE=1 (count mode) turns the region state cache off.
 const bool g_no_state_cache = env_knob("NO_STATE_CACHE") != nullptr;
 // NONOGRAM_STATE_CACHE_PROBE_ONLY=1 looks every node up but takes no hit: against
@@ -568,7 +576,7 @@ constexpr bool g_no_state_cache = false;
 constexpr bool g_state_cache_probe_only = false;
 constexpr bool g_no_probe_skip = false;
 constexpr std::uint64_t g_dead_window = 4096;
-constexpr double g_dead_frac = 0.9;
+constexpr double g_dead_frac = 0.95;
 constexpr int g_debug_impl = 0;
 constexpr int g_anytime_tb = 0;
 constexpr bool g_branch_max = false;
@@ -1580,9 +1588,11 @@ struct SolveState {
     // subtrees that line solving alone discovers late: medium/3929 latches,
     // then spends 89% of its 556k latched nodes in dead subtrees, where probing
     // throughout gives a 36k-node tree. So when a window of 4096 latched
-    // subtrees is over 90% dead, probing is back on for good. At 50%/1024 or
+    // subtrees is over 95% dead, probing is back on for good. At 50%/1024 or
     // 75%/1024 easy_small/4774 (195k solutions, 11% dead) un-latches and loses
-    // 4x; at 90%/4096 it stays latched and 3929 still goes 1.63s -> 0.27s.
+    // 4x; at 90%/4096 it stays latched and 3929 still goes 1.63s -> 0.27s, but
+    // hard/23210's best sweep, 91% dead in one window, is given up (+26%
+    // instructions over 8 sampling seeds).
     std::uint64_t latched_dead = 0, latched_live = 0;
     bool probing_pinned = false;  // watchdog fired: never latch again
 
@@ -2803,7 +2813,7 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
         return given_up;
     };
     const auto rare = [&] { return static_cast<double>(state.state_hits) * kTuneRare < static_cast<double>(state.state_lookups); };
-    bool over = ends(state.sweep_pref, std::max<double>(g_sweep_race, rare() ? 0 : std::min(kSweepAgain * state.last_sweep, kSweepAgainMost)));
+    bool over = !trial && sweeper && ends(state.sweep_pref, kSweepTried);
     const auto counts = [&](double nodes) {
         if (over || trial || !sweeper || !count_layers(state, nodes)) return;
         over = true;
@@ -2811,6 +2821,7 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
         if (region_row.empty()) state.solutions_found += static_cast<int>(std::min<u128>(state.result, 2));
     };
     counts(0);
+    if (!over) over = ends(state.sweep_pref, std::max<double>(g_sweep_race, rare() ? 0 : std::min(kSweepAgain * state.last_sweep, kSweepAgainMost)));
     double cost[4] = {};  // the nodes each direction is thought to take
     double spent = 0;  // those the last estimates took
     if (!over) {
@@ -2860,7 +2871,7 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
                 sweeper->untune();
                 state.tuned = 0;
             }
-            if (rare() && state.state_lookups >= kTuneAfter && best >= kTuneFrom && state.tuned * kTuneShare <= state.branch_nodes) {
+            if (rare() && state.state_lookups >= (latched ? kTuneLatched : kTuneAfter) && best >= kTuneFrom && state.tuned * kTuneShare <= state.branch_nodes) {
                 const std::uint64_t untuned = state.branch_nodes;
                 const int dir = static_cast<int>(std::min_element(cost, cost + 4) - cost);
                 const bool tuned = sweeper->tune(dir, kTuneSampled);
