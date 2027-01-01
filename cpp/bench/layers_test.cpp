@@ -1,0 +1,69 @@
+// LayerCount against trying every filling: random boards of up to 4 by 5, cells
+// known here and there, from all four ends, in one go and in many.
+#include "../layers.hpp"
+
+#include <cstdio>
+#include <random>
+
+namespace {
+
+using Lines = std::vector<LayerCount::Line>;
+
+std::vector<unsigned char> clue_of(std::uint64_t cells) {
+    std::vector<unsigned char> clue;
+    for (int p = 0; cells >> p != 0; ++p) {
+        if ((cells >> p & 1) == 0) continue;
+        if (p == 0 || (cells >> (p - 1) & 1) == 0) clue.push_back(0);
+        ++clue.back();
+    }
+    return clue;
+}
+
+std::uint64_t column(std::uint64_t board, int c, int height, int width) {
+    std::uint64_t cells = 0;
+    for (int r = 0; r < height; ++r) cells |= (board >> (r * width + c) & 1) << r;
+    return cells;
+}
+
+}  // namespace
+
+int main() {
+    std::mt19937_64 random(1);
+    int living = 0;
+    for (int round = 0; round < 400; ++round) {
+        const int height = 1 + static_cast<int>(random() % 4), width = 1 + static_cast<int>(random() % 5), n = height * width;
+        const std::uint64_t all = (1ULL << n) - 1, board = random() & (round % 2 == 0 ? random() : all) & all, known = random() & random() & random() & all;
+        std::vector<std::vector<unsigned char>> clues;
+        for (int r = 0; r < height; ++r) clues.push_back(clue_of(board >> (r * width) & ((1ULL << width) - 1)));
+        for (int c = 0; c < width; ++c) clues.push_back(clue_of(column(board, c, height, width)));
+        std::uint64_t want = 0;
+        for (std::uint64_t rest = all & ~known, some = rest;; some = (some - 1) & rest) {
+            const std::uint64_t other = some | (board & known);
+            bool fits = true;
+            for (int r = 0; r < height && fits; ++r) fits = clue_of(other >> (r * width) & ((1ULL << width) - 1)) == clues[static_cast<std::size_t>(r)];
+            for (int c = 0; c < width && fits; ++c) fits = clue_of(column(other, c, height, width)) == clues[static_cast<std::size_t>(height + c)];
+            want += fits;
+            if (some == 0) break;
+        }
+        Lines lines[2];
+        for (std::size_t i = 0; i < clues.size(); ++i) {
+            const bool row = static_cast<int>(i) < height;
+            const int at = static_cast<int>(i) - (row ? 0 : height);
+            const auto cells = [&](std::uint64_t of) { return row ? of >> (at * width) & ((1ULL << width) - 1) : column(of, at, height, width); };
+            lines[row ? 0 : 1].push_back(LayerCount::Line{clues[i].data(), static_cast<int>(clues[i].size()), cells(all & ~known), cells(board & known)});
+        }
+        for (int dir = 0; dir < 4; ++dir) {
+            LayerCount layers(lines[dir >> 1], lines[1 - (dir >> 1)], (dir & 1) != 0);
+            const bool whole = random() % 2 == 0;
+            for (std::uint64_t most = whole ? ~0ULL : 0; !layers.run(most); ++most) {}
+            std::uint64_t got = 0;
+            if (!layers.count(got) || got != want || layers.bound() < static_cast<double>(layers.keys())) {
+                std::printf("round %d, %d by %d, direction %d: %llu instead of %llu, bound %g\n", round, height, width, dir, static_cast<unsigned long long>(got), static_cast<unsigned long long>(want), layers.bound());
+                return 1;
+            }
+        }
+        living += want > 1;
+    }
+    std::printf("%d boards with several fillings\n", living);
+    return living > 30 ? 0 : 1;
+}
