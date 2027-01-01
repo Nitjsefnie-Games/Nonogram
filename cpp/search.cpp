@@ -350,6 +350,16 @@ constexpr double kSweepFirst = 0.25;  // and its first to this share of its esti
 // of seven puzzles 8 takes 2.8% more instructions on average, 1.3 on hard/23210 1.6
 // times as many.
 constexpr double kSweepHopeless = 2.0;
+// The direction that won last is estimated first. The others are not where it won
+// the last two sweeps of over kSweepRace nodes, the very last sweep was one of them,
+// and it is thought to take less than kSweepSure times the nodes its estimate took.
+// Instructions over 8 sampling seeds: easy_large/7382 -11%, medium/18297 -2%,
+// hard/23210 -5% (16), insane/7785 -4% and extreme/30254 level (4), extreme/2712 -1%
+// (2), three others level. Not shipped: after one win of any length (hard/3867 +5%, as
+// a sweep of 443 nodes settles it) or of over kSweepRace nodes (extreme/2712 +58%,
+// insane/7785 +9%); after four without the limit (insane/7785 +6%); counting a shorter
+// sweep of another direction as the end of a row (medium/18297 level).
+constexpr double kSweepSure = 40.0;
 // The directions within kSweepFar of the least are estimated again from kFiner
 // times the samples once the runs since the last estimates took kFinerPays times
 // the nodes that costs, and either a direction ran kSweepOutran times its estimate
@@ -407,9 +417,10 @@ constexpr std::size_t kTuneSampled = 64;
 // it, so they cost a bounded factor at worst. At a cap of 2 easy_medium/8098 takes
 // twice the instructions; at 6 (2 to 8 sampling seeds) insane/7785 -15%,
 // extreme/30254 -14%, medium/18297 +4%, extreme/2712 +12%, hard/23210 +18%,
-// hard/3867 +23%. Not shipped: racing two directions to the end, hard/3867 slower
-// and medium/18297 1.5x the nodes; no size limit, easy_large/27174 -33%
-// instructions but medium/18297 2.5x, easy_large/32291 7x and hard/30532 60x;
+// hard/3867 +23%. Not shipped: a cap that grows with the search's work past a million
+// (three far puzzles level, 2 to 4 seeds); racing two directions to the end,
+// hard/3867 slower and medium/18297 1.5x the nodes; no size limit, easy_large/27174
+// -33% instructions but medium/18297 2.5x, easy_large/32291 7x and hard/30532 60x;
 // sweeping the root, which in its best direction would save hard/3867 a third and
 // insane/7785 a fifth, but from 2048 samples hard/3867's second best, four times as
 // long, is thought the best.
@@ -1475,6 +1486,7 @@ struct SolveState {
     std::uint64_t last_node = ~0ULL;  // with a crew: race_limit but for its calls
     LineSweepMemo* line_memo = g_line_memo.data();
     bool race_abort = false;
+    int long_pref = -1, long_wins = 0;  // the direction that won the last sweep past kSweepRace, and how many of those in a row
     double last_sweep = 0;           // branch nodes of the last region that a sweep finished, its race included
     bool on_trial = false;           // in the sweep of a region past kSweepBelow
     std::uint64_t tuned = 0;         // branch nodes that tuning the sweeps' order of lines took (see kTuneFrom)
@@ -2645,8 +2657,12 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
         state.sweep_dir = -1;
         state.race_limit = ~0ULL;
         if (done) {
-            state.sweep_pref = dir;
             state.last_sweep = static_cast<double>(state.branch_nodes - first_node);
+            if (state.last_sweep >= g_sweep_race) {
+                state.long_wins = dir == state.long_pref ? state.long_wins + 1 : 1;
+                state.long_pref = dir;
+            }
+            state.sweep_pref = dir;
             state.trials_won += trial;
             return true;
         }
@@ -2693,16 +2709,18 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
             state.crew->estimate(*sweeper, pic, {0, 1, 2, 3}, kSweepHopeless * least, SweeperBase::kSampled, cost);
             best = *std::min_element(cost, cost + 4);
         }
+        bool sure = false;
         for (int i = 0; i < 4 && !over && !state.crew; ++i) {
             const int dir = state.sweep_pref ^ i;
             if (sweeper) {
                 // The estimates left would take more nodes than the best sweep
                 // so far.
-                if (i > 0 && best * i < static_cast<double>((4 - i) * (state.branch_nodes - before))) {
+                if (i > 0 && (sure || best * i < static_cast<double>((4 - i) * (state.branch_nodes - before)))) {
                     cost[dir] = kSweepHopeless * best;
                     continue;
                 }
                 cost[dir] = sweeper->estimate(dir, kSweepHopeless * least);
+                sure = i == 0 && state.long_wins >= 2 && state.last_sweep >= g_sweep_race && cost[dir] < kSweepSure * static_cast<double>(state.branch_nodes - before);
             } else {
                 if (i > 0) over = ends(dir, g_sweep_race);
                 cost[dir] = g_sweep_race / std::max(gain, 1e-300);
