@@ -1,7 +1,9 @@
 // LayerCount against trying every filling: random boards of up to 4 by 5, cells
-// known here and there, by rows and by columns, in one go and in many.
+// known here and there, by rows and by columns, in one go and in many. Then boards
+// too large for that, whose tables of keys grow: by rows against by columns.
 #include "../layers.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <random>
 
@@ -65,5 +67,29 @@ int main() {
         living += want > 1;
     }
     std::printf("%d boards with several fillings\n", living);
-    return living > 30 ? 0 : 1;
+    std::uint64_t keys = 0;
+    for (int round = 0; round < 10; ++round) {
+        constexpr int kSize = 18;
+        Lines lines[2];
+        std::uint64_t rows[kSize];
+        for (std::uint64_t& r : rows) r = random() & ((1ULL << kSize) - 1);
+        for (int i = 0; i < kSize; ++i) {
+            std::uint64_t column = 0;
+            for (int r = 0; r < kSize; ++r) column |= (rows[r] >> i & 1) << r;
+            lines[0].push_back(LayerCount::Line{clue_of(rows[i]), (1ULL << kSize) - 1, 0});
+            lines[1].push_back(LayerCount::Line{clue_of(column), (1ULL << kSize) - 1, 0});
+        }
+        unsigned __int128 got[2] = {};
+        for (int dir = 0; dir < 2; ++dir) {
+            LayerCount layers(lines[dir], lines[1 - dir], 1e18);
+            if (!layers.run(~0ULL) || !layers.count(got[dir])) return 1;
+            keys = std::max(keys, layers.keys());
+        }
+        if (got[0] != got[1] || got[0] == 0) {
+            std::printf("large round %d: %llu by rows, %llu by columns\n", round, static_cast<unsigned long long>(got[0]), static_cast<unsigned long long>(got[1]));
+            return 1;
+        }
+    }
+    std::printf("up to %llu keys\n", static_cast<unsigned long long>(keys));
+    return living > 30 && keys > 50000 ? 0 : 1;
 }
