@@ -53,7 +53,7 @@ int main() {
             lines[row ? 0 : 1].push_back(LayerCount::Line{clues[i], cells(all & ~known), cells(board & known)});
         }
         for (int dir = 0; dir < 2; ++dir) {
-            LayerCount layers(lines[dir], lines[1 - dir]);
+            LayerCount layers(lines[dir], lines[1 - dir], 1e9);
             const bool whole = random() % 2 == 0;
             for (std::uint64_t most = whole ? ~0ULL : 0; !layers.run(most); ++most) {}
             unsigned __int128 got = 0;

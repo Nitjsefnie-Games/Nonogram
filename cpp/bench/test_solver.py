@@ -49,6 +49,13 @@ def test_count_where_states_recur_elsewhere_on_the_board():
     assert "Found 3,399,038 solution" in run.stdout
 
 
+def test_count_line_by_line():
+    """Small regions of boards too wide for a word, one of them found small only by the sweeps' estimates."""
+    for puzzle, count in ("easy_large/30713", "14,937"), ("hard/3867", "63,502,007,481"):
+        run = subprocess.run(["cpp/solver", f"nonograms/{puzzle}"], cwd=ROOT, capture_output=True, text=True, check=True)
+        assert f"Found {count} solution" in run.stdout
+
+
 def clues(grid):
     lines = ["".join("x" if full else " " for full in line).split() for line in grid]
     return "\n".join(" ".join(str(len(run)) for run in line) or "0" for line in lines)

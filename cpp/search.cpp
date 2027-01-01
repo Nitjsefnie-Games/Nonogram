@@ -346,10 +346,18 @@ constexpr double kSweepAgain = 0.5, kSweepAgainMost = 100000;
 // twice the instructions over 6 seeds, hard/23210 -4% over 20, medium/18297 -1%
 // over 24).
 constexpr double kSweepLoyal = 1.4, kSweepHold = 4.0;
-// Before the estimates a small region is counted line by line instead: for at most
-// kMostFillings, kLayersNode of which take about as long as a branch node. Not
-// shipped: one on trial too, as none was small enough (+1 to +5% instructions on
-// eight puzzles).
+// Before the estimates a small region is counted line by line instead (LayerCount),
+// by its bound on the keys, and after them one that is thought to take fewer
+// fillings that way than kNodeFillings for each node of the best sweep:
+// kBoundFillings times the bound to the power kBoundPower. That was within a factor
+// of 4 for most of 22 regions of ten puzzles with bounds of 7e5 to 1.2e10; past
+// kMostKeysEver two of extreme/30254, 9e10 and 1.3e11, ran out of room. It is given
+// up after as many fillings as take about as long as the sweep, kLayersNode a
+// node. Not shipped: one on trial too, as none was small enough (+1 to +5%
+// instructions on eight puzzles); by cycles over 8 sampling seeds a kMostKeys of 2e7
+// (easy_small/4774 and easy_small/30983 twice as many, hard/23210 -8%) and of 1e9
+// (hard/23210 +48%).
+constexpr double kMostKeys = 2e8, kMostKeysEver = 2e10, kNodeFillings = 12, kBoundFillings = 5.6, kBoundPower = 0.65;
 constexpr std::uint64_t kLayersNode = 32, kMostFillings = 10000000;
 constexpr double kSweepStep = 1.2;  // a direction's next run takes it to this many times the nodes it had, at least
 constexpr double kSweepFirst = 0.25;  // and its first to this share of its estimate
@@ -2660,20 +2668,23 @@ void make_sweeper(SolveState& state, int key_words, const std::vector<const Line
 
 #include "crew.hpp"
 
-// Counts the region that the sweeper has loaded line by line (see LayerCount), from
-// the end the last sweep began at. False when that is thought to take too long.
-// Not shipped: the direction that a sample of the keys thinks best, as it misses most
-// of their meetings (100 to 1000 times too many keys); first looking whether each
-// line ahead still has a filling (easy_medium/8424 1.6M keys instead of 3.5M, but
-// its sweep has 64k nodes).
-bool count_layers(SolveState& state) {
+// Counts the region that the sweeper has loaded line by line (see LayerCount), when
+// that is thought to pay against a sweep of so many nodes. Not shipped: the direction
+// that a sample of the keys thinks best, as it misses most of their meetings (100 to
+// 1000 times too many keys); first looking whether each line ahead still has a filling
+// (easy_medium/8424 1.6M keys instead of 3.5M, but its sweep has 64k nodes), or whether
+// those ahead can go on from each few neighbouring states, the others left free (up to
+// 40% fewer fillings, for more than they cost).
+bool count_layers(SolveState& state, double nodes) {
+    const double most = nodes == 0 ? kMostKeys : std::min(kMostKeysEver, std::pow(nodes * kNodeFillings / kBoundFillings, 1 / kBoundPower));
+    if (most < kMostKeys) return false;
     const std::vector<LayerCount::Line> rows = state.sweeper->lines(0), cols = state.sweeper->lines(1);
     if (rows.empty() || cols.empty()) return false;
-    LayerCount by_rows(rows, cols), by_cols(cols, rows);
+    LayerCount by_rows(rows, cols, most), by_cols(cols, rows, most);
     LayerCount& layers = by_rows.bound() <= by_cols.bound() ? by_rows : by_cols;
-    if (layers.bound() > LayerCount::kMostKeys) return false;
+    if (layers.bound() > most) return false;
     u128 count = 0;
-    const bool done = layers.run(kMostFillings) && layers.count(count);
+    const bool done = layers.run(std::max(kMostFillings, static_cast<std::uint64_t>(nodes * kLayersNode))) && layers.count(count);
     state.branch_nodes += layers.fillings() / kLayersNode;
     if (!done) return false;
     state.result = count;
@@ -2769,11 +2780,13 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
     };
     const auto rare = [&] { return static_cast<double>(state.state_hits) * kTuneRare < static_cast<double>(state.state_lookups); };
     bool over = ends(state.sweep_pref, std::max<double>(g_sweep_race, rare() ? 0 : std::min(kSweepAgain * state.last_sweep, kSweepAgainMost)));
-    if (!over && !trial && sweeper && count_layers(state)) {
+    const auto counts = [&](double nodes) {
+        if (over || trial || !sweeper || !count_layers(state, nodes)) return;
         over = true;
         g_explored_mass = mass + half_pow(static_cast<std::uint64_t>(depth)) * scale;
         if (region_row.empty()) state.solutions_found += static_cast<int>(std::min<u128>(state.result, 2));
-    }
+    };
+    counts(0);
     double cost[4] = {};  // the nodes each direction is thought to take
     double spent = 0;  // those the last estimates took
     if (!over) {
@@ -2832,6 +2845,7 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
             }
         }
         spent = static_cast<double>(state.branch_nodes - before);
+        if (best < HUGE_VAL) counts(best);
     }
     static const SweepOdds odds[] = {SweepOdds(kSpread[0]), SweepOdds(kSpread[1]), SweepOdds(kSpread[2])};
     const int won = state.sweep_pref;
