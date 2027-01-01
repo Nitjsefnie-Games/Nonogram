@@ -472,8 +472,7 @@ def rebench_folder(root, excludes, solver_cmd=None, repeat=1, timeout_s=None):
             dirnames[:] = []
             continue
         dirnames[:] = sorted(d for d in dirnames if d not in excludes)
-        for fname in sorted(filenames):
-            files.append(os.path.join(dirpath, fname))
+        files += [os.path.join(dirpath, fname) for fname in sorted(filenames)]
     # Shortest previous solve first, so results land in ascending order and
     # a run cut short has done the cheap ones; files without a header last.
     before = {p: previous_solve_time(p) for p in files}
@@ -492,11 +491,8 @@ def rebench_folder(root, excludes, solver_cmd=None, repeat=1, timeout_s=None):
         rebenched += 1
         old = before[path]
         was = f"{old:.4f}s -> " if old is not None else ""
-        if new_path != path:
-            moved += 1
-            print(f"  {path}  ->  {new_path}  ({was}{elapsed:.4f}s)")
-        else:
-            print(f"  {path}  ({was}{elapsed:.4f}s)")
+        moved += new_path != path
+        print(f"  {path}{'  ->  ' + new_path if new_path != path else ''}  ({was}{elapsed:.4f}s)")
         if old is not None:
             paired.append((path, old, elapsed))
 
@@ -605,8 +601,7 @@ def main():
         solve_puzzle_text("1\n1\n---\n1\n1")
 
     if args.rebench:
-        rebench_folder(args.rebench, set(args.exclude), solver_cmd=args.solver_cmd, repeat=args.repeat,
-                       timeout_s=args.timeout)
+        rebench_folder(args.rebench, set(args.exclude), solver_cmd=args.solver_cmd, repeat=args.repeat, timeout_s=args.timeout)
         return
 
     if args.start is not None:
