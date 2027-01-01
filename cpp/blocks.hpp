@@ -143,6 +143,17 @@ public:
         return c;
     }
 
+    // The cells at which another part of the line begins: each a blank in every
+    // filling, with the same blocks before it, so that the choices on either
+    // side stay whatever the other side holds.
+    template <int W>
+    Cells<W> cuts(int n, const Cells<W>& unknown, const Cells<W>& known_full) const {
+        Left<W> left;
+        Later later;
+        if (!solve<true>(n, unknown, known_full, left, &later) || !left.open.any()) return Cells<W>{};
+        return later.words_ == 1 ? cuts<W>(later.one_, left.open.first()) : cuts<W>(later.two_, left.open.first());
+    }
+
     // n: the line's cells. False when no filling fits. With LANGUAGE, `later`
     // is set when a cell is open.
     template <bool LANGUAGE, int W>
@@ -196,6 +207,18 @@ private:
         for (int w = W - 1; w >= 0; --w) runs = (runs << __builtin_popcountll(kept.w[w])) | _pext_u64(x.w[w], kept.w[w]);
         const Bits head = (Bits{1} << before_[from]) - 1;
         return runs == ((packed_ & head) | ((packed_ >> (before_[from + k] - before_[from])) & ~head));
+    }
+
+    // first: the line's first open cell, which c may have elsewhere.
+    template <int W, int V>
+    static Cells<W> cuts(const Choices<V>& c, int first) {
+        Cells<W> at;
+        for (int j = 0, end = 0; j < c.blocks; ++j) {
+            const Cells<V> starts = c.starts.get(j);
+            if (j > 0 && end < starts.first()) at.add(end + first - c.open.first());
+            end = starts.last() + c.len[j];
+        }
+        return at;
     }
 
     // solve() for the k blocks of `len`, the whole clue of a line of n cells.

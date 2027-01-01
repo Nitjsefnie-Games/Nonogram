@@ -1,5 +1,6 @@
 """The solver's CI checks, after `make -C cpp`; CI has no core for run.sh."""
 import os
+import random
 import subprocess
 import sys
 from pathlib import Path
@@ -46,6 +47,32 @@ def test_count_where_states_recur_elsewhere_on_the_board():
     """Half of the search is saved by counts of the same subproblem on other lines."""
     run = subprocess.run(["cpp/solver", "nonograms/easy_large/36950"], cwd=ROOT, capture_output=True, text=True, check=True)
     assert "Found 3,399,038 solution" in run.stdout
+
+
+def clues(grid):
+    lines = ["".join("x" if full else " " for full in line).split() for line in grid]
+    return "\n".join(" ".join(str(len(run)) for run in line) or "0" for line in lines)
+
+
+def test_parts_that_share_lines_multiply(tmp_path):
+    """Nine small puzzles between full lines: each line has choices in three of them."""
+    def solve(grid):
+        (tmp_path / "puzzle").write_text(f"{clues(grid)}\n---\n{clues(zip(*grid))}\n")
+        env = {**os.environ, "NONOGRAM_MAX_NODES": "20000"}  # counted as one region it takes more
+        run = subprocess.run(["cpp/solver", str(tmp_path / "puzzle")], cwd=ROOT, env=env, capture_output=True, text=True, check=True)
+        return int(run.stdout.split("Found ")[1].split()[0].replace(",", ""))
+
+    size, step = 7, 12
+    for seed in range(3):
+        places = [random.Random(9 * seed + i).sample(range(size), size) for i in range(9)]
+        puzzles = [set(enumerate(place)) | {(i % size, min(place[i % size] + 1, size - 1))} for i, place in enumerate(places)]
+        board = [[r % step in (8, 9, 10) or c % step in (8, 9, 10) for c in range(3 * step - 5)] for r in range(3 * step - 5)]
+        product = 1
+        for i, full in enumerate(puzzles):
+            product *= solve([[(r, c) in full for c in range(size)] for r in range(size)])
+            for r, c in full:
+                board[i // 3 * step + r][i % 3 * step + c] = True
+        assert solve(board) == product
 
 
 def test_clue_numbers(tmp_path):

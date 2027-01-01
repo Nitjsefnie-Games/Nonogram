@@ -324,11 +324,15 @@ policy the stats build no longer carries:
   subtrees the most-constrained order avoids. A Python model of that DP
   holds 1.2M distinct column-state tuples after 13 of easy_medium/108's
   20 rows, more states than the puzzle has solutions.
-- **Column cuts in the region split** (treating a column as independent
-  segments at every boundary where its clue automaton has one viable
-  state, so rows above and below multiply): exact, fires on 60% of
+- **Line cuts at every node of the region split** (treating a column as
+  independent segments at every boundary where its clue automaton has one
+  viable state, so rows above and below multiply): exact, fires on 60% of
   pikachu's splits, but only where a plain split was near; 7785 431M
-  against 860M counted in 60 s, 16900 4.2e9 against 12.7e9.
+  against 860M counted in 60 s, 16900 4.2e9 against 12.7e9. Shipped for
+  rows and columns in regions too large for a sweep without trial
+  (`RegionPart` in `sweep.hpp`), where hard/3867 and
+  partially_solved/29433 fall into halves. Inside the sweeps of six other
+  hard puzzles no state had a second part of 16 cells worth a split.
 - **Probing only the K most constrained cells**: K=16 and 64 count
   nothing on pikachu and 16900 in 65 s and a fifth on 7785; the full
   pass's forced-cell detection is what keeps the search out of dead

@@ -197,11 +197,18 @@ private:
     std::size_t mask_ = 0, count_ = 0, max_pairs_ = 0;
 };
 
+// Cells of a region whose lines leave them their choices whatever the region's
+// other cells hold, by row and by column: the region's count is the product of
+// its parts', though they share lines.
+struct RegionPart { Cells<2> cells[2][kMaxFastCells]; int unknown = 0; };
+
 class SweeperBase {
 public:
     virtual ~SweeperBase() = default;
     // Takes the current region of the picture as the sweep's root.
     virtual void load(const Picture& pic) = 0;
+    // The parts of that region, the largest first, or none when it is one.
+    virtual std::vector<RegionPart> parts(const Picture& pic) const = 0;
     // Counts it in state.sweep_dir's direction into state.result; false when
     // stopped (as solve_backtrack).
     virtual bool run() = 0;
@@ -350,7 +357,9 @@ public:
             for (int i = 0; i < n_[s]; ++i) {
                 __m128i& h = root_hash_[s][i];
                 h = root_con_[s][i] = _mm_setzero_si128();
-                const LineCells<LW> c = root_cells_[s][i] = line_cells<LW, KW>((s == 0 ? pic.row_keys : pic.col_keys).data() + i * KW);
+                LineCells<LW> c = line_cells<LW, KW>((s == 0 ? pic.row_keys : pic.col_keys).data() + i * KW);
+                if (st_.part != nullptr) c = only_part(s, i, c);
+                root_cells_[s][i] = c;
                 if (!in.empty() && !in[static_cast<std::size_t>(i)]) continue;
                 h = tag_[s][i];
                 for (int p = 0; p < n_[1 - s]; ++p)
@@ -387,6 +396,62 @@ public:
         large_ = unknown > g_sweep_below;
         marks_.clear();
         frames_ = static_cast<std::size_t>(pic.unknown_count) + 3;
+    }
+
+    std::vector<RegionPart> parts(const Picture& pic) const override {
+        std::vector<int> up;  // a forest over the lines' parts, joined by the unknown cells
+        const auto find = [&](int x) {
+            while (up[static_cast<std::size_t>(x)] != x) x = up[static_cast<std::size_t>(x)] = up[static_cast<std::size_t>(up[static_cast<std::size_t>(x)])];
+            return x;
+        };
+        int first[2][kMaxFastCells];
+        bool cut = false;
+        BoardSet cuts[2][kMaxFastCells], open[kMaxFastCells];  // open: by row
+        for (int s = 0; s < 2; ++s) {
+            const std::vector<char>& in = s == 0 ? st_.region_row : st_.region_col;
+            for (int i = 0; i < n_[s]; ++i) {
+                if (!in.empty() && !in[static_cast<std::size_t>(i)]) continue;
+                const LineCells<LW> c = line_cells<LW, KW>((s == 0 ? pic.row_keys : pic.col_keys).data() + i * KW);
+                const BlockSpec& spec = (*specs_[s])[static_cast<std::size_t>(i)]->blocks;
+                const int n = n_[1 - s];
+                if (s == 0) open[i] = st_.part == nullptr ? c.unknown : c.unknown & part_cells(s, i);
+                if (c.unknown.any() && spec.takes(n)) {
+                    if (BlockSpec::words(n) == 1) cuts[s][i].w[0] = spec.cuts<1>(n, Cells<1>{{c.unknown.w[0]}}, Cells<1>{{c.full.w[0]}}).w[0];
+                    else if constexpr (LW == 2) cuts[s][i] = spec.cuts<2>(n, c.unknown, c.full);
+                    for (BoardSet left = cuts[s][i]; left.any() && !cut; left = left.minus(BoardSet::only(left.first()))) {
+                        const BoardSet before = c.unknown.below_only(static_cast<unsigned>(left.first()));
+                        cut = before.any() && c.unknown.minus(before).any();
+                    }
+                }
+                first[s][i] = static_cast<int>(up.size());
+                for (int k = cuts[s][i].count(); k >= 0; --k) up.push_back(static_cast<int>(up.size()));
+            }
+        }
+        const auto part = [&](int s, int i, int p) { return find(first[s][i] + cuts[s][i].below_only(static_cast<unsigned>(p) + 1).count()); };
+        const auto each_cell = [&](const auto& f) {
+            for (int i = 0; i < n_[0]; ++i)
+                for (int w = 0; w < LW; ++w)
+                    for (std::uint64_t m = open[i].w[w]; m != 0; m &= m - 1) f(i, 64 * w + __builtin_ctzll(m));
+        };
+        // The region is joined by its cells, so without a cut between two it is one.
+        if (!cut) return {};
+        each_cell([&](int row, int col) { up[static_cast<std::size_t>(part(0, row, col))] = part(1, col, row); });
+        int last = -1;
+        bool one = true;
+        each_cell([&](int row, int col) { const int p = part(0, row, col); one = one && (last < 0 || last == p); last = p; });
+        std::vector<RegionPart> parts;
+        if (one) return parts;
+        std::vector<int> number(up.size(), -1);
+        each_cell([&](int row, int col) {
+            int& k = number[static_cast<std::size_t>(part(0, row, col))];
+            if (k < 0) { k = static_cast<int>(parts.size()); parts.emplace_back(); }
+            RegionPart& p = parts[static_cast<std::size_t>(k)];
+            p.cells[0][row].add(col);
+            p.cells[1][col].add(row);
+            ++p.unknown;
+        });
+        std::sort(parts.begin(), parts.end(), [](const RegionPart& a, const RegionPart& b) { return a.unknown > b.unknown; });
+        return parts;
     }
 
     bool run() override {
@@ -476,6 +541,29 @@ public:
         if (wider_) wider_->untune();
     }
 
+    BoardSet part_cells(int s, int i) const {
+        BoardSet c;
+        for (int w = 0; w < LW; ++w) c.w[w] = st_.part->cells[s][i].w[w];
+        return c;
+    }
+    // Line i of side s with none but the part's cells unknown: the others as in
+    // any filling, in a row not always as in the columns.
+    LineCells<LW> only_part(int s, int i, LineCells<LW> c) {
+        const BoardSet mine = part_cells(s, i);
+        if (!mine.any()) return LineCells<LW>{BoardSet{}, c.full};
+        while (c.unknown.minus(mine).any()) {
+            std::uint64_t k[KW];
+            key(c, k);
+            const int p = c.unknown.minus(mine).first();
+            k[p >> 5] ^= 2ULL << (2 * (p & 31));  // EMPTY
+            SolvedLine e{};
+            solve(s, i, k, e);
+            for (int w = 0; w < KW; ++w) k[w] ^= e.delta[w];
+            c = line_cells<LW, KW>(k);
+        }
+        return c;
+    }
+
     // Makes ready for a sweep in direction `dir`.
     void start(int dir) {
         along_ = dir >> 1;
@@ -503,7 +591,7 @@ public:
         std::copy_n(root_hash_[1 - along_] + base_[1 - along_], span_[1 - along_], f.across);
         for (int i = 0; i < span_[along_]; ++i) {
             const LineCells<LW>& c = root_cells_[along_][base_[along_] + i];
-            f.along[i] = Line::of(root_hash_[along_][base_[along_] + i], window(c.unknown, 1 - along_), window(c.full, 1 - along_));
+            f.along[i] = Line::of(root_hash_[along_][base_[along_] + i], window(c.unknown, 1 - along_), Set{});  // cells() has the root's FULL ones
         }
     }
 
@@ -980,7 +1068,7 @@ private:
     // Solves line i of side s with key words k into e.delta and, for a
     // sweep, leaves its language hash to language().
     template <int L, class Entry>
-    void solve_blocks(const BlockSpec& spec, int n, const std::uint64_t* k, Entry& e) {
+    __attribute__((always_inline)) void solve_blocks(const BlockSpec& spec, int n, const std::uint64_t* k, Entry& e) {
         constexpr bool SWEEP = std::is_same_v<Entry, SolvedLine>;
         const LineCells<L> c = line_cells<L, KW>(k);
         BlockSpec::Left<L> left;
@@ -1005,7 +1093,7 @@ private:
         }
     }
     template <class Entry>
-    void solve(int s, int i, const std::uint64_t* k, Entry& e) {
+    __attribute__((always_inline)) void solve(int s, int i, const std::uint64_t* k, Entry& e) {
         const int n = n_[1 - s];
         const LineSpec& spec = *(*specs_[s])[static_cast<std::size_t>(i)];
         if (spec.blocks.takes(n)) {
@@ -1469,7 +1557,8 @@ private:
     // out of the table (medium/38332 +22% nodes, hard/23210 +14%, easy_large/7382
     // +12%, medium/18297 level); looking a state up only
     // after the first turns of its settles, while its entry arrives
-    // (medium/38332 +2 to +21% cycles, four others level or slower); proving
+    // (medium/38332 +2 to +21% cycles, four others level or slower), or the
+    // second value's before the first is searched (medium/38332 +13%); proving
     // the next cells of a row with one value dead from the same state, two to
     // six at once, then settling them together. A value dead later in the row is
     // dead there in 97 of 100 cases, but the proof is longer (medium/18297 +41%
