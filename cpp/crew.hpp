@@ -224,10 +224,10 @@ public:
     }
 
     // cost[d] = sweeper.estimate(d, ...) for the directions `dirs`, side by side.
-    void estimate(SweeperBase& sweeper, const Picture& pic, const std::vector<int>& dirs, double enough, std::size_t sampled, double* cost) {
+    void estimate(SweeperBase& sweeper, const Picture& pic, const std::vector<int>& dirs, double enough, std::size_t sampled, double* cost, int round = 0) {
         pic_ = &pic;
         sweeper_ = &sweeper;
-        estimates_ = Estimates{&dirs, enough, sampled, cost};
+        estimates_ = Estimates{&dirs, enough, sampled, cost, round};
         next_ = 0;
         std::unique_lock<std::mutex> lock(mutex_);
         launch(true);
@@ -271,7 +271,7 @@ private:
         std::uint64_t nodes = 0;  // those main_ has been told of
         std::thread thread;
     };
-    struct Estimates { const std::vector<int>* dirs; double enough; std::size_t sampled; double* cost; };
+    struct Estimates { const std::vector<int>* dirs; double enough; std::size_t sampled; double* cost; int round; };
 
     void work(Helper& h) {
         SolveState& st = h.state;
@@ -303,7 +303,7 @@ private:
         const Estimates& e = estimates_;
         for (std::size_t i; (i = next_++) < e.dirs->size();) {
             const int dir = (*e.dirs)[i];
-            e.cost[dir] = s.estimate(dir, e.enough, e.sampled);
+            e.cost[dir] = s.estimate(dir, e.enough, e.sampled, e.round);
         }
     }
 

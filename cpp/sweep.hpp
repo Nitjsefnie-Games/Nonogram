@@ -200,9 +200,10 @@ public:
     // stopped.
     virtual bool run() = 0;
     // About how many nodes a sweep in direction `dir` takes, from `sampled`
-    // states of each layer; past `enough` it returns what it has.
+    // states of each layer; past `enough` it returns what it has. Each `round`
+    // samples others.
     static constexpr std::size_t kSampled = 32;
-    virtual double estimate(int dir, double enough, std::size_t sampled = kSampled) = 0;
+    virtual double estimate(int dir, double enough, std::size_t sampled = kSampled, int round = 0) = 0;
     // Swaps each two neighbouring lines that take fewer states the other way
     // round, for every later sweep in direction `dir`. True when it swapped
     // any.
@@ -443,10 +444,11 @@ public:
     // stands for, and searched one node further (Chen's estimate of a tree, on
     // a graph: sample() joins what meets). A state that the table holds costs
     // its node only.
-    double estimate(int dir, double enough, std::size_t sampled) override {
-        if (wide_) return wider_->estimate(dir, enough, sampled);
+    double estimate(int dir, double enough, std::size_t sampled, int round) override {
+        if (wide_) return wider_->estimate(dir, enough, sampled, round);
         start(dir);
         sample_root(dir);
+        salt_ += static_cast<std::uint64_t>(round) * 0x9E3779B97F4A7C15ULL;
         const double total = advance(dir, kMaxFastCells, enough, sampled);
         drop(layers_);
         return total;
