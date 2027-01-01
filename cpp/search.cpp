@@ -360,6 +360,24 @@ constexpr double kSweepHopeless = 2.0;
 // insane/7785 +9%); after four without the limit (insane/7785 +6%); counting a shorter
 // sweep of another direction as the end of a row (medium/18297 level).
 constexpr double kSweepSure = 40.0;
+// While probing is on and states are met again, up to kRounds more estimates are
+// averaged into the first ones, by their logs, while the least is over kRoundPays
+// times what they all took. From one 32 samples rank the directions by luck, and an
+// average ranks them better than as many samples at once do: those come out too high
+// alike, as most meetings of states go unseen. Instructions over 16 sampling seeds:
+// easy_medium/38583 -21%, medium/38332 -9%, hard/3867 and hard/23210 level; over 8
+// and 4 extreme/2712 -14%, as one seed no longer takes 2.5 times the others',
+// extreme/30254 +3%, insane/7785 -5%. Not shipped: two at once everywhere
+// (easy_large/40244 and easy_large/7382 +12%), also while probing is switched off
+// (hard/30532 +35%), at 10 times what they took (medium/18297 +11%), up to seven
+// (hard/3867 +3%); two of half the samples each for the finer estimates below
+// (level), four (hard/3867 +13%). Nor a cap on a layer's states by how many of its
+// samples met once and twice (Chao's estimate): it took the error of 256 samples on
+// medium/38332 from 170 times to 2, but is too low where a few states take most
+// paths, in some directions alone, and hard/3867 took 2.5 times the instructions,
+// averaged with the other or not.
+constexpr int kRounds = 3;
+constexpr double kRoundPays = 30.0;
 // The directions within kSweepFar of the least are estimated again from kFiner
 // times the samples once the runs since the last estimates took kFinerPays times
 // the nodes that costs, and either a direction ran kSweepOutran times its estimate
@@ -2751,6 +2769,20 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
             }
             least = std::min(least, cost[dir]);
             best = std::min(best, cost[dir]);
+        }
+        if (sweeper && !over && !latched && !rare()) {
+            std::vector<int> near;
+            for (int d = 0; d < 4; ++d) if (cost[d] <= kSweepFar * best) near.push_back(d);
+            for (int round = 1; round <= kRounds && best > kRoundPays * static_cast<double>(state.branch_nodes - before); ++round) {
+                double more[4];
+                const double enough = kSweepFar * kSweepHopeless * best;
+                if (state.crew) state.crew->estimate(*sweeper, pic, near, enough, SweeperBase::kSampled, more, round);
+                for (const int d : near) {
+                    if (!state.crew) more[d] = sweeper->estimate(d, enough, SweeperBase::kSampled, round);
+                    cost[d] *= std::pow(more[d] / cost[d], 1.0 / (round + 1));
+                }
+                best = *std::min_element(cost, cost + 4);
+            }
         }
         if (sweeper && !over && best < HUGE_VAL) {
             if (!rare() && state.tuned > 0) {
