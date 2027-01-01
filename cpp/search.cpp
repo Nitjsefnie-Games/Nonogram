@@ -363,8 +363,15 @@ constexpr double kSweepHopeless = 2.0;
 // (hard/3867 +4%, four others level, 8 seeds); more samples before a trial is given
 // up (five corpus puzzles level over 8 seeds, extreme/2712 and extreme/30254 over
 // 4).
+// None are made while the direction ahead won last and is thought to take less than
+// kSweepProven times what that sweep took, as they seldom change it. Instructions:
+// hard/23210 -8% (16 seeds), hard/3867 -3% (12), extreme/2712 -19% (3),
+// extreme/30254 -10% (2), four others level (8). Not shipped: waiting for 10 times
+// the cost whoever is ahead (hard/3867 +3%, extreme/2712 -2% and +24%), for 20 times
+// (hard/3867 +20%) or for 1 (medium/38332 +61%); estimating only the nearest two
+// again (hard/3867 +18%).
 constexpr std::size_t kFiner = 8;
-constexpr double kFinerPays = 3.0, kFinerWorth = 10.0, kSweepOutran = 1.5, kSweepFar = 8.0;
+constexpr double kFinerPays = 3.0, kFinerWorth = 10.0, kSweepOutran = 1.5, kSweepFar = 8.0, kSweepProven = 4.0;
 // The deviation of log2(nodes / estimate) at 32, 256 and 2048 samples.
 constexpr double kSpread[] = {2.0, 1.4, 0.9};
 // Which of two neighbouring lines a sweep takes first changes the states between
@@ -2736,7 +2743,8 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
             given_up = true;
             break;
         }
-        const bool refines = sweeper && finer + 1 < std::size(odds);
+        const bool proven = dir == won && least < kSweepProven * state.last_sweep;
+        const bool refines = sweeper && finer + 1 < std::size(odds) && !proven;
         const double pays = kFinerPays * kFiner * spent;
         const bool worth = least > kFinerWorth * kFiner * spent;
         if (refines && ran >= pays && (worth || age[0] >= outrun(0) || age[1] >= outrun(1) || age[2] >= outrun(2) || age[3] >= outrun(3))) {
