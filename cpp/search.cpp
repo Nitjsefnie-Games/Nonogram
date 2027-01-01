@@ -462,7 +462,8 @@ constexpr std::size_t kTuneSampled = 64;
 // limits (2 sampling seeds): 900 cells medium/18297 4.5 times, easy_large/7382 +20%,
 // easy_large/32291 +19%; 1200 cells 7 times, +30% and 5 times, hard/30532 6 times.
 // Other caps (3 and 4): 2 medium/18297 +7%, others level; 5 easy_large/40244 +19%,
-// hard/23210 +5%. kTrialStart at 3000: hard/23210 +54%, easy_large/40244 +9%.
+// hard/23210 +5%. Other kTrialStarts (16): at 10000 hard/23210 +22%, easy_large/40244
+// +38%, easy_large/7382 -5% and hard/3867 -6% (4); at 40000 easy_large/7382 +63%.
 constexpr int kTrialBelow = 800;
 constexpr double kTrialCap = 3.0;
 // An estimate stops at what the trial has left, so one that gets there counts
@@ -483,7 +484,7 @@ constexpr double kTrialHopeless = 4.0;
 // In living regions too extreme/2712 +60% (4); 30 and 40 cells instead of 20 cost
 // medium/18297 2%.
 constexpr double kTrialHalves = 20.0;
-constexpr std::uint64_t kTrialStart = 10000;
+constexpr std::uint64_t kTrialStart = 20000;
 // By the same measure a branch is chosen in count mode while kDeadShare times as many
 // branch values had no solution as had one, from kDeadChildren such on: the cell
 // whose two halves are thought to take the fewest nodes together. Elsewhere it is the
