@@ -163,8 +163,10 @@ python categorize.py --timeout 60          # leave a puzzle after 60 s
 Only black-and-white puzzles are accepted; colored ones and those that hide some
 clue numbers are skipped. When webpbn does not answer, the harvest stops, and the
 next one asks for the same ID again. A puzzle left at the timeout goes to
-`nonograms/partially_solved/` when a solution was found. While a puzzle is being solved the clues are written to `nonograms/in_progress/<id>`
-so a crash leaves no orphaned ID.
+`nonograms/partially_solved/` when a solution was found; `--rebench DIR`, which
+solves the files under DIR again, leaves it as it was. While a puzzle is being
+solved the clues are written to `nonograms/in_progress/<id>` so a crash leaves no
+orphaned ID.
 
 ### Difficulty categories
 
