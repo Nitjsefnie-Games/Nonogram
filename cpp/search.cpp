@@ -443,7 +443,9 @@ constexpr std::size_t kTuneSampled = 64;
 // kTrialBelow cells is given back to probing when the estimate or the trial
 // comes to kTrialCap times the search's work so far (probes and branch nodes,
 // less the trials given up): at 2 easy_medium/8098 takes twice the
-// instructions, at 4 medium/18297 a quarter more. None starts before kTrialStart of that work, nor while
+// instructions, and no other constant wins everywhere (at 6, 2 to 8 sampling seeds:
+// insane/7785 -15% instructions, extreme/30254 -14%, medium/18297 +4%, extreme/2712
+// +12%, hard/23210 +18%, hard/3867 +23%). None starts before kTrialStart of that work, nor while
 // the trials given up outweigh it, so they cost a bounded factor at worst.
 // Measured on the corpus: racing two directions to the end instead of one,
 // hard/3867 slower and medium/18297 1.5x the nodes; no size limit,
@@ -1588,6 +1590,7 @@ class SweeperBase;
 
 class Crew;
 struct SolveState;
+struct RegionPart;
 bool goes_on(SolveState& st);
 
 struct SolveState {
@@ -1670,6 +1673,8 @@ struct SolveState {
     // 1.5M nodes spent 2% of its instructions on that sum.
     StateTable::Key region_key{0, 0};
     std::vector<char> region_col;   // the region's columns (with region_row)
+    const RegionPart* part = nullptr;  // the region's cells when its lines have others too
+    std::vector<RegionPart> parts;     // of a node about to branch that turned out to have some
     // Undo trail of the per-line contributions: a node that brings a
     // dirty line up to date records the value it replaced, and a parent
     // restores everything its child's subtree recorded once the child's
@@ -3261,6 +3266,14 @@ Pass probe_board(const std::vector<const LineSpec*>& mapped_rows, const std::vec
     return pass;
 }
 
+// The picture's row keys with none but the part's unknown cells so.
+std::vector<std::uint64_t> rows_of(const RegionPart& part, const Picture& pic) {
+    std::vector<std::uint64_t> keys(pic.row_keys);
+    const std::size_t kw = static_cast<std::size_t>(pic.key_words);
+    for (std::size_t i = 0; i < keys.size(); ++i) keys[i] &= ~kUnknownBits | _pdep_u64(part.cells[0][i / kw].w[i % kw / 2] >> (32 * (i % kw & 1)), kUnknownBits);
+    return keys;
+}
+
 bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
                      const std::vector<const LineSpec*>& mapped_cols,
                      Picture& pic,
@@ -3293,6 +3306,11 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
     // line key was 27% of the latched node on hard/6689.
     const int kw = pic.key_words;
     const std::uint64_t* rk = pic.row_keys.data();
+    std::vector<std::uint64_t> part_keys;
+    if (state.part) {
+        part_keys = rows_of(*state.part, pic);
+        rk = part_keys.data();
+    }
     {
         const int* tr = trail.changed_cell_indices.data();
         const std::size_t n = trail.changed_cell_indices.size();
@@ -3315,8 +3333,10 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
         for (int wd = 0; wd < trail.row_words; ++wd) {
             std::uint64_t m = state.region_bits[static_cast<std::size_t>(wd)] & ~zero_rows[wd];
             while (m != 0) {
-                n_unknown += uir[64 * wd + __builtin_ctzll(m)];
+                const int r = 64 * wd + __builtin_ctzll(m);
                 m &= m - 1;
+                if (state.part) for (int w = 0; w < kw; ++w) n_unknown += __builtin_popcountll(rk[r * kw + w] & kUnknownBits);
+                else n_unknown += uir[r];
             }
         }
     }
@@ -3328,13 +3348,16 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
     // Looked up before the split and the probing: a hit here saves both.
     StateTable::Key state_key{0, 0};
     const bool use_state_cache = state.use_state_cache;
-    bool cache_this_node = use_state_cache;  // cleared when the node's size bucket is gated off
+    // Cleared when the node's size bucket is gated off, and in a part of a
+    // region: another part of it can have the same lines. Its sweeps' states
+    // go by its own cells.
+    bool cache_this_node = use_state_cache && state.part == nullptr;
     SmallTimer small_timer(n_unknown);
     int nb = 0;  // node-size bucket: log2 of the unknown cells
     // The node-size bucket is log2 of the unknown cells (it was a shift
     // loop: hard/3867 at 1.5M nodes, 34 million instructions).
     nb = std::min(63 - __builtin_clzll(static_cast<std::uint64_t>(n_unknown)), SolveState::kScBuckets - 1);
-    if (use_state_cache && state.sc_off[nb]) {
+    if (cache_this_node && state.sc_off[nb]) {
         // Gated off: no key, no lookup, no store (the trail's dirty lists
         // keep accumulating and are applied at the next node that needs
         // the key). Sample again after a stretch, the tree changes.
@@ -3477,6 +3500,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
     int best_col = -1;
     std::int8_t best_first_val = FULL;
     bool sweeping = false;
+    const bool splits_lines = state.count_mode && use_state_cache && g_fast_mode;
     if (state.count_mode) {
         // Split the region's unknown cells into independent regions: rows
         // and columns joined by an unknown cell. More than one means the
@@ -3520,6 +3544,13 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
         // hard/3867 at 1.5M nodes: 180 million instructions, 0.9%).
         if (region) {
             for (int wd = 0; wd < row_words; ++wd) left[wd] &= state.region_bits[static_cast<std::size_t>(wd)];
+        }
+        if (state.part) {
+            for (int r = 0; r < H; ++r) {
+                std::uint64_t open = 0;
+                for (int w = 0; w < kw; ++w) open |= rk[r * kw + w] & kUnknownBits;
+                if (open == 0) left[r >> 6] &= ~(1ULL << (r & 63));
+            }
         }
         // Component i's rows as a bitset at comp_rows[i * row_words ..]; a
         // per-row root array needed an H-wide fill at every node.
@@ -3642,6 +3673,26 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
             }
             }
         }
+        // Nor do parts of it that only share lines need each other. Instructions
+        // over eight sampling seeds: hard/3867 11.5G to 7.2G, partially_solved/29433
+        // 24G to 1.0G (the smallest part first: 7.8G and 1.2G). Regions down to
+        // 60 cells too: five more puzzles have parts there, all of few nodes.
+        // Looked for before a trial and before a branch alone, as most boards
+        // are solved by probes, which restart the node with each pass.
+        std::vector<RegionPart> parts = std::exchange(state.parts, {});
+        const bool on_trial = !state.skip_probing && state.sweep_dir < 0 && state.branch_depth > 0 && n_unknown > g_sweep_below && n_unknown <= g_trial_below
+            && state.useful_work() >= std::max(kTrialStart, state.trial_spent);
+        if (on_trial && roots == 1 && splits_lines && parts.empty()) {
+            if (!state.sweeper) make_sweeper(state, kw, mapped_rows, mapped_cols);
+            parts = state.sweeper->parts(pic);
+        }
+        if (!parts.empty()) {
+            roots = static_cast<int>(parts.size());
+            comp_rows.assign(static_cast<std::size_t>(roots) * row_words, 0);
+            for (int i = 0; i < roots; ++i)
+                for (int r = 0; r < H; ++r)
+                    if (parts[static_cast<std::size_t>(i)].cells[0][r].any()) comp_rows[static_cast<std::size_t>(i * row_words + (r >> 6))] |= 1ULL << (r & 63);
+        }
         if (g_debug_stats && !state.used_backtrack && !region) {
             std::fprintf(stderr, "cache-stats: regions at first branch=%d, unknown cells per region:", roots);
             for (int i = 0; i < roots; ++i) {
@@ -3695,6 +3746,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
             std::vector<std::uint64_t> saved_region_bits = state.region_bits;
             const std::vector<char> saved_region_col = state.region_col;
             const StateTable::Key saved_region_key = state.region_key;
+            const RegionPart* const saved_part = state.part;
             const std::vector<std::uint64_t> comps(comp_rows.begin(), comp_rows.end());
             const double scale_at_split = g_mass_scale;
             g_mass_scale = scale_at_split / static_cast<double>(roots);
@@ -3716,7 +3768,12 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
                 {
                     const StateTable::Key* rh = state.row_hash.data();
                     const StateTable::Key* ch = state.col_hash.data();
-                    const std::uint64_t* rkw = pic.row_keys.data();
+                    std::vector<std::uint64_t> own;
+                    if (!parts.empty()) {
+                        state.part = &parts[static_cast<std::size_t>(region_index)];
+                        own = rows_of(*state.part, pic);
+                    }
+                    const std::uint64_t* rkw = parts.empty() ? rk : own.data();
                     static thread_local std::vector<std::uint64_t> col_mask;
                     col_mask.assign(static_cast<std::size_t>(kw), 0);
                     std::uint64_t ka = 0, kb = 0;
@@ -3756,6 +3813,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
             state.region_bits = saved_region_bits;
             state.region_col = saved_region_col;
             state.region_key = saved_region_key;
+            state.part = saved_part;
             state.result = total;
             g_mass_scale = scale_at_split;
             g_explored_mass = mass_at_split + half_pow(static_cast<std::uint64_t>(state.branch_depth)) * scale_at_split;
@@ -3764,8 +3822,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
             }
             return true;
         }
-        if (!state.skip_probing && state.sweep_dir < 0 && state.branch_depth > 0 && n_unknown > g_sweep_below && n_unknown <= g_trial_below
-            && state.useful_work() >= std::max(kTrialStart, state.trial_spent)) {
+        if (on_trial) {
             bool given_up = false;
             const bool go_on = race_sweeps(mapped_rows, mapped_cols, pic, state, on_solution, trail, true, given_up);
             if (!given_up) return go_on;
@@ -4175,6 +4232,10 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
         }
         if (!have_best) {
             return true;
+        }
+        if (splits_lines && engine && n_unknown > g_sweep_below) {
+            state.parts = state.sweeper->parts(pic);
+            if (!state.parts.empty()) return solve_backtrack(mapped_rows, mapped_cols, pic, state, on_solution, trail);
         }
         if (g_debug_impl) {
             static thread_local std::vector<std::pair<int, std::int8_t>> forced;

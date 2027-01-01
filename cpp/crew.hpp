@@ -318,6 +318,7 @@ private:
             s.sweeper->follow(*sweeper_);
             s.region_row = main_.region_row;
             s.region_col = main_.region_col;
+            s.part = main_.part;
             s.sweep_dir = main_.sweep_dir;
             s.race_limit = ~0ULL;
             s.solutions_found = 0;
