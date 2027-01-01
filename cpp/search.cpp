@@ -34,6 +34,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <random>
 #include <string>
 #include <string_view>
@@ -2870,14 +2871,15 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
         spent = static_cast<double>(state.branch_nodes - before);
         if (best < HUGE_VAL) counts(best);
     }
-    static const SweepOdds odds[] = {SweepOdds(kSpread[0]), SweepOdds(kSpread[1]), SweepOdds(kSpread[2])};
+    static std::optional<SweepOdds> odds[std::size(kSpread)];  // each made when a race first asks for it: most small puzzles never do
     const int won = state.sweep_pref;
     cost[won] /= kSweepLoyal;
     const auto outrun = [&](int d) { return kSweepOutran * cost[d] * (d == won ? kSweepLoyal : 1); };
     double age[4] = {}, ran = 0;  // the nodes each direction, and all since the last estimates, have run
     std::size_t finer = 0;
     while (!over) {
-        const auto due = [&](int d, double at) { return odds[finer](at, cost[d]); };
+        if (!odds[finer]) odds[finer].emplace(kSpread[finer]);
+        const auto due = [&](int d, double at) { return (*odds[finer])(at, cost[d]); };
         int dir = 0;
         for (int d = 1; d < 4; ++d) if (due(d, age[d]) < due(dir, age[dir])) dir = d;
         double next = HUGE_VAL;
