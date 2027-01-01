@@ -3281,16 +3281,11 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
         // Instructions over eight sampling seeds: hard/3867 11.5G to 7.2G,
         // partially_solved/29433 24G to 1.0G (the smallest part first: 7.8G and
         // 1.2G). In regions down to 60 cells five more puzzles have parts, all
-        // of few nodes. Looked for before a trial and before a branch alone, as
-        // most boards are solved by probes, which restart the node with each
-        // pass.
+        // of few nodes. Looked for once probes settle nothing more, as most
+        // boards are solved by them, which restart the node with each pass.
         std::vector<RegionPart> parts = std::exchange(state.parts, {});
         on_trial = !state.skip_probing && state.sweep_dir < 0 && state.branch_depth > 0 && n_unknown > g_sweep_below && n_unknown <= g_trial_below
             && state.useful_work() >= std::max(kTrialStart, state.trial_spent);
-        if (on_trial && roots == 1 && splits_lines && parts.empty()) {
-            if (!state.sweeper) make_sweeper(state, kw, mapped_rows, mapped_cols);
-            parts = state.sweeper->parts(pic);
-        }
         if (!parts.empty()) {
             roots = static_cast<int>(parts.size());
             comp_rows.assign(static_cast<std::size_t>(roots) * row_words, 0);
