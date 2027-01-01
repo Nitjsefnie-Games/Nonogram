@@ -711,12 +711,21 @@ private:
                 if (left[0][b] == 0) continue;
                 std::uint64_t keys[64];
                 behind(t, ways, b, keys);
+                // Most places have no key (63 to 82% on insane/7785), and no branch tells
+                // which, as that is hard to foresee.
+                std::uint64_t hashes[64], its_ways[64];
+                unsigned some = 0;
+                fillings_ += static_cast<unsigned>(__builtin_popcountll(left[0][b]));
                 for (std::uint64_t m = left[0][b]; m != 0; m &= m - 1) {
                     const std::uint32_t i = static_cast<std::uint32_t>(__builtin_ctzll(m));
-                    ++fillings_;
-                    const std::uint64_t h = hash(keys[i]), first = h >> shift_;
+                    const std::uint64_t h = hashes[some] = hash(keys[i]), first = h >> shift_;
+                    its_ways[some] = ways_of_[at + 64 * b + i];
+                    some += taken_[first >> 6] >> (first & 63) & 1;
+                }
+                for (unsigned k = 0; k < some; ++k) {
+                    const std::uint64_t h = hashes[k], first = h >> shift_;
                     __builtin_prefetch(&begins_[first]);
-                    pass_on() = Made{h << (64 - shift_), cells, ways_of_[at + 64 * b + i], first};
+                    pass_on() = Made{h << (64 - shift_), cells, its_ways[k], first};
                 }
             }
         });
@@ -835,7 +844,8 @@ private:
             while (c < count && to[c].byte < byte) ++c;
             if (c == count) break;
             Gate gate{side.crossings[c].cell, byte, 58, {}};
-            while (1ULL << (64 - gate.hash) < 8 * halves.size() && 64 - gate.hash < 8 * (bytes - byte)) --gate.hash;
+            // Eight times the keys in bits take 10% more cycles on insane/7785's large regions.
+            while (1ULL << (64 - gate.hash) < 4 * halves.size() && 64 - gate.hash < 8 * (bytes - byte)) --gate.hash;
             gate.bits.resize(1ULL << (58 - gate.hash));
             for (const Half& h : halves) gate.bits[gate.place(h.key) >> 6] |= 1ULL << (gate.place(h.key) & 63);
             gates_.push_back(std::move(gate));
@@ -852,8 +862,10 @@ private:
         full_room_ = std::min(63, free_ + 64 - shift_);
         packed_ = __builtin_popcountll(full_bits_) <= full_room_;
         begins_.assign((1ULL << (64 - shift_)) + 1, 0);
+        taken_.assign((begins_.size() + 63) / 64, 0);
         for (Half& h : halves) {
             h.key = hash(h.key);
+            taken_[h.key >> shift_ >> 6] |= 1ULL << (h.key >> shift_ & 63);
             ++begins_[(h.key >> shift_) + 1];
         }
         for (std::size_t b = 1; b < begins_.size(); ++b) begins_[b] += begins_[b - 1];
@@ -896,6 +908,7 @@ private:
     int free_ = 0, full_room_ = 0;
     bool packed_ = false;
     std::vector<std::uint32_t> begins_;  // where those begin
+    std::vector<std::uint64_t> taken_;   // a bit for each place of begins_ that has some
     int shift_ = 0;
     std::vector<Gate> gates_;
     const Gate* gate_[kMaxCells + 1] = {};  // for a filling made from the cell before this one on
