@@ -10,6 +10,7 @@
 #include "external/ankerl/unordered_dense.h"
 
 #include <fcntl.h>
+#include <malloc.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <x86intrin.h>
@@ -2711,6 +2712,9 @@ void make_sweeper(SolveState& state, int key_words, const std::vector<const Line
 // those ahead can go on from each few neighbouring states, the others left free (up to
 // 40% fewer fillings, for more than they cost).
 bool count_layers(SolveState& state, double nodes) {
+    // What the lists of one region took is kept for those of the next: a page that is
+    // given back and asked for again costs some 8000 cycles.
+    [[maybe_unused]] static const bool kept = mallopt(M_MMAP_THRESHOLD, 1 << 30) != 0 && mallopt(M_TRIM_THRESHOLD, INT_MAX) != 0;
     const double most = nodes == 0 ? kMostKeys : std::min(kMostKeysEver, std::pow(nodes * kNodeFillings / kBoundFillings, 1 / kBoundPower));
     if (most < kMostKeys) return false;
     const std::vector<LayerCount::Line> rows = state.sweeper->lines(0), cols = state.sweeper->lines(1);
