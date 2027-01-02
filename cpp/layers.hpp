@@ -24,7 +24,7 @@
 class LayerCount {
 public:
     static inline std::size_t near = 1 << 16;  // keys in a part, below which 16 bits say where one is; less only in a test
-    static inline double few = 1 << 16;  // fillings of the last line, below which each meets the other end's keys at once; less only in a test
+    static inline double few = 1 << 16;  // fillings of the last line, below which each meets the other end's keys at once, and after which join() knows how many do; less only in a test
     static constexpr int kMaxCells = 62;  // of a line: its clue's automaton then has 64 states at most
 
     // A line of the board: its clue, its unknown cells and its FULL ones.
@@ -815,6 +815,9 @@ private:
 
     void join(Layer& y, const Pattern& p, std::uint32_t at, std::uint32_t n) {
         load(at, n);
+        // Where nearly all have one, as on medium/38309, the look is a wait for nothing.
+        const bool looks = !stores_ || static_cast<double>(looked_) < few || passed_ < looked_ / 8 * 7;
+        const std::uint64_t before = fillings_;
         const int blocks = static_cast<int>(y.line.len.size());
         std::uint64_t left[kMaxCells + 1][kBunch];  // of the keys, by the block that is placed
         bool asked[kMaxCells + 1];
@@ -864,8 +867,9 @@ private:
                     const std::uint32_t i = static_cast<std::uint32_t>(__builtin_ctzll(m));
                     const std::uint64_t h = hashes[some] = hash(keys[i]), first = h >> shift_;
                     its_ways[some] = ways_of_[at + 64 * b + i];
-                    some += taken_[first >> 6] >> (first & 63) & 1;
+                    some += looks ? taken_[first >> 6] >> (first & 63) & 1 : 1;
                 }
+                passed_ += some;
                 if (stores_) {
                     for (unsigned k = 0; k < some; ++k) hashes[k] |= cells;
                     put_in_parts<true>(hashes, its_ways, some);
@@ -878,6 +882,7 @@ private:
                 }
             }
         });
+        looked_ += fillings_ - before;
     }
     // What the last line's fillings come to is kept in parts as well, by the first bits
     // of its hash, with the cells in those that are free: what is alike meets the other
@@ -1112,6 +1117,7 @@ private:
     std::vector<std::uint16_t> near_;    // the same for one of fewer than 2^16
     Made waiting_[kWaiting];
     bool stores_ = false;  // see meet_parts()
+    std::uint64_t looked_ = 0, passed_ = 0;  // the last line's fillings, and those whose place has a key
     Keys met_;
     unsigned turn_ = 0;
     std::vector<Four> halves_;  // the other end's keys
