@@ -72,29 +72,24 @@ public:
     std::uint64_t fillings() const { return fillings_; }
     std::uint64_t keys() const { return keys_; }  // met so far
 
-    // Once, where bound() is not past `most`. False when it takes more than `most`
-    // fillings, or a key or a table gets too large, or once stopped() says so, which is
-    // asked every few thousand keys; there is no going on then.
+    // Where bound() is not past `most`. False when it takes more than `most` fillings,
+    // or a key or a table gets too large, or once stopped() says so, which is asked every
+    // few thousand keys. goes_on() says whether run() can then be called again, for as
+    // many fillings more from the last whole line on.
     // The end that is thought to have the less to do takes the next line. The fillings
     // of the last one are only looked up among the other end's keys, as most go with
     // none of them.
     bool run(std::uint64_t most, bool (*stopped)() = [] { return false; }) {
         stopped_ = stopped;
-        for (std::size_t c = 0; c < cross_.size(); ++c)
-            if (cross_[c].open != 0) sides_[1].crossings.push_back(crossing(cross_[c], static_cast<int>(c), static_cast<int>(along_.size()), along_, true));
-        for (Side& s : sides_) {
-            for (std::size_t t = 0; t < lines_.size(); ++t)
-                if (places(s.crossings, t).back().byte >= kPlanes) return false;
-            s.from.push_back(Key{0, 1});
-        }
-        ways_ = lines_.empty();
-        most_ = most;
+        most_ = fillings_ + std::min(most, ~fillings_);
+        if (!std::exchange(goes_on_, false) && !begin()) return false;
         bool last = false;
-        for (on_ = 0; !lines_.empty() && on_ < 2; ++on_) look_ahead();
         while (sides_[0].at + sides_[1].at < lines_.size()) {
             last = sides_[0].at + sides_[1].at + 1 == lines_.size();
             on_ = sides_[1].work < sides_[0].work;
             Side& side = sides_[on_];
+            // A line that is thought to take too many is not begun.
+            if (side.made > static_cast<double>(most_ - fillings_)) return give_up();
             if (last) {
                 if (stopped_()) return false;
                 pool_ = Keys();  // its memory is for what meet() makes
@@ -105,7 +100,7 @@ public:
                 begin_parts(side.made);
                 if (mirrored_) set_mirror(side.crossings, side.at + 1);
             }
-            if (!(last ? take<true>(side.next, side.from) : take<false>(side.next, side.from))) return false;
+            if (!(last ? take<true>(side.next, side.from) : take<false>(side.next, side.from))) return !last && fillings_ > most_ && !too_many_ && give_up();
             keys_ += side.from.size();
             if (last) {
                 if (stores_) meet_parts();
@@ -120,6 +115,7 @@ public:
         }
         return true;
     }
+    bool goes_on() const { return goes_on_; }
     // Once run() is through. False when the count does not fit.
     bool count(unsigned __int128& ways) const {
         ways = ways_;
@@ -133,6 +129,24 @@ public:
     }
 
 private:
+    bool begin() {
+        for (std::size_t c = 0; c < cross_.size(); ++c)
+            if (cross_[c].open != 0) sides_[1].crossings.push_back(crossing(cross_[c], static_cast<int>(c), static_cast<int>(along_.size()), along_, true));
+        for (Side& s : sides_) {
+            for (std::size_t t = 0; t < lines_.size(); ++t)
+                if (places(s.crossings, t).back().byte >= kPlanes) return false;
+            s.from.push_back(Key{0, 1});
+        }
+        ways_ = lines_.empty();
+        for (on_ = 0; !lines_.empty() && on_ < 2; ++on_) look_ahead();
+        return true;
+    }
+    // Of what it has, only the keys before the next lines are kept.
+    bool give_up() {
+        pool_ = Keys();
+        goes_on_ = true;
+        return false;
+    }
     static Line turned(const Line& l, int cells) {
         Line m{std::vector<unsigned char>(l.len.rbegin(), l.len.rend()), 0, 0};
         for (int c = 0; c < cells; ++c) {
@@ -1051,7 +1065,7 @@ private:
     std::vector<Map> mirror_maps_;
     std::vector<Turn> mirror_;  // from a key to its mirror image, behind the line that is taken
     bool mirrored_ = false;     // whether the region is
-    bool fits_ = true, overflown_ = false, too_many_ = false;
+    bool fits_ = true, overflown_ = false, too_many_ = false, goes_on_ = false;
     int on_ = 0;  // the end that takes a line
     bool (*stopped_)() = nullptr;
     unsigned groups_ = 0;  // of keys taken

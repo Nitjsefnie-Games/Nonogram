@@ -116,6 +116,7 @@ int main() {
     }
     std::printf("%d boards with several fillings, %d with cells to fill of a shape met before, %d times one that is its own mirror image\n", living, again, folded);
     std::uint64_t keys = 0;
+    int resumed = 0;
     for (int round = 0; round < 10; ++round) {
         constexpr int kSize = 16;
         Lines lines[2];
@@ -145,12 +146,20 @@ int main() {
             static int asked;
             asked = 0;
             if (cut.run(~0ULL, [] { return ++asked == 3; }) || asked != 3 || cut.fillings() >= layers.fillings()) return 3;
+            LayerCount some(lines[dir], lines[1 - dir], 1e18);  // given up and gone on with, until a try is enough
+            for (std::uint64_t most = 1; !some.run(most); most *= 2) {
+                if (!some.goes_on()) return 6;
+                resumed += some.fillings() != 0;
+                LayerCount moved(std::move(some));
+                some = std::move(moved);
+            }
+            if (!some.count(same) || same != got[dir]) return 7;
         }
         if (got[0] != got[1] || got[0] == 0) {
             std::printf("large round %d: %llu by rows, %llu by columns\n", round, static_cast<unsigned long long>(got[0]), static_cast<unsigned long long>(got[1]));
             return 1;
         }
     }
-    std::printf("up to %llu keys\n", static_cast<unsigned long long>(keys));
-    return living > 30 && again > 5 && folded > 15 && keys > 20000 ? 0 : 1;
+    std::printf("up to %llu keys, %d times a count gone on with\n", static_cast<unsigned long long>(keys), resumed);
+    return living > 30 && again > 5 && folded > 15 && keys > 20000 && resumed > 50 ? 0 : 1;
 }
