@@ -69,7 +69,7 @@ public:
     }
     void prefetch(__m128i key) const { __builtin_prefetch(&slots_[index(key)]); }
     Line* find(__m128i key) {
-        Line &first = slots_[index(key)], &second = slots_[index(key) ^ 1];
+        Line &first = slots_[index(key)], &second = slots_[index(key) + 1];
         if (__builtin_expect(first.is(key), 1)) return &first;
         if (!second.is(key)) return nullptr;
         std::swap(first, second);
@@ -90,20 +90,20 @@ private:
     std::size_t index(__m128i key) const { return static_cast<std::size_t>(_mm_cvtsi128_si64(key)) & mask_; }
     Line* make_room(__m128i key) {
         const std::size_t i = index(key);
-        slots_[i ^ 1] = slots_[i];
+        slots_[i + 1] = slots_[i];  // empty only where slot i is
         return &slots_[i];
     }
     void alloc(std::size_t n) {
         slots_.assign(n, true, max_slots_);
-        mask_ = n - 1;
+        mask_ = n - 2;
     }
     void grow() {
         const std::size_t before = slots_.size();
         const std::size_t after = before * (before == kMinSlots ? 8 : 2);
         if (slots_.extend(after)) {
-            mask_ = after - 1;
+            mask_ = after - 2;
             for (std::size_t i = 0; i < before; i += 2) {
-                const Line line[2] = {slots_[i], slots_[i + 1]};
+                const Line line[2] = {slots_[i + 1], slots_[i]};
                 slots_[i] = slots_[i + 1] = Line{};
                 for (const Line& e : line) if (!none(e.key)) *make_room(e.key) = e;
             }
