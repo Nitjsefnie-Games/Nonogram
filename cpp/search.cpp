@@ -439,16 +439,18 @@ constexpr double kSpread[] = {2.0, 1.4, 0.9};
 // to take 1 / kAcrossGain of the nodes join it. Looks that found none take one node
 // in kAcrossShare at most, but for the first. 32 and 256 samples err by 5 to 100
 // times here, each on other ways, so the log mean of the two ranks them better than
-// either. A way that won a sweep of kAcrossLearnt nodes joins the race of each later
-// region thought to take kAcrossKnown from its start, and no others are looked for.
-// Its estimates count for less by as much as it beat those of the four directions, up
-// to kAcrossTrust times, the finer ones by the root of that. Instructions over
-// sampling seeds: extreme/2712 189G to 98G (24), extreme/30254 +6% (8), mostly for
-// looks that find nothing; ten others level (8), whose regions are smaller. Not
-// shipped, extreme/2712 over 24 seeds: a fixed trust of kAcrossTrust 140G against
-// 118G; without it at 2048 samples 111G against 98G; letting in all that are thought
-// shorter (extreme/30254 +31%); looks from any size on (hard/23210 +31%,
-// easy_large/40244 +46%).
+// either, and one with those of 2048 samples better than the last alone: with one
+// seed of 24 extreme/2712 kept to a way thought to take 69M nodes from 256 samples
+// and 1.1M from 2048 for all of its 10M (107G instructions, 59G now). A way that won
+// a sweep of kAcrossLearnt nodes joins the race of each later region thought to take
+// kAcrossKnown from its start, and no others are looked for. Its estimates count for
+// less by as much as it beat those of the four directions, up to kAcrossTrust times,
+// the finer ones by the root of that. Instructions over sampling seeds: extreme/2712
+// 189G to 98G (24), extreme/30254 +6% (8), mostly for looks that find nothing; ten
+// others level (8), whose regions are smaller. Not shipped, extreme/2712 over 24
+// seeds: a fixed trust of kAcrossTrust 140G against 118G; without it at 2048 samples
+// 111G against 98G; letting in all that are thought shorter (extreme/30254 +31%);
+// looks from any size on (hard/23210 +31%, easy_large/40244 +46%).
 // In a region thought to take kAcrossFrom nodes the known way's neighbours in kAcross
 // are estimated too, and the best of the three joins: 32 samples settle the first width
 // by luck, and extreme/2712 took its last 6 columns first where the last 9 take 15 to
@@ -3147,9 +3149,10 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
             for (std::size_t i = 0; i < near.size(); ++i) {
                 if (!state.crew) cost[i] = sweeper->estimate(near[i], kSweepHopeless * best, sampled);
                 Run& r = runs[was[i].second];
-                // Ways are told apart best by both sizes of sample (see kAcross).
-                if (runs.size() > 4 && finer == 0 && r.age < r.cost) cost[i] = std::sqrt(cost[i] * (r.cost - r.age) * loyal(r));
-                else cost[i] /= std::sqrt(r.lean);
+                // Ways are told apart best by all sizes of sample (see kAcross).
+                const bool averaged = runs.size() > 4 && r.age < r.cost;
+                if (!averaged || finer > 0) cost[i] /= std::sqrt(r.lean);
+                if (averaged) cost[i] = std::sqrt(cost[i] * (r.cost - r.age) * loyal(r));
                 if (cost[i] > left) cost[i] *= kTrialHopeless;
                 best = std::min(best, cost[i]);
                 r.age = 0;
