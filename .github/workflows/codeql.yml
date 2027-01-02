@@ -1,16 +1,10 @@
 name: codeql
 
 on:
-  # Every branch: Scorecard's SAST check wants commits analysed before master.
-  push:
-    paths-ignore:
-      - '**/*.md'
-      - 'LICENSE'
-      - '.gitignore'
   schedule:
     - cron: '47 3 * * 3'
   workflow_dispatch:
-  # ci gate calls it for pull requests.
+  # ci gate calls it for pull requests, so commits are analysed before master, and for pushes to master.
   workflow_call:
 
 permissions: {}
