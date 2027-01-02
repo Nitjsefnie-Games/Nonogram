@@ -26,11 +26,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))      # cpp/
 NONO = os.path.join(os.path.dirname(ROOT), "nonograms")
-# Folders without a finished count (no golden header) and the fully counted
-# puzzles that take minutes each; --exclude adds to these, it does not
-# replace them (a run that replaced them walked into in_progress and sat
+# Folders without a finished count (no golden header); --exclude adds to these, it
+# does not replace them (a run that replaced them walked into in_progress and sat
 # on an unfinishable puzzle for an hour).
-DEFAULT_EXCLUDE = ("partially_solved", "in_progress", "extreme", "insane")
+DEFAULT_EXCLUDE = ("partially_solved", "in_progress")
 
 
 def golden(path):

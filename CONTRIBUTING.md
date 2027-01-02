@@ -273,10 +273,8 @@ bench/nodes.py --compare bench/results/a-nodes.jsonl bench/results/b-nodes.jsonl
 ```
 
 `nodes.py` skips `partially_solved/` and `in_progress/` (no finished
-count to check), `extreme/` (fully counted puzzles that take minutes
-to hours each, 3867 ten minutes, 30254 forty) and `insane/` (six hours
-and up, 7785 twenty-two) by default; `--exclude`
-adds categories on top of those and `--include-all` runs everything.
+count to check) by default; `--exclude` adds categories on top of those
+and `--include-all` runs everything.
 
 Two things to know when reading those numbers. The corpus's two largest
 trees (`easy_large/6689`, `easy_large/3929`) run with probing shut off after the
