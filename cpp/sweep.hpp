@@ -805,6 +805,7 @@ private:
         Board board;
         BoardSet dirty[2];
         std::size_t self;  // its fixpoint()
+        int row, col, val;
         bool open, dead;
         int s, m, lookups, at[kMaxFastCells];
         __m128i hash[kMaxFastCells];
@@ -813,6 +814,7 @@ private:
     int begin_probe(Probe& x, int row, int col, int val, const __m128i* h) {
         if (g_debug_stats) ++g_stat_probes;
         const std::size_t self = x.self = fixpoint(row, col, val);
+        x.row = row; x.col = col; x.val = val;
         BoardSet* const dirty = x.dirty;
         dirty[0] = dirty[1] = BoardSet{};
         x.open = false;
@@ -850,10 +852,16 @@ private:
             const Fixpoint* most = nullptr;
             for (int s = 0; s < 2; ++s) {
                 for (int w = 0; w < KW; ++w) {
-                    for (std::uint64_t m = forced[s][w] & kUnknownBits; m != 0; m &= m - 1) {
+                    const std::uint64_t full = forced[s][w] << 1;
+                    std::uint64_t& kept = may_hold_[s][s == 0 ? row : col][w];
+                    for (std::uint64_t m = forced[s][w] & kUnknownBits & ((kept & full) | (kept << 1 & ~full)); m != 0; m &= m - 1) {
                         const int b = __builtin_ctzll(m), p = 32 * w + (b >> 1), v = static_cast<int>(forced[s][w] >> (b - 1)) & 1;
                         const Fixpoint& f = fixpoints_[s == 0 ? fixpoint(row, p, v) : fixpoint(p, col, v)];
-                        if (holds(f) && (most == nullptr || f.fill > most->fill)) most = &f;
+                        if (!holds(f)) {
+                            if (f.depth <= depth_) kept &= ~(1ULL << (b - 1 + v));  // for good: its node is over
+                        } else if (most == nullptr || f.fill > most->fill) {
+                            most = &f;
+                        }
                     }
                 }
             }
@@ -924,6 +932,8 @@ private:
             }
         }
         if (x.lookups >= kLongProbe) {
+            may_hold_[0][x.row][x.col >> 5] |= 1ULL << (2 * (x.col & 31) + x.val);
+            may_hold_[1][x.col][x.row >> 5] |= 1ULL << (2 * (x.row & 31) + x.val);
             fixpoints_[x.self] = Fixpoint{node_at_[static_cast<std::size_t>(depth_)], static_cast<std::int16_t>(depth_), static_cast<std::int16_t>(filled)};
             std::uint64_t* to = kept_.get() + x.self * fixpoint_words_;
             for (int s = 0; s < 2; ++s)
@@ -2277,6 +2287,9 @@ private:
     alignas(64) std::uint64_t noted_[KW * kLines] = {};
     __m128i pair_tag_[2][PAIRS ? kLines : 1];     // of PAIRS: a line's tag xor its blank
     alignas(64) __m128i pair_[PAIRS ? 64 : 1][2];  // and a cell settled so, on its line
+    // Per line and cell of it, bit 1 for FULL and 0 for EMPTY: a fixpoint is kept,
+    // or was and may be over.
+    std::uint64_t may_hold_[2][32 * KW][KW] = {};
     __m128i opened_[4];  // open() of (opened_row_, opened_col_)
     int opened_row_ = -1, opened_col_ = -1, known_ = 0;
     int depth_ = 0;
