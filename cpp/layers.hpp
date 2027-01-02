@@ -701,11 +701,19 @@ private:
     template <bool LAST = false>
     void put_in_parts(const std::uint64_t* keys, const std::uint64_t* ways, std::size_t n) {
         if (used_ > (LAST ? kMostWaiting : kMostKept)) LAST ? meet_parts() : gather();
+        std::uint64_t to[64];
+        for (std::size_t i = 0; i < n; ++i) to[i] = (LAST ? keys[i] : other_mix(keys[i])) >> part_shift_;
+        PartEnd* const parts = parts_.data();
+        Key* pool = pool_.data();
         for (std::size_t i = 0; i < n; ++i) {
-            PartEnd& part = parts_[(LAST ? keys[i] : other_mix(keys[i])) >> part_shift_];
-            if (__builtin_expect(part.end % kBlock == 0, 0)) more_room(part);
-            __builtin_prefetch(pool_.data() + part.end + 4, 1);  // the part's next cache line
-            pool_[part.end++] = Key{keys[i], ways[i]};
+            PartEnd& part = parts[to[i]];
+            if (__builtin_expect(part.end % kBlock == 0, 0)) {
+                more_room(part);
+                pool = pool_.data();
+            }
+            Key* const at = pool + part.end++;
+            __builtin_prefetch(at + 4, 1);  // the part's next cache line
+            *at = Key{keys[i], ways[i]};
         }
     }
     // Equal keys come together before the line's last ones are made.
@@ -715,12 +723,20 @@ private:
         too_many_ = keys.size() > kMostMade;
         std::fill(parts_.begin(), parts_.end(), PartEnd{});
         used_ = kBlock;
-        for (std::size_t k = 0; k < keys.size() && !too_many_; ++k) put_in_parts(&keys[k].key, &keys[k].ways, 1);
+        for (std::size_t k = 0; k < keys.size() && !too_many_; k += 64) {
+            const std::size_t some = std::min<std::size_t>(64, keys.size() - k);
+            std::uint64_t its[64], ways[64];
+            for (std::size_t i = 0; i < some; ++i) {
+                its[i] = keys[k + i].key;
+                ways[i] = keys[k + i].ways;
+            }
+            put_in_parts(its, ways, some);
+        }
     }
     // To its, which is counted from 1. room: for where each is there.
     template <class At>
     __attribute__((noinline)) std::uint32_t merge(const PartEnd& part, std::vector<At>& room, std::size_t slots, Key* its) {
-        bool over = false;
+        std::uint32_t over = 0;
         room.assign(slots, 0);
         At* const places = room.data();
         const Key* const pool = pool_.data();
@@ -731,28 +747,26 @@ private:
             // The blocks of a part lie far apart: this one is merged while the next arrives.
             if (before != 0)
                 for (std::size_t k = 0; k < kBlock; k += 4) __builtin_prefetch(&pool[(before - 1) / kBlock * kBlock + k]);
-            for (std::size_t k = block + 1; k < end; ++k) {
-                const Key s = pool[k];
-                std::size_t i = mix(s.key) >> shift;
+            for (const Key *s = pool + block + 1, *const stop = pool + end; s != stop; ++s) {
+                const std::uint64_t key = s->key;
+                std::size_t i = mix(key) >> shift;
                 // No branch on whether the key is new, which is hard to foresee: it is
                 // laid behind the others first, and found there.
-                its[keys + 1] = Key{s.key, 0};
+                const std::uint32_t next = keys + 1;
+                its[next] = Key{key, 0};
                 std::uint32_t at;
-                std::uint32_t fresh;
                 for (;; i = (i + 1) & (slots - 1)) {
                     at = places[i];
-                    fresh = at == 0;
-                    __asm__("" : "+r"(fresh));
-                    at += (0 - fresh) & (keys + 1);
-                    if (__builtin_expect(its[at].key == s.key, 1)) break;
+                    // at = at == 0 ? next : at, and keys += at == 0
+                    __asm__("cmpl $1, %0\n\tcmovcl %2, %0\n\tadcl $0, %1" : "+r"(at), "+r"(keys) : "r"(next) : "cc");
+                    if (__builtin_expect(its[at].key == key, 1)) break;
                 }
-                over |= __builtin_add_overflow(its[at].ways, s.ways, &its[at].ways);
+                __asm__("addq %2, %0\n\tadcl $0, %1" : "+m"(its[at].ways), "+r"(over) : "r"(s->ways) : "cc");
                 places[i] = static_cast<At>(at);
-                keys += fresh;
             }
             end = before;
         }
-        overflown_ |= over;
+        overflown_ |= over != 0;
         return keys;
     }
     void end_parts(Keys& to) {
