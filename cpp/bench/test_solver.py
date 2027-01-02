@@ -1,4 +1,5 @@
 """The solver's CI checks, after `make -C cpp`; CI has no core for run.sh."""
+import math
 import os
 import random
 import re
@@ -61,13 +62,17 @@ def test_count_line_by_line():
 
 
 def test_node_cap_ends_a_count_line_by_line(tmp_path):
-    """All 16! orders are 524,288 fillings, and a node stands for 32 of them."""
+    """Of all 16! orders the first count, begun after 100 nodes of a sweep, is that of the 15! with one cell known."""
     ones = "1\n" * 16
     (tmp_path / "puzzle").write_text(f"{ones}---\n{ones}")
-    for cap, whole in ("1000", False), ("100000", True):
+
+    def found(cap):
         env = {**os.environ, "NONOGRAM_MAX_NODES": cap}
         run = subprocess.run(["cpp/solver", str(tmp_path / "puzzle")], cwd=ROOT, env=env, capture_output=True, text=True, check=True)
-        assert ("Found 20,922,789,888,000 solution" in run.stdout) == whole
+        return int(re.findall(r"Found ([\d,]+) solution", run.stdout)[0].replace(",", ""))
+
+    assert found("110") < math.factorial(15)
+    assert found("100000") == math.factorial(16)
 
 
 def clues(grid):
