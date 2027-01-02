@@ -435,7 +435,7 @@ constexpr double kSpread[] = {2.0, 1.4, 0.9};
 // last 9 columns and then the rows, 2.5M by the rows alone. Once the runs took
 // kAcrossAfter times the nodes of the estimates, or a trial looks hopeless, the race
 // estimates all such ways of kAcross lines, the best kAcrossKept of them kRounds
-// times more and kAcrossFiner of those from kFiner times the samples. Those thought
+// times more and kAcrossFiner of those twice from kFiner times the samples. Those thought
 // to take 1 / kAcrossGain of the nodes join it. Looks that found none take one node
 // in kAcrossShare at most, but for the first. 32 and 256 samples err by 5 to 100
 // times here, each on other ways, so the log mean of the two ranks them better than
@@ -449,6 +449,13 @@ constexpr double kSpread[] = {2.0, 1.4, 0.9};
 // 118G; without it at 2048 samples 111G against 98G; letting in all that are thought
 // shorter (extreme/30254 +31%); looks from any size on (hard/23210 +31%,
 // easy_large/40244 +46%).
+// In a region thought to take kAcrossFrom nodes the known way's neighbours in kAcross
+// are estimated too, and the best of the three joins: 32 samples settle the first width
+// by luck, and extreme/2712 took its last 6 columns first where the last 9 take 15 to
+// 30% fewer nodes. Not shipped, extreme/2712: 256 samples three times instead of twice
+// (+5%, 8 seeds), once (level, 18 seeds, but not with the one that ships) or with all
+// the weight (+10%); some lines along before or between those
+// across, or some from either end (true nodes of three regions level to -15%).
 constexpr int kAcross[] = {3, 6, 9, 12, 18, 24};
 constexpr double kAcrossFrom = 1e6, kAcrossAfter = 4, kAcrossGain = 4, kAcrossShare = 100;
 constexpr std::size_t kAcrossKept = 5, kAcrossFiner = 3;
@@ -513,6 +520,13 @@ constexpr double kTrialCap = 3.0;
 // out dead (extreme/2712 +20%, 8); finer estimates as well once the direction that
 // won last outran its own (insane/7785 +10%, extreme/2712 +43%).
 constexpr double kTrialHopeless = 4.0;
+// Nor is one given up when nearly through: once its longest run, over half of its nodes,
+// is thought to have less than half of kTrialMore times those left, it gets that many
+// more, once. That is asked where the estimate costs under 1 / kTrialLook of the trial.
+// 805 cells of extreme/2712 were given up after 4.4M nodes of 4.9M. With the neighbours
+// above, instructions: extreme/2712 -22% (18 seeds), extreme/30254 -9% (3), insane/7785
+// (1) and 13 puzzles of the corpus (8) the same.
+constexpr double kTrialMore = 0.5, kTrialLook = 4.0;
 // Nor is one made where a branch is better: where regions without a solution took
 // most of the nodes of the trials that ended, and the two halves are thought to take
 // fewer than the whole, each kTrialHalves cells that a branch settles halving a
@@ -1448,7 +1462,8 @@ private:
     // every entry. Not shipped: 2x from 8 MB on (hard/3867 and easy_large/7382
     // +5% cycles, two others level); growing in place, as an entry in its
     // second line must go back to its first (medium/38332 and hard/3867 +0.7
-    // and +0.9% instructions, cycles level).
+    // and +0.9% instructions, cycles level); an entry placed without a branch
+    // on what is there (1 to 5% fewer mispredicted, cycles level).
     void grow() {
         HugeArray<Slot> old;
         old.swap(slots_);
@@ -2860,7 +2875,7 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
     const std::uint64_t first_node = state.branch_nodes;
     const int solutions = state.solutions_found;
     const bool latched = state.skip_probing;
-    const std::uint64_t stop_at = trial ? first_node + static_cast<std::uint64_t>(kTrialCap * static_cast<double>(state.useful_work())) : ~0ULL;
+    std::uint64_t stop_at = trial ? first_node + static_cast<std::uint64_t>(kTrialCap * static_cast<double>(state.useful_work())) : ~0ULL;
     state.on_trial = trial;
     state.trials += trial;
     ++g_stat_race_roots;
@@ -2943,8 +2958,8 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
     double cost[4] = {};  // the nodes each direction is thought to take
     double spent = 0;  // those the last estimates took
     // age: the nodes it has run since the last estimates. lean: what its estimates are
-    // divided by.
-    struct Run { SweepWay way; double cost = 0, age = 0, lean = 1; };
+    // divided by. all: the nodes it has run.
+    struct Run { SweepWay way; double cost = 0, age = 0, lean = 1, all = 0; };
     std::vector<Run> runs;  // the four directions, then ways that begin across
     bool crossed = false;   // whether those have been looked for
     // Of `ways` those thought to take the fewest nodes, and after one estimate at most
@@ -2972,8 +2987,9 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
         }
         keep(kAcrossFiner, HUGE_VAL);
         if (enough >= kAcrossFrom) {
-            const std::vector<double> e = estimates(SweeperBase::kSampled * kFiner, 0);
-            for (std::size_t i = 0; i < kept.size(); ++i) kept[i].cost = std::sqrt(kept[i].cost * e[i]);
+            std::vector<double> e = estimates(SweeperBase::kSampled * kFiner, 0);
+            const std::vector<double> more = estimates(SweeperBase::kSampled * kFiner, 1);
+            for (std::size_t i = 0; i < kept.size(); ++i) kept[i].cost = std::sqrt(kept[i].cost * std::sqrt(e[i] * more[i]));
             keep(kAcrossFiner, HUGE_VAL);
         }
         return kept;
@@ -3039,7 +3055,15 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
         const SweepWay known = state.crossed_way;
         if (sweeper && !over && known.across > 0 && best >= kAcrossKnown && best < HUGE_VAL && known.across + 2 <= sweeper->crossed(known.dir)) {
             crossed = true;
-            for (Run& r : likely({known}, best, HUGE_VAL)) {
+            std::vector<SweepWay> akin{known};
+            for (std::size_t i = 1; i < std::size(kAcross) && best >= kAcrossFrom; ++i) {
+                const int less = kAcross[i - 1], more = kAcross[i];
+                if (more == known.across) akin.push_back(SweepWay{known.dir, less, known.last});
+                if (less == known.across && more + 2 <= sweeper->crossed(known.dir)) akin.push_back(SweepWay{known.dir, more, known.last});
+            }
+            const std::vector<Run> found = likely(akin, best, HUGE_VAL);
+            if (!found.empty()) {
+                Run r = found[0];
                 r.lean = state.crossed_trust;
                 r.cost /= r.lean;
                 best = std::min(best, r.cost);
@@ -3053,6 +3077,7 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
     if (!runs.empty()) runs[static_cast<std::size_t>(won)].cost /= kSweepLoyal;
     double ran = 0;  // the nodes all have run since the last estimates
     std::size_t finer = 0;
+    bool extended = false;
     while (!over) {
         if (g_stop_requested) {  // the estimates are then none
             g_stop_path = state.path_string();
@@ -3084,6 +3109,19 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
             continue;
         }
         const bool unsure = least > left && sweeper && finer + 1 < std::size(odds) && kFinerWorth * kFiner * spent < left;
+        if (least > left && !unsure && sweeper && !std::exchange(extended, true)) {
+            Run& most = *std::max_element(runs.begin(), runs.end(), [](const Run& a, const Run& b) { return a.all < b.all; });
+            const double took = static_cast<double>(state.branch_nodes - first_node), more = kTrialMore * took;
+            if (most.all > took / 2 && took > kTrialLook * (finer == 0 ? kFiner : 1) * spent) {
+                const double e = sweeper->estimate(most.way, more, SweeperBase::kSampled * kFiner);
+                if (e < more / 2) {
+                    stop_at = state.branch_nodes + static_cast<std::uint64_t>(more);
+                    most.cost = e;
+                    most.age = 0;
+                    continue;
+                }
+            }
+        }
         if (least > left && !unsure) {
             given_up = true;
             break;
@@ -3129,6 +3167,7 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
         // Without a table a sweep starts over.
         over = ends(run->way, sweeper ? until - run->age : until);
         ran += until - run->age;
+        run->all += until - run->age;
         run->age = until;
     }
     state.on_trial = false;
