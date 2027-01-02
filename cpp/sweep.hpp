@@ -12,12 +12,13 @@ inline __m128i low96(__m128i x) { return _mm_and_si128(x, _mm_set_epi32(0, -1, -
 inline __m128i high96(__m128i x) { return _mm_and_si128(x, _mm_set_epi32(-1, -1, -1, 0)); }
 inline bool none(__m128i x) { return _mm_testz_si128(x, x); }
 
-// The language hash is that of the choices left once the cells in delta are
-// settled.
+// The language hash is that of the choices left once the cells in `settled` are.
+template <int LW>
 struct SolvedLine {
-    __m128i key;             // hash of the line's tag and content
-    __m128i lang;            // zero: no unknown cell left; unasked(): not worked out yet
-    std::uint64_t delta[4];  // xor onto the content's key words
+    __m128i key;                 // hash of the line's tag and content
+    __m128i lang;                // zero: no unknown cell left; unasked(): not worked out yet
+    Cells<LW> settled, full;     // full: those of them that are FULL
+    bool fits = true;            // false on a contradiction
 };
 
 // Nine in ten contents settle no more than kFew cells, and those lie in the entry;
@@ -595,14 +596,10 @@ public:
         const BoardSet mine = part_cells(s, i);
         if (!mine.any()) return LineCells<LW>{BoardSet{}, c.full};
         while (c.unknown.minus(mine).any()) {
-            std::uint64_t k[KW];
-            key(c, k);
-            const int p = c.unknown.minus(mine).first();
-            k[p >> 5] ^= 2ULL << (2 * (p & 31));  // EMPTY
-            SolvedLine e{};
-            solve(s, i, k, e);
-            for (int w = 0; w < KW; ++w) k[w] ^= e.delta[w];
-            c = line_cells<LW, KW>(k);
+            c.unknown = c.unknown ^ BoardSet::only(c.unknown.minus(mine).first());  // EMPTY
+            SolvedLine<LW> e{};
+            solve(s, i, c, e);
+            c = LineCells<LW>{c.unknown ^ e.settled, c.full | e.full};
         }
         return c;
     }
@@ -1106,59 +1103,86 @@ private:
             std::memcpy(cells + p, &b, 8);
         }
     }
-    // Solves key words k into e; a sweep's language hash is left to language().
-    template <int L, class Entry>
-    __attribute__((always_inline)) void solve_blocks(const BlockSpec& spec, int n, const std::uint64_t* k, Entry& e) {
-        constexpr bool SWEEP = std::is_same_v<Entry, SolvedLine>;
+    // Solves key words k into e.
+    template <int L>
+    __attribute__((always_inline)) void solve_blocks(const BlockSpec& spec, int n, const std::uint64_t* k, ProbeLine<KW>& e) {
         const LineCells<L> c = line_cells<L, KW>(k);
         BlockSpec::Left<L> left;
-        Unasked* const u = SWEEP ? &unasked_[++last_unasked_ % kUnaskedKept] : nullptr;
-        if (SWEEP) unasked_key_[last_unasked_ % kUnaskedKept] = e.key;
-        if (!spec.solve<SWEEP>(n, c.unknown, c.full, left, SWEEP ? &u->later : nullptr)) {
+        if (!spec.solve<false>(n, c.unknown, c.full, left)) {
             e.delta[0] = kContradiction;
-            last_unasked_ -= SWEEP;
             return;
         }
         const Cells<L> settled = c.unknown ^ left.open;
-        for (int w = 0; w < KW; ++w) {
-            if (w < 2 * L) {
-                const int s = 32 * (w & 1);
-                e.delta[w] = _pdep_u64(settled.w[w / 2] >> s, kUnknownBits) | _pdep_u64((settled.w[w / 2] & left.full.w[w / 2]) >> s, ~kUnknownBits);
-            }
-            if (SWEEP) u->closed[w] = k[w] ^ e.delta[w];
-        }
-        if constexpr (SWEEP) {
-            if (left.open.any()) e.lang = unasked();
-            else { e.lang = _mm_setzero_si128(); --last_unasked_; }
+        for (int w = 0; w < std::min(KW, 2 * L); ++w) {
+            const int s = 32 * (w & 1);
+            e.delta[w] = _pdep_u64(settled.w[w / 2] >> s, kUnknownBits) | _pdep_u64((settled.w[w / 2] & left.full.w[w / 2]) >> s, ~kUnknownBits);
         }
     }
-    template <class Entry>
-    __attribute__((always_inline)) void solve(int s, int i, const std::uint64_t* k, Entry& e) {
+    // The line of a sweep with cells c, its language hash left to language().
+    template <int L>
+    __attribute__((always_inline)) void solve_blocks(const BlockSpec& spec, int n, const LineCells<LW>& c, SolvedLine<LW>& e) {
+        constexpr int both = std::min(L, LW);  // a line of 63 or 64 cells has boundaries for two words
+        LineCells<L> its;
+        for (int w = 0; w < both; ++w) { its.unknown.w[w] = c.unknown.w[w]; its.full.w[w] = c.full.w[w]; }
+        BlockSpec::Left<L> left;
+        Unasked& u = unasked_[(last_unasked_ + 1) % kUnaskedKept];
+        e.fits = spec.solve<true>(n, its.unknown, its.full, left, &u.later);
+        if (!e.fits) return;
+        for (int w = 0; w < both; ++w) {
+            e.settled.w[w] = its.unknown.w[w] ^ left.open.w[w];
+            e.full.w[w] = e.settled.w[w] & left.full.w[w];
+        }
+        if (!left.open.any()) return;
+        e.lang = unasked();
+        u.open = c.unknown ^ e.settled;
+        unasked_key_[++last_unasked_ % kUnaskedKept] = e.key;
+    }
+    // By its automaton, a line that BlockSpec does not take: into res_ and `cells`.
+    void solve_cells(int s, int i, const std::uint64_t* k, std::int8_t* cells) {
+        const std::size_t n = static_cast<std::size_t>(n_[1 - s]);
+        std::uint64_t unknown = 0;
+        for (int w = 0; w < KW; ++w) unknown |= k[w] & kUnknownBits;
+        unpack(k, n, cells);
+        solve_line_batch(cells, 1, n, k, *(*specs_[s])[static_cast<std::size_t>(i)]->automaton, res_, unknown != 0, &st_.line_memo[s == 0 ? i : n_[0] + i]);
+    }
+    __attribute__((always_inline)) void solve(int s, int i, const std::uint64_t* k, ProbeLine<KW>& e) {
         const int n = n_[1 - s];
-        const LineSpec& spec = *(*specs_[s])[static_cast<std::size_t>(i)];
-        if (spec.blocks.takes(n)) {
-            if (BlockSpec::words(n) == 1) solve_blocks<1>(spec.blocks, n, k, e);
-            else solve_blocks<2>(spec.blocks, n, k, e);
+        const BlockSpec& spec = (*specs_[s])[static_cast<std::size_t>(i)]->blocks;
+        if (spec.takes(n)) {
+            if (BlockSpec::words(n) == 1) solve_blocks<1>(spec, n, k, e);
+            else solve_blocks<2>(spec, n, k, e);
             return;
         }
         std::int8_t cells[kMaxFastCells + 8];
-        std::uint64_t unknown = 0;
-        for (int w = 0; w < KW; ++w) unknown |= k[w] & kUnknownBits;
-        unpack(k, static_cast<std::size_t>(n), cells);
-        solve_line_batch(cells, 1, static_cast<std::size_t>(n), k, *spec.automaton, res_, unknown != 0, &st_.line_memo[s == 0 ? i : n_[0] + i]);
+        solve_cells(s, i, k, cells);
         for (const int enc : res_.deductions) {
             const int p = deduce_pos(enc);
             e.delta[p >> 5] ^= static_cast<std::uint64_t>(UNKNOWN ^ deduce_val(enc)) << (2 * (p & 31));
+        }
+        if (res_.total == 0) e.delta[0] = kContradiction;
+    }
+    __attribute__((always_inline)) void solve(int s, int i, const LineCells<LW>& c, SolvedLine<LW>& e) {
+        const int n = n_[1 - s];
+        const LineSpec& spec = *(*specs_[s])[static_cast<std::size_t>(i)];
+        if (spec.blocks.takes(n)) {
+            if (BlockSpec::words(n) == 1) solve_blocks<1>(spec.blocks, n, c, e);
+            else solve_blocks<2>(spec.blocks, n, c, e);
+            return;
+        }
+        std::int8_t cells[kMaxFastCells + 8];
+        std::uint64_t k[KW];
+        key(c, k);
+        solve_cells(s, i, k, cells);
+        for (const int enc : res_.deductions) {
+            const int p = deduce_pos(enc);
             cells[p] = deduce_val(enc);
+            e.settled.add(p);
+            if (cells[p] == FULL) e.full.add(p);
         }
-        if (res_.total == 0) {
-            e.delta[0] = kContradiction;
-        } else if constexpr (std::is_same_v<Entry, SolvedLine>) {
-            std::uint64_t closed[KW];
-            unknown = 0;
-            for (int w = 0; w < KW; ++w) unknown |= (closed[w] = k[w] ^ e.delta[w]) & kUnknownBits;
-            e.lang = unknown == 0 ? _mm_setzero_si128() : residual_key_miss<KW>(spec, cells, 1, static_cast<std::size_t>(n), closed);
-        }
+        e.fits = res_.total != 0;
+        if (!e.fits || !(c.unknown ^ e.settled).any()) return;
+        key(LineCells<LW>{c.unknown ^ e.settled, c.full | e.full}, k);
+        e.lang = residual_key_miss<KW>(spec, cells, 1, static_cast<std::size_t>(n), k);
     }
     __attribute__((noinline)) const ProbeLine<KW>* probe_miss(int s, int i, const std::uint64_t* k, __m128i h) {
         ProbeLine<KW>* const e = probe_table_.insert(h);
@@ -1175,49 +1199,36 @@ private:
         std::uint64_t u = last_unasked_;
         while (u + kUnaskedKept > last_unasked_ && !same(unasked_key_[u % kUnaskedKept], h)) --u;
         if (u + kUnaskedKept <= last_unasked_) {
-            SolvedLine e{};
+            SolvedLine<LW> e{};
             e.key = h;
-            std::uint64_t k[KW];
-            key(c, k);
-            solve(s, i, k, e);
+            solve(s, i, c, e);
             u = last_unasked_;
         }
         const Unasked& a = unasked_[u % kUnaskedKept];
-        const __m128i lang = high96(with_unknowns<KW>(a.later.language(), a.closed));
+        const __m128i lang = high96(with_unknowns<KW>(a.later.language(), a.open));
         if (SweepLine* const e = table_.find(h)) e->b = _mm_or_si128(_mm_andnot_si128(high96(_mm_set1_epi8(-1)), e->b), lang);
         return lang;
     }
     __attribute__((noinline)) const SweepLine* miss(int s, int i, const LineCells<LW>& c, __m128i h) {
-        std::uint64_t k[KW];
-        key(c, k);
-        SolvedLine e{};
+        SolvedLine<LW> e{};
         e.key = h;
-        solve(s, i, k, e);
+        solve(s, i, c, e);
         std::uint64_t cells = 0;
         SweepLine line, rest;
-        if (e.delta[0] == kContradiction) {
+        if (!e.fits) {
             cells = std::uint64_t{SweepLine::kDead} << 56;
-            e.lang = _mm_setzero_si128();
+        } else if (const int n = e.settled.count(); n > SweepLine::kFew) {
+            rest.a = _mm_set_epi64x(static_cast<long long>(LW > 1 ? e.settled.w[LW - 1] : 0), static_cast<long long>(e.settled.w[0]));
+            rest.b = _mm_set_epi64x(static_cast<long long>(LW > 1 ? e.full.w[LW - 1] : 0), static_cast<long long>(e.full.w[0]));
+            cells = std::uint64_t{SweepLine::kMany} << 56;
         } else {
-            alignas(32) std::uint64_t d[4] = {};
-            for (int w = 0; w < KW; ++w) {
-                d[w / 2] |= _pext_u64(e.delta[w], kUnknownBits) << (32 * (w & 1));
-                d[2 + w / 2] |= _pext_u64(e.delta[w], ~kUnknownBits) << (32 * (w & 1));
-            }
-            const int n = __builtin_popcountll(d[0]) + __builtin_popcountll(d[1]);
-            if (n > SweepLine::kFew) {
-                rest.a = _mm_set_epi64x(static_cast<long long>(d[1]), static_cast<long long>(d[0]));
-                rest.b = _mm_set_epi64x(static_cast<long long>(d[3]), static_cast<long long>(d[2]));
-                cells = std::uint64_t{SweepLine::kMany} << 56;
-            } else {
-                int at = 0;
-                for (int w = 0; w < LW; ++w)
-                    for (std::uint64_t m = d[w]; m != 0; m &= m - 1, at += 8) {
-                        const int b = __builtin_ctzll(m);
-                        cells |= static_cast<std::uint64_t>(2 * (64 * w + b) + static_cast<int>((d[2 + w] >> b) & 1)) << at;
-                    }
-                cells |= static_cast<std::uint64_t>(n) << 56;
-            }
+            int at = 0;
+            for (int w = 0; w < LW; ++w)
+                for (std::uint64_t m = e.settled.w[w]; m != 0; m &= m - 1, at += 8) {
+                    const int b = __builtin_ctzll(m);
+                    cells |= static_cast<std::uint64_t>(2 * (64 * w + b) + static_cast<int>((e.full.w[w] >> b) & 1)) << at;
+                }
+            cells |= static_cast<std::uint64_t>(n) << 56;
         }
         line.a = _mm_or_si128(low96(h), _mm_slli_si128(_mm_cvtsi64_si128(static_cast<long long>(cells)), 12));
         line.b = _mm_or_si128(high96(e.lang), _mm_cvtsi64_si128(static_cast<long long>(cells >> 32)));
@@ -2225,7 +2236,7 @@ private:
 
     // The last lines solved, for their languages.
     static constexpr std::uint64_t kUnaskedKept = 8;
-    struct Unasked { std::uint64_t closed[KW]; BlockSpec::Later later; };
+    struct Unasked { BoardSet open; BlockSpec::Later later; };
     std::unique_ptr<Unasked[]> unasked_;
     std::uint64_t last_unasked_ = kUnaskedKept;
     static __m128i unasked() { return _mm_set_epi32(0, 0, 1, 0); }
