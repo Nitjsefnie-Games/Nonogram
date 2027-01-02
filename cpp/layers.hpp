@@ -428,7 +428,7 @@ private:
         set_layer(nullptr);
         Side& side = sides_[on_];
         const Layer& y = side.next;
-        static constexpr double kKeyFillings = 3;  // what a key takes beside them
+        static constexpr double kKeyFillings = 3;  // what a key takes beside them: at 1 level, at 8 +2.5% instructions on ten small puzzles
         static constexpr int kTried = 16;
         const std::size_t n = side.from.size(), keys = std::min<std::size_t>(kTried, n);
         std::uint64_t tried = 0;
