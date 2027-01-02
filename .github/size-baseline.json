@@ -4,7 +4,7 @@
   },
   "schema_version": 1,
   "baseline": {
-    "categorize.py": 688,
+    "categorize.py": 687,
     "hw6_extracted.py": 630
   }
 }
