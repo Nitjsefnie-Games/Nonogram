@@ -1,5 +1,7 @@
 """The Python solver and its command line, and what the C++ solver shares of it."""
 import os
+import re
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -72,6 +74,28 @@ def test_options_may_stand_before_the_file(two_ways, options, found):
 def test_benchmark_solves_as_often_as_asked(two_ways):
     run = subprocess.run([sys.executable, "solver.py", two_ways, "--benchmark", "--runs", "3"], cwd=ROOT, capture_output=True, text=True, check=True)
     assert "Run 3:" in run.stdout and "Run 4:" not in run.stdout and "Solutions: 2\n" in run.stdout
+
+
+def test_the_first_run_of_a_benchmark_is_a_solve_like_the_others():
+    """The kernels are on disk after the first start, so the second only loads them."""
+    command = [sys.executable, "solver.py", "nonograms/trivial/1", "--benchmark"]
+    subprocess.run(command, cwd=ROOT, check=True, capture_output=True)
+    run = subprocess.run(command, cwd=ROOT, check=True, capture_output=True, text=True)
+    first, *others = [float(seconds) for seconds in re.findall(r"Run \d+: ([\d.]+)s", run.stdout)]
+    assert first < 0.05 + 10 * min(others), run.stdout
+
+
+def test_an_interrupted_count_says_what_it_found():
+    with subprocess.Popen([sys.executable, "-u", "solver.py", "nonograms/trivial/35648"], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as run:
+        seen = ""
+        assert run.stdout is not None
+        while not seen.endswith("10 ("):
+            seen += run.stdout.read(1)
+        run.send_signal(signal.SIGINT)
+        out, err = run.communicate()
+    assert err == "" and run.returncode == 130 and "Found" not in out
+    stopped = re.search(r"^Stopped after ([\d,]+) solution\(s\)", out, re.MULTILINE)
+    assert stopped is not None and int(stopped[1].replace(",", "")) >= 10
 
 
 @pytest.mark.parametrize("options", [["--print"], ["--help"]])

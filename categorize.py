@@ -12,7 +12,7 @@ from cpuinfo import get_cpu_info
 
 from picture import SolverTimeout, SolveStrategy
 from puzzle_io import clues_valid, load_clues
-from search import solve_with_strategy, __version__ as SOLVER_VERSION
+from search import solve_with_strategy, warm_up, __version__ as SOLVER_VERSION
 from webpbn import fetch_webpbn
 
 print = partial(print, flush=True)
@@ -597,8 +597,7 @@ def main():
         return
 
     if not args.solver_cmd:
-        # numba compiles the line kernels in the first solve after an install.
-        solve_puzzle_text("1\n1\n---\n1\n1")
+        warm_up()
 
     if args.rebench:
         rebench_folder(args.rebench, set(args.exclude), solver_cmd=args.solver_cmd, repeat=args.repeat, timeout_s=args.timeout)

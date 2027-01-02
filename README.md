@@ -216,7 +216,7 @@ Set by which technique the solver actually had to reach for:
 
 ## Notes
 
-- The Python solver's first run pays a numba compilation cost; subsequent runs hit the on-disk
-  cache (`__pycache__/`).
+- The Python solver's first run compiles its kernels with numba, and later ones load them from
+  the cache on disk (`__pycache__/`), which takes a moment too. Neither is in the times it prints.
 - `search.py` calls `setrecursionlimit(100000)` at import time; deep backtrack
   chains rely on it.

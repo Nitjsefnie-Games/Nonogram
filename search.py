@@ -25,6 +25,12 @@ def solve(rows, cols, print_progress=False):
     yield from solve_real(mapped_rows, mapped_cols, pic, state)
 
 
+def warm_up():
+    """Has numba compile or load the line kernels, which the first solve of a process would pay for."""
+    for _ in solve([[1], [1]], [[1], [1]]):
+        pass
+
+
 def solve_with_strategy(rows, cols, print_progress=False, timeout=None):
     _reset_line_cache()
     pic = Picture(len(rows), len(cols))
