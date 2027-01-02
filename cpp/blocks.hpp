@@ -298,7 +298,8 @@ private:
     // enter it, and a cell goes by its place among the open ones, so contents
     // that leave the same choices hash the same wherever the line was cut or
     // lies. starts: where each block starts in some filling; full: the known
-    // FULL cells.
+    // FULL cells. A block that starts in one place alone has no open cell and room for
+    // every start behind it, so it is passed over, and nothing is asked of its starts.
     template <int W>
     static __m128i language(const Choices<W>& c) {
         const unsigned char* const len = c.len;
@@ -307,18 +308,28 @@ private:
         Cells<W> full = c.full;
         const __m128i k0 = _mm_set_epi64x(0x452821E638D01377LL, static_cast<long long>(0xBE5466CF34E90C6CULL));
         const __m128i k1 = _mm_set_epi64x(static_cast<long long>(0xC0AC29B7C97C50DDULL), 0x3F84D5B5B5470917LL);
+        const __m128i none = _mm_set_epi64x(0x243F6A8885A308D3LL, 0x13198A2E03707344LL);
+#if defined(__AVX512VBMI2__) && defined(__AVX512VPOPCNTDQ__) && defined(__VAES__)
+        if constexpr (W == 1) return language(c, k0, k1, none);
+#endif
         __m128i h[2][64 * W];  // by start, for this block and the one behind it
-        h[blocks & 1][0] = _mm_set_epi64x(0x243F6A8885A308D3LL, 0x13198A2E03707344LL);
+        int at = 0;
+        h[at][0] = none;
         Cells<W> behind;
         full.add(64 * W - 1);  // cuts the last start off from the one behind it
         for (int j = blocks - 1; j >= 0; --j) {
-            const __m128i* const from = h[~j & 1];
-            __m128i* const to = h[j & 1];
+            const Cells<W> starts = c.starts.get(j);
+            int i = starts.count();
+            if (i == 1) {
+                behind = Cells<W>{};
+                continue;
+            }
+            const __m128i* const from = h[at];
+            at ^= 1;
+            __m128i* const to = h[at];
             const unsigned l = static_cast<unsigned>(len[j]);
             __m128i later = _mm_setzero_si128();
             unsigned next = 64 * W;
-            const Cells<W> starts = c.starts.get(j);
-            int i = starts.count();
             for (int w = W - 1; w >= 0; --w) {
                 for (std::uint64_t m = starts.w[w]; m != 0;) {
                     const unsigned bit = 63 - static_cast<unsigned>(__builtin_clzll(m)), t = 64 * static_cast<unsigned>(w) + bit;
@@ -335,8 +346,72 @@ private:
             }
             behind = starts;
         }
-        return h[0][0];
+        return h[at][0];
     }
+#if defined(__AVX512VBMI2__) && defined(__AVX512VPOPCNTDQ__) && defined(__VAES__)
+    // The same, eight starts at a time.
+    static __m128i language(const Choices<1>& c, __m128i k0, __m128i k1, __m128i none) {
+        const __m512i ones = _mm512_set1_epi64(-1), one = _mm512_set1_epi64(1), open = _mm512_set1_epi64(static_cast<long long>(c.open.w[0]));
+        const __m512i full = _mm512_set1_epi64(static_cast<long long>(c.full.w[0] | 1ULL << 63));  // cuts the last start off
+        const __m512i key0 = _mm512_broadcast_i64x2(k0), key1 = _mm512_broadcast_i64x2(k1);
+        const __m512i cells = _mm512_set_epi8(63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33, 32,
+                                                 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+        const auto below = [&](__m512i bit) { return _mm512_add_epi64(bit, ones); };
+        const auto mixed = [&](__m512i x) { return _mm512_aesenc_epi128(_mm512_aesenc_epi128(_mm512_aesenc_epi128(_mm512_xor_si512(x, key0), key1), key0), key1); };
+        alignas(64) std::uint64_t h[2][2][64];  // by start, for this block and the one behind it, the two words of each
+        int at = 0;
+        h[at][0][0] = static_cast<std::uint64_t>(_mm_cvtsi128_si64(none));
+        h[at][1][0] = static_cast<std::uint64_t>(_mm_extract_epi64(none, 1));
+        std::uint64_t moving = 0;  // the blocks with more than one start
+        for (int g = 0; g < c.blocks; g += 8) {
+            const __m512i x = _mm512_loadu_si512(c.starts.v[0] + g);
+            moving |= static_cast<std::uint64_t>(_mm512_test_epi64_mask(x, below(x))) << g;
+        }
+        moving = _bzhi_u64(moving, static_cast<unsigned>(c.blocks));
+        for (std::uint64_t left = moving; left != 0;) {
+            const int j = 63 - __builtin_clzll(left);
+            left = _bzhi_u64(left, static_cast<unsigned>(j));
+            const std::uint64_t starts = c.starts.v[0][j], its = (moving >> j & 2) != 0 ? c.starts.v[0][j + 1] : 0;
+            const __m512i behind = _mm512_set1_epi64(static_cast<long long>(its));
+            const bool near = __builtin_popcountll(its) <= 8;
+            const std::uint64_t (*const from)[64] = h[at];
+            at ^= 1;
+            std::uint64_t (*const to)[64] = h[at];
+            alignas(64) unsigned char places[64];
+            _mm512_store_si512(places, _mm512_mask_compress_epi8(_mm512_set1_epi8(64), starts, cells));
+            __m512i next = ones, later[2] = {_mm512_setzero_si512(), _mm512_setzero_si512()};
+            for (int i = (__builtin_popcountll(starts) - 1) & ~7; i >= 0; i -= 8) {
+                const __m512i start = _mm512_sllv_epi64(one, _mm512_cvtepu8_epi64(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(places + i))));
+                const __m512i end = _mm512_slli_epi64(start, c.len[j]), before = below(start);
+                const __m512i run = _mm512_sub_epi64(_mm512_sllv_epi64(one, _mm512_popcnt_epi64(_mm512_and_si512(open, below(end)))), _mm512_sllv_epi64(one, _mm512_popcnt_epi64(_mm512_and_si512(open, before))));
+                const __m512i which = _mm512_popcnt_epi64(_mm512_and_si512(behind, below(_mm512_add_epi64(end, end))));
+                const auto behind_it = [&](int w) { return near ? _mm512_permutexvar_epi64(which, _mm512_load_si512(from[w])) : _mm512_i64gather_epi64(which, from[w], 8); };
+                const __m512i low = _mm512_xor_si512(behind_it(0), run), high = behind_it(1);
+                const __m512i even = mixed(_mm512_unpacklo_epi64(low, high)), odd = mixed(_mm512_unpackhi_epi64(low, high));
+                // Those with a known FULL cell before the next start have none later.
+                const __m512i after = _mm512_alignr_epi64(next, before, 1);
+                next = before;
+                unsigned cut = _mm512_test_epi64_mask(full, _mm512_xor_si512(after, before));
+                const __mmask8 open1 = static_cast<__mmask8>(~cut);
+                cut |= cut >> 1;
+                const __mmask8 open2 = static_cast<__mmask8>(~cut);
+                cut |= cut >> 2;
+                const __mmask8 open4 = static_cast<__mmask8>(~cut);
+                cut |= cut >> 4;
+                const __mmask8 open8 = static_cast<__mmask8>(~cut);
+                __m512i x[2] = {_mm512_mask_unpacklo_epi64(low, open1, even, odd), _mm512_mask_unpackhi_epi64(high, open1, even, odd)};
+                for (int w = 0; w < 2; ++w) {
+                    x[w] = _mm512_xor_si512(x[w], _mm512_maskz_alignr_epi64(open1, _mm512_setzero_si512(), x[w], 1));
+                    x[w] = _mm512_xor_si512(x[w], _mm512_maskz_alignr_epi64(open2, _mm512_setzero_si512(), x[w], 2));
+                    x[w] = _mm512_xor_si512(x[w], _mm512_maskz_alignr_epi64(open4, _mm512_setzero_si512(), x[w], 4));
+                    x[w] = later[w] = _mm512_xor_si512(x[w], _mm512_maskz_permutexvar_epi64(open8, _mm512_setzero_si512(), later[w]));
+                    _mm512_store_si512(to[w] + i, x[w]);
+                }
+            }
+        }
+        return _mm_set_epi64x(static_cast<long long>(h[at][1][0]), static_cast<long long>(h[at][0][0]));
+    }
+#endif
 
     // The starts of the runs of l cells of a set, for the l of each lane.
 #if defined(__AVX512F__) && defined(__AVX512CD__)
