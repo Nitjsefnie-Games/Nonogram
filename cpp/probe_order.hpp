@@ -21,7 +21,7 @@ public:
         n_ = order.size();
         row_.resize(n_); col_.resize(n_); times_.resize(n_);
         key_.assign((n_ + kBlock - 1) / kBlock * kBlock, 0);
-        top_.resize(key_.size() / kBlock);
+        top_.assign((key_.size() / kBlock + kWide - 1) / kWide * kWide, 0);
         for (std::size_t i = 0; i < n_; ++i) {
             const auto [r, c] = cells[static_cast<std::size_t>(order[i])];
             row_[i] = r;
@@ -33,19 +33,21 @@ public:
     // settled yet (row -1) they come as `order` has them: the strategy of a
     // puzzle without a solution depends on the first cell that settles.
     void aim(int row, int col) {
-        for (std::size_t i = 0; i < n_; ++i) {
+        std::uint32_t place = kPlace;
+        for (std::size_t i = 0; i < n_; ++i, --place) {
             const float d = static_cast<float>(1 + std::abs(row_[i] - row) + std::abs(col_[i] - col));
             const float score = times_[i] / (d * d);
             std::uint32_t bits;
             std::memcpy(&bits, &score, 4);
-            key_[i] = (row < 0 ? kPlace + 1 : bits & ~kPlace) | (kPlace - static_cast<std::uint32_t>(i));
+            key_[i] = (row < 0 ? kPlace + 1 : bits & ~kPlace) | place;
         }
-        for (std::size_t b = 0; b < top_.size(); ++b) top_[b] = top(b);
+        for (std::size_t b = 0; b < key_.size() / kBlock; ++b) top_[b] = top(b);
     }
     // The likeliest cell not taken yet, -1 when there is none.
     int next() {
         std::uint32_t best = 0;
-        for (const std::uint32_t t : top_) best = std::max(best, t);
+        const std::size_t n = top_.size() / kWide * kWide;  // tells the compiler that none are left over
+        for (std::size_t b = 0; b < n; ++b) best = std::max(best, top_[b]);
         if (best == 0) return -1;
         const std::uint32_t i = kPlace - (best & kPlace);
         key_[i] = 0;
@@ -57,7 +59,7 @@ public:
     void settled(int i, int width) { times_[static_cast<std::size_t>(i)] = ++settled_[static_cast<std::size_t>(row(i) * width + col(i))]; }
 
 private:
-    static constexpr std::size_t kBlock = 64;
+    static constexpr std::size_t kBlock = 64, kWide = 16;
     std::uint32_t top(std::size_t b) const {
         std::uint32_t best = 0;
         for (std::size_t i = b * kBlock; i < (b + 1) * kBlock; ++i) best = std::max(best, key_[i]);
@@ -69,5 +71,5 @@ private:
     std::vector<int> row_, col_;
     std::vector<float> times_;
     std::vector<std::uint32_t> key_;  // the score's high bits, then the place from behind; 0: taken
-    std::vector<std::uint32_t> top_;  // the highest key of each kBlock
+    std::vector<std::uint32_t> top_;  // the highest key of each kBlock, then 0 up to a multiple of kWide
 };
