@@ -452,8 +452,9 @@ private:
     static std::uint64_t mix(std::uint64_t key) { return key * 0x9E3779B97F4A7C15ULL; }
     static std::uint64_t other_mix(std::uint64_t key) { return key * 0xC2B2AE3D27D4EB4FULL; }
     std::uint32_t pattern(std::uint64_t may, std::uint64_t full) {
-        for (std::size_t i = mix(may ^ other_mix(full)) >> pattern_shift_;; i = (i + 1) & (index_.size() - 1)) {
-            const Pattern& p = index_[i];
+        const Pattern* const index = index_.data();
+        for (std::size_t i = mix(may ^ other_mix(full)) >> pattern_shift_;; i = (i + 1) & (~0ULL >> pattern_shift_)) {
+            const Pattern& p = index[i];
             if (p.may == may && p.full == full) return p.id;
             if (p.may == 0) return new_pattern(may, full);
         }
@@ -611,6 +612,7 @@ private:
         for (std::size_t k = 0; k < keys.size() && !too_many_; ++k) put_in_parts(&keys[k].key, &keys[k].ways, 1);
     }
     void end_parts(Keys& to) {
+        bool over = false;
         for (const PartEnd& part : parts_) {
             if (part.blocks == 0) continue;
             const std::size_t n = part.blocks * (kBlock - 1);
@@ -639,7 +641,7 @@ private:
                         at += (0 - fresh) & (keys + 1);
                         if (__builtin_expect(its[at].key == s.key, 1)) break;
                     }
-                    overflown_ |= __builtin_add_overflow(its[at].ways, s.ways, &its[at].ways);
+                    over |= __builtin_add_overflow(its[at].ways, s.ways, &its[at].ways);
                     places_[i] = at;
                     keys += fresh;
                 }
@@ -647,6 +649,7 @@ private:
             }
             to.resize(before + keys);
         }
+        overflown_ |= over;
         too_many_ |= to.size() > kMostMade;
     }
 
