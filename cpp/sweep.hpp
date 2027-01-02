@@ -951,6 +951,7 @@ private:
         BoardSet* const dirty = x.dirty;
         const std::uint64_t* f = kept_.get() + kept * fixpoint_words_;
         std::uint64_t clash = 0;
+#pragma GCC unroll 2
         for (int s = 0; s < 2; ++s) {
             const int n = span(s);
             BoardSet d;
@@ -970,11 +971,11 @@ private:
                     }
                     bf = _mm512_or_si512(bf, _mm512_xor_si512(u, a));
                     bg = _mm512_or_si512(bg, _mm512_xor_si512(u, b));
-                    c = _mm512_or_si512(c, _mm512_and_si512(_mm512_and_si512(a, b), _mm512_slli_epi64(_mm512_xor_si512(a, b), 1)));
+                    if (s == 0) c = _mm512_or_si512(c, _mm512_and_si512(_mm512_and_si512(a, b), _mm512_slli_epi64(_mm512_xor_si512(a, b), 1)));
                 }
                 beyond_f = PAIRS ? _pext_u32(words_f | words_f >> 1, 0x5555) : _mm512_test_epi64_mask(bf, bf);
                 beyond_from = PAIRS ? _pext_u32(words_from | words_from >> 1, 0x5555) : _mm512_test_epi64_mask(bg, bg);
-                clash |= _mm512_test_epi64_mask(c, _mm512_set1_epi64(static_cast<long long>(kUnknownBits)));
+                if (s == 0) clash |= _mm512_test_epi64_mask(c, _mm512_set1_epi64(static_cast<long long>(kUnknownBits)));
 #else
                 beyond_f = beyond_from = 0;
                 for (int j = 0; j < 8; ++j) {
@@ -984,7 +985,7 @@ private:
                         probed.at(s, w, i + j) = u;
                         bf |= u ^ a;
                         bg |= u ^ b;
-                        clash |= a & b & ((a ^ b) << 1) & kUnknownBits;
+                        if (s == 0) clash |= a & b & ((a ^ b) << 1) & kUnknownBits;
                     }
                     beyond_f |= static_cast<unsigned>(bf != 0) << j;
                     beyond_from |= static_cast<unsigned>(bg != 0) << j;
@@ -995,8 +996,9 @@ private:
             }
             dirty[s] = d;
             f += KW * n;
+            if (clash != 0) return false;  // a cell lies in its row and in its column
         }
-        return clash == 0;
+        return true;
     }
 
     static void add(Board& b, int s, int i, __m128i cells) {
