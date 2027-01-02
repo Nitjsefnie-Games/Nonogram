@@ -358,15 +358,16 @@ constexpr double kSweepLoyal = 1.4, kSweepHold = 4.0;
 // after as many fillings as take about as long as the sweep, kLayersNode a node. Not
 // shipped: one on trial too (level on 14 puzzles after the estimates, up to +1.4%
 // instructions before them as well). Instructions over 8 sampling seeds: a kMostKeys
-// of 2e8 hard/3867 +13%, as one region of 3.9M fillings is swept first; of 3e9
-// +33%, as one of 12M is given up. After a sweep of kSweepRace nodes instead,
+// of 1e9 hard/3867 +19%, as one region of 12M fillings is swept first, and
+// easy_large/36950 +35%; over the corpus one of 7e9 takes 3% more, as
+// easy_medium/8424 takes twice as many. After a sweep of kSweepRace nodes instead,
 // easy_medium/108 and trivial/35648 twice as many and five others +20 to +45%; after
 // one of 50 to 300 nodes level. Nor is it made longer by what the bound says of the
 // fillings, 0.003 to 0.03 nodes for each: easy_large/5281 no longer takes twice as
 // many, but easy_medium/30110 three times and easy_small/4774 +28%.
 constexpr int kSweepTried = 100;
-constexpr double kMostKeys = 1e9, kMostKeysEver = 5e10, kNodeFillings = 12, kBoundFillings = 5.6, kBoundPower = 0.65;
-constexpr std::uint64_t kLayersNode = 32, kMostFillings = 10000000;
+constexpr double kMostKeys = 5e9, kMostKeysEver = 5e10, kNodeFillings = 12, kBoundFillings = 5.6, kBoundPower = 0.65;
+constexpr std::uint64_t kLayersNode = 32, kMostFillings = 30000000;
 constexpr double kSweepStep = 1.2;  // a direction's next run takes it to this many times the nodes it had, at least
 constexpr double kSweepFirst = 0.25;  // and its first to this share of its estimate
 // An estimate stops at this many times the least so far. Over four sampling seeds

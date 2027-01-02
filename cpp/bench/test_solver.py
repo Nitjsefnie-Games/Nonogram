@@ -50,7 +50,7 @@ def test_count_where_states_recur_elsewhere_on_the_board():
 
 
 def test_count_line_by_line():
-    """Small regions of boards too wide for a word, one of them found small only by the sweeps' estimates."""
+    """Small regions of boards too wide for a word, one of 12 million fillings."""
     for puzzle, count in ("easy_large/30713", "14,937"), ("hard/3867", "63,502,007,481"):
         run = subprocess.run(["cpp/solver", f"nonograms/{puzzle}"], cwd=ROOT, capture_output=True, text=True, check=True)
         assert f"Found {count} solution" in run.stdout
