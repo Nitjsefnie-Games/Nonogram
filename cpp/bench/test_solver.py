@@ -48,6 +48,15 @@ def test_count_where_a_sweep_runs_on_before_the_estimates():
     assert "Found 141,343,572 solution" in run.stdout
 
 
+def test_the_search_does_not_depend_on_the_line_cache_budget():
+    """What a capped count has found is the same with lines solved once or again and again."""
+    found = set()
+    for budget in "1", "4", "256":
+        env = {**os.environ, "NONOGRAM_MAX_NODES": "150000", "NONOGRAM_LINE_CACHE_BUDGET_MB": budget}
+        found.add(subprocess.run(["cpp/solver", "nonograms/hard/23210"], cwd=ROOT, env=env, capture_output=True, text=True, check=True).stdout.split("Found ")[1])
+    assert len(found) == 1 and not found.pop().startswith("0 ")
+
+
 def test_count_where_states_recur_elsewhere_on_the_board():
     """Half of the search is saved by counts of the same subproblem on other lines."""
     run = subprocess.run(["cpp/solver", "nonograms/easy_large/36950"], cwd=ROOT, capture_output=True, text=True, check=True)
