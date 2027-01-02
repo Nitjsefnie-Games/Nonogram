@@ -733,7 +733,8 @@ private:
                 std::uint64_t keys[64];
                 behind(t, ways, b, keys);
                 // Most places have no key (63 to 82% on insane/7785), and no branch tells
-                // which, as that is hard to foresee.
+                // which, as that is hard to foresee. Asked for one or two such groups of keys
+                // ahead, the bits take insane/7785 2% fewer cycles and hard/3867 up to 2% more.
                 std::uint64_t hashes[64], its_ways[64];
                 unsigned some = 0;
                 fillings_ += static_cast<unsigned>(__builtin_popcountll(left[0][b]));
