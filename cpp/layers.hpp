@@ -442,8 +442,9 @@ private:
     }
 
     // Keys that leave a line's cells the same choices, its pattern, have the same
-    // fillings, and a million keys have some 3000 patterns at most. So some keys at a
-    // time are sorted by them, and a pattern's fillings are made once for all its keys.
+    // fillings, and a million keys have some 3000 patterns at most. So they are sorted
+    // by them, and a pattern's fillings are made once for all its keys: by 2^17 keys at
+    // a time insane/7785's largest region took 80% more instructions and cycles.
     struct Pattern { std::uint64_t may = 0, full = 0; std::uint32_t id = 0; };
     static std::uint64_t mix(std::uint64_t key) { return key * 0x9E3779B97F4A7C15ULL; }
     static std::uint64_t other_mix(std::uint64_t key) { return key * 0xC2B2AE3D27D4EB4FULL; }
@@ -472,7 +473,7 @@ private:
         return patterns_.back().id;
     }
 
-    static constexpr std::size_t kSorted = 1 << 17, kBunch = 8;  // keys, and 64 of them
+    static constexpr std::size_t kSorted = 1 << 23, kBunch = 8;  // keys, for the memory they take, and 64 of them
     template <bool LAST>
     bool take(Layer& y, const Keys& from) {
         patterns_.clear();
@@ -892,8 +893,9 @@ private:
     std::uint64_t fillings_ = 0, keys_ = 0, most_ = 0;
     std::vector<Pattern> patterns_, index_;  // of the line that is taken, and where to find them
     int pattern_shift_ = 0;
-    std::vector<std::uint32_t> counts_, ids_;
-    std::vector<std::uint64_t> keys_of_, ways_of_;  // by pattern
+    std::vector<std::uint32_t> counts_;
+    std::vector<std::uint32_t, Raw<std::uint32_t>> ids_;
+    std::vector<std::uint64_t, Raw<std::uint64_t>> keys_of_, ways_of_;  // by pattern
     Plane bunch_[kBunch][kPlanes];
     Keys pool_;  // the keys made
     std::vector<PartEnd> parts_;
