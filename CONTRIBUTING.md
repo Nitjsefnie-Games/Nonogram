@@ -142,11 +142,11 @@ legs of `ci gate`:
   runs `tests` and its `report`, `lint`, `types`, `actionlint`, pip-audit
   (`audit`) and CodeQL (`codeql`) as its legs and ends in `aggregate`, which
   passes only when every leg succeeded: a failed, cancelled or skipped leg
-  fails it. The legs run only through it, except `audit` and `codeql`,
-  which keep their own triggers.
+  fails it. The legs run only through it, except that `audit` also runs
+  daily and `codeql` weekly.
 
-CodeQL (`codeql`: Python, C++ and the workflows) analyses every push and
-weekly, and every pull request to `master` through `ci gate`.
+CodeQL (`codeql`: Python, C++ and the workflows) analyses every pull request
+and push to `master` through `ci gate`, and weekly.
 Scorecard (`scorecard`) scores the repository weekly on `master`.
 Dependabot (`.github/dependabot.yml`) proposes weekly updates to the
 actions, the root `requirements*.txt` pins and the zizmor pin.
