@@ -839,7 +839,7 @@ private:
             if (any == 0) return known_ + 1;
             for (int s = 0; s < 2; ++s)
                 for (int w = 0; w < kPlanes; ++w)
-                    for (int i = 0; i < wide(s); ++i) x.board.k[s][w * kLines + i] = board_.k[s][w * kLines + i];
+                    copy_lines(board_.k[s] + w * kLines, x.board.k[s] + w * kLines, 0, wide(s));
             if constexpr (PAIRS) {
                 add(x.board, 0, row, pair_[col][val]);
                 add(x.board, 1, col, pair_[row][val]);
@@ -938,7 +938,7 @@ private:
             std::uint64_t* to = kept_.get() + x.self * fixpoint_words_;
             for (int s = 0; s < 2; ++s)
                 for (int w = 0; w < kPlanes; ++w, to += wide(s))
-                    for (int i = 0; i < wide(s); ++i) to[i] = probed.k[s][w * kLines + i];
+                    copy_lines(probed.k[s] + w * kLines, to, 0, wide(s));
         }
         return filled;
     }
