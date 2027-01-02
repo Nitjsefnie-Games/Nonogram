@@ -365,7 +365,9 @@ constexpr double kSweepLoyal = 1.4, kSweepHold = 4.0;
 // easy_medium/108 and trivial/35648 twice as many and five others +20 to +45%; after
 // one of 50 to 300 nodes level. Nor is it made longer by what the bound says of the
 // fillings, 0.003 to 0.03 nodes for each: easy_large/5281 no longer takes twice as
-// many, but easy_medium/30110 three times and easy_small/4774 +28%.
+// many, but easy_medium/30110 three times and easy_small/4774 +28%. Level on 16
+// puzzles (8 sampling seeds): a kNodeFillings of 6, 24 and 48, and a kLayersNode of
+// 64 but for easy_medium/8098 (+5%); one of 16 takes 39% more on hard/23210.
 constexpr int kSweepTried = 100;
 constexpr double kMostKeys = 5e9, kMostKeysEver = 5e10, kNodeFillings = 12, kBoundFillings = 5.6, kBoundPower = 0.65;
 constexpr std::uint64_t kLayersNode = 32, kMostFillings = 30000000;
