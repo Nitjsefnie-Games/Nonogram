@@ -301,6 +301,7 @@ beats when both are set:
 | `NONOGRAM_SWEEP_BELOW=n` | count mode: regions of at most n unknown cells are counted by row or column sweeps instead of probing (shipped: 250) |
 | `NONOGRAM_TRIAL_BELOW=n` | count mode: regions past that and of at most n unknown cells are swept on trial once probes settle no more, and branched when its estimate or the sweep costs too much (shipped: 800; 0 disables) |
 | `NONOGRAM_SWEEP_RACE=n` | branch nodes the sweep direction that won last gets at least before all four are estimated (shipped: 2000) |
+| `NONOGRAM_SWEEP_WAY=d/n/l` | every sweep goes in direction d (0 and 1: rows from the first and from the last, 2 and 3: columns), after the first (l = 0) or last (l = 1) n of the lines it crosses |
 | `NONOGRAM_PROBE_WINDOW`, `NONOGRAM_PROBE_THRESH` | the shut-off's yield window and threshold |
 | `NONOGRAM_DEAD_WINDOW`, `NONOGRAM_DEAD_FRAC` | the dead-work watchdog's window and fraction |
 | `NONOGRAM_EARLY_SOLVE=1` | anytime: stop the probe pass at a probe that completes the grid |

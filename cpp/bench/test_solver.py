@@ -175,6 +175,17 @@ def test_threads_count_the_same(tmp_path):
         assert f"Found {count} solution" in run.stdout
 
 
+def test_sweeps_that_take_some_lines_across_first(tmp_path):
+    binary = str(tmp_path / "solver-stats")
+    sources = [f"cpp/{name}.cpp" for name in ("main", "lines", "picture", "puzzle_io", "search")]
+    assert passes("g++", "-O1", "-march=native", "-std=c++17", "-DNONOGRAM_STATS", *sources, "-o", binary)
+    for puzzle, count, way in (("trivial/35648", "2,378,430", "0/3/0"), ("trivial/35648", "2,378,430", "2/6/1"),
+                               ("hard/30532", "2,241,231,360,000", "1/9/1"), ("hard/30532", "2,241,231,360,000", "3/4/0")):
+        env = {**os.environ, "NONOGRAM_SWEEP_WAY": way}
+        run = subprocess.run([binary, f"nonograms/{puzzle}"], cwd=ROOT, env=env, capture_output=True, text=True, check=True)
+        assert f"Found {count} solution" in run.stdout
+
+
 def test_block_solver(tmp_path):
     binary = str(tmp_path / "blocks_test")
     assert passes("g++", "-O2", "-march=native", "-std=c++17", "cpp/bench/blocks_test.cpp", "-o", binary)
