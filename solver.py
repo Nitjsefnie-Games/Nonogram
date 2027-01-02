@@ -6,7 +6,7 @@ from os import listdir
 from os.path import isfile, join
 
 from puzzle_io import load_clues, clues_error
-from search import solve
+from search import solve, warm_up
 
 
 def solve_folder(loc):
@@ -103,6 +103,7 @@ def main():
     if invalid:
         sys.exit(f"Invalid clues: {filename}: {invalid}")
 
+    warm_up()
     if args.benchmark:
         pic = benchmark(rows, cols, args.runs, max_solutions=max_solutions)
     else:
@@ -113,29 +114,36 @@ def main():
         solution_count = 0
         print_count_threshold = 10
         print_count = 0
-        for pic in solve(rows, cols, print_progress=print_progress):
-            solution_count += 1
-            if print_progress:
-                elapsed = time.perf_counter() - start
-                rate = solution_count / elapsed if elapsed > 0 else 0
-                print(f"\n=== Solution {solution_count} found ({rate:,.0f}/s, elapsed {elapsed:.1f}s) ===")
-                print(pic)
-            elif solution_count % print_count_threshold == 0:
-                elapsed = time.perf_counter() - start
-                rate = solution_count / elapsed if elapsed > 0 else 0
-                print(f"{solution_count:,} ({rate:,.0f}/s, {elapsed:.1f}s) ", end='', flush=True)
-                print_count_threshold = int(print_count_threshold * 1.1)
-                print_count += 1
-                if print_count == 10:
-                    print()
-                    print_count = 0
-            if max_solutions is not None and solution_count >= max_solutions:
-                break
+        stopped = False
+        try:
+            for pic in solve(rows, cols, print_progress=print_progress):
+                solution_count += 1
+                if print_progress:
+                    elapsed = time.perf_counter() - start
+                    rate = solution_count / elapsed if elapsed > 0 else 0
+                    print(f"\n=== Solution {solution_count} found ({rate:,.0f}/s, elapsed {elapsed:.1f}s) ===")
+                    print(pic)
+                elif solution_count % print_count_threshold == 0:
+                    elapsed = time.perf_counter() - start
+                    rate = solution_count / elapsed if elapsed > 0 else 0
+                    print(f"{solution_count:,} ({rate:,.0f}/s, {elapsed:.1f}s) ", end='', flush=True)
+                    print_count_threshold = int(print_count_threshold * 1.1)
+                    print_count += 1
+                    if print_count == 10:
+                        print()
+                        print_count = 0
+                if max_solutions is not None and solution_count >= max_solutions:
+                    break
+        except KeyboardInterrupt:
+            stopped = True
         print()
         elapsed = time.perf_counter() - start
 
         print(f"\nTime: {elapsed:.4f}s")
         rate = solution_count / elapsed if elapsed > 0 else 0
+        if stopped:
+            print(f"Stopped after {solution_count:,} solution(s) ({rate:,.0f}/s), there may be more")
+            sys.exit(130)
         print(f"Found {solution_count:,} solution(s) ({rate:,.0f}/s)")
 
 
@@ -145,6 +153,8 @@ if __name__ == "__main__":
             main()
         finally:
             sys.stdout.flush()
+    except KeyboardInterrupt:
+        sys.exit(130)
     except BrokenPipeError:
         # The reader has gone; the flush at exit must not fail on the pipe again.
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
