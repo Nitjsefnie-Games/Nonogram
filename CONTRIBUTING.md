@@ -353,9 +353,10 @@ Three things hold in every build. `NONOGRAM_STATE_CACHE_MB` sets the
 state cache's budget (default 512; it starts small and doubles up to that).
 A count-mode run prints `progress: explored X% after Ys` once a minute, so a
 service's journal shows where a long run is. And SIGTERM or SIGINT stops the
-search at its next branch node instead of killing the process: the run then
-prints `Stopped by signal after Xs; explored Y% of the search space` and no
-`Found` line, so a `timeout 300 ./solver puzzle` still says how far it got,
+search at its next branch node, or some thousand keys further into the count
+of a region line by line, instead of killing the process: a run that is not
+through by then prints `Stopped by signal after Xs; explored Y% of the search
+space` and no `Found` line, so a `timeout 300 ./solver puzzle` still says how far it got,
 and two binaries can be compared on a puzzle that neither finishes by the
 fraction each reaches in the same time.
 

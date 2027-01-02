@@ -2935,6 +2935,11 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
     double age[4] = {}, ran = 0;  // the nodes each direction, and all since the last estimates, have run
     std::size_t finer = 0;
     while (!over) {
+        if (g_stop_requested) {  // the estimates are then none
+            g_stop_path = state.path_string();
+            result = false;
+            break;
+        }
         if (!odds[finer]) odds[finer].emplace(kSpread[finer]);
         const auto due = [&](int d, double at) { return (*odds[finer])(at, cost[d]); };
         int dir = 0;
@@ -4147,7 +4152,7 @@ private:
 };
 }  // namespace
 
-void solve(const std::vector<std::vector<int>>& rows,
+bool solve(const std::vector<std::vector<int>>& rows,
            const std::vector<std::vector<int>>& cols,
            std::function<bool(const Picture&)> on_solution,
            Strategy* out_strategy,
@@ -4249,7 +4254,7 @@ void solve(const std::vector<std::vector<int>>& rows,
         trail.stamps = true;
     }
     const std::uint64_t solve_tsc0 = g_debug_stats ? __rdtsc() : 0;
-    (void)solve_real(mapped_rows, mapped_cols, pic, state, on_solution, trail);
+    const bool whole = solve_real(mapped_rows, mapped_cols, pic, state, on_solution, trail);
     if (g_debug_stats && count_mode) {
         const double total = static_cast<double>(__rdtsc() - solve_tsc0);
         std::fprintf(stderr, "cache-stats: small-region subtrees: <=31 cells %.1f%% of cycles (%llu roots), <=15 cells %.1f%% (%llu roots)\n",
@@ -4325,6 +4330,7 @@ void solve(const std::vector<std::vector<int>>& rows,
             *out_strategy = Strategy::BASIC;
         }
     }
+    return whole;
 }
 
 double explored_fraction() { return g_explored_mass; }
@@ -4362,7 +4368,8 @@ double estimate_solutions(const std::vector<std::vector<int>>& rows,
     double sum = 0.0;
     long hits = 0;
     double maxw = 0.0;
-    for (long d = 0; d < n_dives; ++d) {
+    const long asked = std::exchange(n_dives, 0);  // n_dives: made before a stop
+    for (; n_dives < asked && !g_stop_requested; ++n_dives) {
         Picture pic(H, W);
         Trail trail;
         // For write_intersection, which appends unchecked (see
