@@ -23,6 +23,7 @@
 
 class LayerCount {
 public:
+    static inline std::size_t near = 1 << 16;  // keys in a part, below which 16 bits say where one is; less only in a test
     static constexpr int kMaxCells = 62;  // of a line: its clue's automaton then has 64 states at most
 
     // A line of the board: its clue, its unknown cells and its FULL ones.
@@ -612,45 +613,55 @@ private:
         used_ = kBlock;
         for (std::size_t k = 0; k < keys.size() && !too_many_; ++k) put_in_parts(&keys[k].key, &keys[k].ways, 1);
     }
-    void end_parts(Keys& to) {
+    // To its, which is counted from 1. room: for where each is there.
+    template <class At>
+    __attribute__((noinline)) std::uint32_t merge(const PartEnd& part, std::vector<At>& room, std::size_t slots, Key* its) {
         bool over = false;
+        room.assign(slots, 0);
+        At* const places = room.data();
+        const Key* const pool = pool_.data();
+        const int shift = 64 - __builtin_ctzll(slots);
+        std::uint32_t keys = 0;
+        for (std::size_t end = part.end; end != 0;) {
+            const std::size_t block = (end - 1) / kBlock * kBlock, before = pool[block].key;
+            // The blocks of a part lie far apart: this one is merged while the next arrives.
+            if (before != 0)
+                for (std::size_t k = 0; k < kBlock; k += 4) __builtin_prefetch(&pool[(before - 1) / kBlock * kBlock + k]);
+            for (std::size_t k = block + 1; k < end; ++k) {
+                const Key s = pool[k];
+                std::size_t i = mix(s.key) >> shift;
+                // No branch on whether the key is new, which is hard to foresee: it is
+                // laid behind the others first, and found there.
+                its[keys + 1] = Key{s.key, 0};
+                std::uint32_t at;
+                std::uint32_t fresh;
+                for (;; i = (i + 1) & (slots - 1)) {
+                    at = places[i];
+                    fresh = at == 0;
+                    __asm__("" : "+r"(fresh));
+                    at += (0 - fresh) & (keys + 1);
+                    if (__builtin_expect(its[at].key == s.key, 1)) break;
+                }
+                over |= __builtin_add_overflow(its[at].ways, s.ways, &its[at].ways);
+                places[i] = static_cast<At>(at);
+                keys += fresh;
+            }
+            end = before;
+        }
+        overflown_ |= over;
+        return keys;
+    }
+    void end_parts(Keys& to) {
         for (const PartEnd& part : parts_) {
             if (part.blocks == 0) continue;
             const std::size_t n = part.blocks * (kBlock - 1);
             std::size_t slots = 64;
             while (slots < 3 * n) slots *= 2;
-            places_.assign(slots, 0);
-            const int shift = 64 - __builtin_ctzll(slots);
             const std::size_t before = to.size();
             room(to, before + n + 1);
-            Key* const its = to.data() + before - 1;  // counted from 1
-            std::uint32_t keys = 0;
-            for (std::size_t end = part.end; end != 0;) {
-                const std::size_t block = (end - 1) / kBlock * kBlock;
-                for (std::size_t k = block + 1; k < end; ++k) {
-                    const Key s = pool_[k];
-                    std::size_t i = mix(s.key) >> shift;
-                    // No branch on whether the key is new, which is hard to foresee: it is
-                    // laid behind the others first, and found there.
-                    its[keys + 1] = Key{s.key, 0};
-                    std::uint32_t at;
-                    std::uint32_t fresh;
-                    for (;; i = (i + 1) & (slots - 1)) {
-                        at = places_[i];
-                        fresh = at == 0;
-                        __asm__("" : "+r"(fresh));
-                        at += (0 - fresh) & (keys + 1);
-                        if (__builtin_expect(its[at].key == s.key, 1)) break;
-                    }
-                    over |= __builtin_add_overflow(its[at].ways, s.ways, &its[at].ways);
-                    places_[i] = at;
-                    keys += fresh;
-                }
-                end = pool_[block].key;
-            }
-            to.resize(before + keys);
+            Key* const its = to.data() + before - 1;
+            to.resize(before + (n < near ? merge(part, near_, slots, its) : merge(part, places_, slots, its)));
         }
-        overflown_ |= over;
         too_many_ |= to.size() > kMostMade;
     }
 
@@ -917,6 +928,7 @@ private:
     std::size_t used_ = 0;
     int part_shift_ = 0;
     std::vector<std::uint32_t> places_;  // where a part's keys are
+    std::vector<std::uint16_t> near_;    // the same for one of fewer than 2^16
     Made waiting_[kWaiting];
     unsigned turn_ = 0;
     std::vector<Four> halves_;  // the other end's keys

@@ -1,7 +1,7 @@
 // LayerCount against trying every filling: random boards of up to 4 by 5, cells
 // known here and there, by rows and by columns, in one go and in many. Then boards
-// too large for that, whose tables of keys grow: by rows against by columns, and
-// stopped on the way.
+// too large for that, whose tables of keys grow: by rows against by columns, with
+// parts that are taken for large ones, and stopped on the way.
 #include "../layers.hpp"
 
 #include <algorithm>
@@ -85,6 +85,11 @@ int main() {
             LayerCount layers(lines[dir], lines[1 - dir], 1e18);
             if (std::isinf(layers.bound()) || !layers.run(~0ULL) || !layers.count(got[dir])) return 2;
             keys = std::max(keys, layers.keys());
+            LayerCount::near = 1000;  // parts as large as no board here makes them
+            LayerCount wide(lines[dir], lines[1 - dir], 1e18);
+            unsigned __int128 same = 0;
+            if (!wide.run(~0ULL) || !wide.count(same) || same != got[dir]) return 4;
+            LayerCount::near = 1 << 16;
             LayerCount cut(lines[dir], lines[1 - dir], 1e18);  // stopped some way in
             static int asked;
             asked = 0;
