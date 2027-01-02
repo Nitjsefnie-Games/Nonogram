@@ -1,3 +1,4 @@
+import signal
 from sys import setrecursionlimit
 
 import numpy as np
@@ -10,10 +11,19 @@ __version__ = "1.6.0"
 setrecursionlimit(100000)
 
 _line_cache = {}
+_interrupted = False
 
 
 def _reset_line_cache():
     _line_cache.clear()
+
+
+def interrupt(_signum, _frame):
+    """A SIGINT handler: the search raises KeyboardInterrupt before its next line, as one raised inside a numba
+    call ends in a SystemError or a crash. A second signal raises at once."""
+    global _interrupted
+    _interrupted = True
+    signal.signal(signal.SIGINT, signal.default_int_handler)
 
 
 def solve(rows, cols, print_progress=False):
@@ -42,6 +52,8 @@ def solve_with_strategy(rows, cols, print_progress=False, timeout=None):
 
 
 def solve_one_batch(clue, index, is_col, pic):
+    if _interrupted:
+        raise KeyboardInterrupt
     if is_col:
         line = pic.get_col(index)
     else:
