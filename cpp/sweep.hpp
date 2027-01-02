@@ -1233,9 +1233,11 @@ private:
     // The language hash of a line that the table holds without, by the hash `h`
     // of its content.
     __attribute__((noinline)) __m128i language(int s, int i, const LineCells<LW>& c, __m128i h) {
+        // Not the oldest slot: each solve writes it over, and the key stays when no cell is open.
+        const std::uint64_t oldest = last_unasked_ + 1 - kUnaskedKept;
         std::uint64_t u = last_unasked_;
-        while (u + kUnaskedKept > last_unasked_ && !same(unasked_key_[u % kUnaskedKept], h)) --u;
-        if (u + kUnaskedKept <= last_unasked_) {
+        while (u > oldest && !same(unasked_key_[u % kUnaskedKept], h)) --u;
+        if (u == oldest) {
             SolvedLine<LW> e{};
             e.key = h;
             solve(s, i, c, e);
