@@ -1,3 +1,9 @@
+# solver=cpp-73668213e
+# cpu=AMD EPYC 9655P 96-Core Processor
+# isolated_core=10
+# strategy=backtrack
+# n_solutions=584180284497010
+# solve_time=0.27270
 1 1
 1
 1 1
