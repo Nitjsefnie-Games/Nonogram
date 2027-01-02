@@ -27,7 +27,11 @@ public:
     static constexpr int kMaxCells = 62;  // of a line: its clue's automaton then has 64 states at most
 
     // A line of the board: its clue, its unknown cells and its FULL ones.
-    struct Line { std::vector<unsigned char> len; std::uint64_t open = 0, full = 0; };
+    struct Line {
+        std::vector<unsigned char> len;
+        std::uint64_t open = 0, full = 0;
+        bool operator==(const Line& o) const { return len == o.len && open == o.open && full == o.full; }
+    };
 
     // Takes the lines `along` in turn, `cross` being those they cross. Lines without
     // an unknown cell are as good as filled. Past `most` keys by the bound there is
@@ -41,11 +45,14 @@ public:
             for (const int i : lines_) fits_ = fits_ && (along[static_cast<std::size_t>(i)].open >> c & 1) == (cross[c].open >> i & 1);
             sides_[0].crossings.push_back(crossing(cross[c], static_cast<int>(c), n, along, false));
         }
-        bound_ = fits_ ? most_keys(along, lines_, sides_[0].crossings, most) : HUGE_VAL;
+        mirrored_ = mirrored(along, cross);
+        bound_ = fits_ ? most_keys(along, lines_, sides_[0].crossings, mirrored_ ? 2 * most : most) : HUGE_VAL;
+        if (mirrored_) bound_ /= 2;
         if (bound_ <= most) cross_ = cross;
     }
 
-    // No fewer keys than it can meet: those whose crossing lines have as many of
+    // No fewer keys than it can meet, or of a region that is its own mirror image half
+    // of that, where most pairs are of two (see set_mirror()): those whose crossing lines have as many of
     // their unknown cells FULL as the clues of the lines taken ask for.
     double bound() const { return fits_ ? bound_ : HUGE_VAL; }
     // What the crossing lines still ask for, number by number: with the same of the
@@ -94,6 +101,7 @@ public:
                 set_layer(as.data());
             } else {
                 begin_parts(side.made);
+                if (mirrored_) set_mirror(side.crossings, side.at + 1);
             }
             if (!(last ? take<true>(side.next, side.from) : take<false>(side.next, side.from))) return false;
             keys_ += side.from.size();
@@ -115,7 +123,21 @@ public:
         return !overflown_;
     }
 
+    // Whether each of the lines `along` is its own mirror image, and the lines `cross`
+    // are each other's.
+    static __attribute__((noinline)) bool mirrored(const std::vector<Line>& along, const std::vector<Line>& cross) {
+        return std::equal(cross.begin(), cross.end(), cross.rbegin()) && std::all_of(along.begin(), along.end(), [&](const Line& l) { return l == turned(l, static_cast<int>(cross.size())); });
+    }
+
 private:
+    static Line turned(const Line& l, int cells) {
+        Line m{std::vector<unsigned char>(l.len.rbegin(), l.len.rend()), 0, 0};
+        for (int c = 0; c < cells; ++c) {
+            m.open |= (l.open >> c & 1) << (cells - 1 - c);
+            m.full |= (l.full >> c & 1) << (cells - 1 - c);
+        }
+        return m;
+    }
     // A clue read cell by cell is in a gap, which goes on with an EMPTY cell and
     // ends with a FULL one, or in a block. Each state is followed by the next one
     // or, a gap, by itself.
@@ -272,6 +294,7 @@ private:
         ways.back().end = c + 1;
         return ways.back();
     }
+    struct Turn { const Map* map; int in, out; };
     // Where the crossing lines of each byte of a key begin.
     static std::vector<std::size_t> begins(const std::vector<Place>& places) {
         std::vector<std::size_t> bytes{0};
@@ -368,6 +391,43 @@ private:
         }
         y.turns.reserve(turns);
         y.made.assign(turns, 0);
+    }
+    // Where every line taken is its own mirror image and the lines crossing them are
+    // each other's, a key and its mirror image have as many ways there and on. So
+    // the lesser of them stands for both, with the ways of the two together: half the
+    // fillings on medium/38309. Not built: one end's keys taken for the other's where
+    // the lines are the same from both (a fifth of its fillings by the columns).
+    __attribute__((noinline)) void set_mirror(const std::vector<Crossing>& crossings, std::size_t t) {
+        const std::vector<Place> at = places(crossings, t);
+        const std::vector<std::size_t> bytes = begins(at);
+        std::vector<Cross> its(crossings.size());
+        std::vector<Way> ways;
+        for (std::size_t c = 0; c < its.size(); ++c) {
+            const Place& to = at[its.size() - 1 - c];
+            its[c].states = states(crossings[c], t);
+            for (int s = 0; s < its[c].states; ++s) its[c].turn[0].of[s] = static_cast<unsigned char>(s * to.scale);
+            if (its[c].states > 1) way(ways, at[c].byte, to.byte, c);
+        }
+        mirror_maps_.assign(ways.size(), Map{});
+        mirror_.clear();
+        for (const Way& w : ways) {
+            Map& m = mirror_maps_[mirror_.size()];
+            fill_map(m, bytes, w, [&](std::size_t c) { return std::pair(its[c].states, &its[c].turn[0]); });
+            mirror_.push_back(Turn{&m, w.in, w.out});
+        }
+    }
+    // The mirror images of 64 keys.
+    void mirror(const std::uint64_t* keys, std::uint64_t* images) const {
+        Plane in[kPlanes], out[kPlanes];
+        to_planes(keys, in);
+        for (Plane& p : out) p = nothing();
+        for (const Turn& t : mirror_) out[t.out] = both(out[t.out], look_up(*t.map, in[t.in]));
+        from_planes(out, images);
+    }
+    __attribute__((noinline)) void fold(std::uint64_t* keys) const {
+        std::uint64_t images[64];
+        mirror(keys, images);
+        for (int i = 0; i < 64; ++i) keys[i] = std::min(keys[i], images[i]);
     }
     // What the cells of w make of its byte where those in `full` are FULL.
     static const Map& turn(Layer& y, const Way& w, std::uint64_t full) {
@@ -547,14 +607,13 @@ private:
     }
     // The keys behind a filling, or with the part of one from byte `low` on, for the
     // 64 keys at b.
-    struct Turn { const Map* map; int in, out; };
     int turns(Layer& y, std::uint64_t full, int low, Turn* to) {
         int n = 0;
         for (const Way& w : y.keys)
             if (w.out >= low) to[n++] = Turn{&turn(y, w, full), w.in, w.out};
         return n;
     }
-    void behind(const Turn* t, int n, std::uint32_t b, std::uint64_t* keys) const {
+    __attribute__((always_inline)) void behind(const Turn* t, int n, std::uint32_t b, std::uint64_t* keys) const {
         Plane out[kPlanes];
         for (Plane& p : out) p = nothing();
         for (int i = 0; i < n; ++i) out[t[i].out] = both(out[t[i].out], look_up(*t[i].map, bunch_[b][t[i].in]));
@@ -578,6 +637,7 @@ private:
                 } else {
                     behind(t, ways, k / 64, keys);
                 }
+                if (mirrored_) fold(keys);
                 put_in_parts(keys, &ways_of_[at + k], std::min<std::uint32_t>(64, n - k));
             }
         });
@@ -809,11 +869,30 @@ private:
         overflown_ |= __builtin_add_overflow(ways_, static_cast<unsigned __int128>(ways) * h.ways, &ways_);
     }
 
+    // Every key that those of a side stand for, with its own ways.
+    __attribute__((noinline)) void unfold(Side& side) {
+        set_mirror(side.crossings, side.at);
+        const std::size_t n = side.from.size();
+        side.from.reserve(2 * n);
+        for (std::size_t k = 0; k < n; k += 64) {
+            const std::size_t some = std::min<std::size_t>(64, n - k);
+            std::uint64_t keys[64] = {}, images[64];
+            for (std::size_t i = 0; i < some; ++i) keys[i] = side.from[k + i].key;
+            mirror(keys, images);
+            for (std::size_t i = 0; i < some; ++i) {
+                if (images[i] == keys[i]) continue;
+                side.from[k + i].ways /= 2;
+                side.from.push_back(Key{images[i], side.from[k + i].ways});
+            }
+        }
+    }
+
     // Makes the other end's keys ready for the last line, which the end on_ takes:
     // what its states are in a Half, 64 to a crossing line.
     std::vector<int> meet() {
         const Side& side = sides_[on_];
         Side& other = sides_[1 - on_];
+        if (mirrored_) unfold(other);
         const std::size_t n = lines_.size(), count = side.crossings.size();
         std::vector<int> as(64 * count);
         std::vector<Way> ways[2];  // from a key of the other end to a Half's key, and its cells
@@ -927,6 +1006,9 @@ private:
     std::vector<int> lines_;  // those with unknown cells
     Side sides_[2];  // from the first line, and from the last
     double bound_ = 0;
+    std::vector<Map> mirror_maps_;
+    std::vector<Turn> mirror_;  // from a key to its mirror image, behind the line that is taken
+    bool mirrored_ = false;     // whether the region is
     bool fits_ = true, overflown_ = false, too_many_ = false;
     int on_ = 0;  // the end that takes a line
     bool (*stopped_)() = nullptr;

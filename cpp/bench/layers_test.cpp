@@ -2,7 +2,8 @@
 // known here and there, by rows and by columns, in one go and in many; those of one
 // shape have one count, and an empty line at an edge does not change it. Then boards
 // too large for that, whose tables of keys grow: by rows against by columns, with
-// parts that are taken for large ones, and stopped on the way.
+// parts that are taken for large ones, and stopped on the way. One in four of the
+// first and half of the others are their own mirror image.
 #include "../layers.hpp"
 
 #include <algorithm>
@@ -23,6 +24,16 @@ std::vector<unsigned char> clue_of(std::uint64_t cells) {
         ++clue.back();
     }
     return clue;
+}
+
+// The left half of each row of a board, and that turned about for the right one.
+std::uint64_t mirrored(std::uint64_t board, int height, int width) {
+    for (int r = 0; r < height; ++r)
+        for (int c = 0; c < width / 2; ++c) {
+            const int to = r * width + width - 1 - c;
+            board = (board & ~(1ULL << to)) | (board >> (r * width + c) & 1) << to;
+        }
+    return board;
 }
 
 std::uint64_t column(std::uint64_t board, int c, int height, int width) {
@@ -51,11 +62,16 @@ void widen(Lines& lines, Lines& crossing, int at) {
 
 int main() {
     std::mt19937_64 random(1), edge(2);
-    int living = 0, again = 0;
+    int living = 0, again = 0, folded = 0;
     std::map<std::vector<std::uint64_t>, std::uint64_t> counts;  // by shape
     for (int round = 0; round < 800; ++round) {
         const int height = 1 + static_cast<int>(random() % 4), width = 1 + static_cast<int>(random() % 5), n = height * width;
-        const std::uint64_t all = (1ULL << n) - 1, board = random() & (round % 2 == 0 ? random() : all) & all, known = random() & random() & random() & all;
+        const std::uint64_t all = (1ULL << n) - 1;
+        std::uint64_t board = random() & (round % 2 == 0 ? random() : all) & all, known = random() & random() & random() & all;
+        if (round % 4 == 3) {
+            board = mirrored(board, height, width);
+            known = mirrored(known, height, width);
+        }
         std::vector<std::vector<unsigned char>> clues;
         for (int r = 0; r < height; ++r) clues.push_back(clue_of(board >> (r * width) & ((1ULL << width) - 1)));
         for (int c = 0; c < width; ++c) clues.push_back(clue_of(column(board, c, height, width)));
@@ -77,9 +93,11 @@ int main() {
         }
         for (int dir = 0; dir < 2; ++dir) {
             LayerCount layers(lines[dir], lines[1 - dir], 1e9);
+            const bool own = LayerCount::mirrored(lines[dir], lines[1 - dir]);
+            folded += own && want > 1;
             const bool whole = layers.run(~0ULL);
             unsigned __int128 got = 0;
-            if (!whole || !layers.count(got) || got != want || layers.bound() < static_cast<double>(layers.keys())) {
+            if (!whole || !layers.count(got) || got != want || layers.bound() * (own ? 2 : 1) < static_cast<double>(layers.keys())) {
                 std::printf("round %d, %d by %d, direction %d: %llu instead of %llu, bound %g\n", round, height, width, dir, static_cast<unsigned long long>(got), static_cast<unsigned long long>(want), layers.bound());
                 return 1;
             }
@@ -95,13 +113,15 @@ int main() {
             return 5;
         }
     }
-    std::printf("%d boards with several fillings, %d with cells to fill of a shape met before\n", living, again);
+    std::printf("%d boards with several fillings, %d with cells to fill of a shape met before, %d times one that is its own mirror image\n", living, again, folded);
     std::uint64_t keys = 0;
     for (int round = 0; round < 10; ++round) {
         constexpr int kSize = 16;
         Lines lines[2];
         std::uint64_t rows[kSize];
         for (std::uint64_t& r : rows) r = random() & ((1ULL << kSize) - 1);
+        if (round % 2 == 1)
+            for (std::uint64_t& r : rows) r = mirrored(r, 1, kSize);
         for (int i = 0; i < kSize; ++i) {
             std::uint64_t column = 0;
             for (int r = 0; r < kSize; ++r) column |= (rows[r] >> i & 1) << r;
@@ -129,5 +149,5 @@ int main() {
         }
     }
     std::printf("up to %llu keys\n", static_cast<unsigned long long>(keys));
-    return living > 30 && again > 5 && keys > 20000 ? 0 : 1;
+    return living > 30 && again > 5 && folded > 15 && keys > 20000 ? 0 : 1;
 }
