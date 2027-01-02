@@ -72,6 +72,7 @@ public:
             on_ = sides_[1].work < sides_[0].work;
             Side& side = sides_[on_];
             if (last) {
+                pool_ = Keys();  // its memory is for what meet() makes
                 const std::vector<int> as = meet();
                 set_layer(as.data());
             } else {
@@ -772,7 +773,8 @@ private:
     // Makes the other end's keys ready for the last line, which the end on_ takes:
     // what its states are in a Half, 64 to a crossing line.
     std::vector<int> meet() {
-        const Side &side = sides_[on_], &other = sides_[1 - on_];
+        const Side& side = sides_[on_];
+        Side& other = sides_[1 - on_];
         const std::size_t n = lines_.size(), count = side.crossings.size();
         std::vector<int> as(64 * count);
         std::vector<Way> ways[2];  // from a key of the other end to a Half's key, and its cells
@@ -836,6 +838,7 @@ private:
                 overflown_ |= __builtin_add_overflow(all, other.from[k + i].ways, &all);
             }
         }
+        other.from = Keys();
         const int bytes = to.back().byte + 1;
         for (int g = 1, last = 0; g <= kGates; ++g) {
             const int byte = (g * bytes + kGates) / (kGates + 1);
