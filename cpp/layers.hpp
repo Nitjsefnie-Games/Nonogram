@@ -86,6 +86,13 @@ public:
         bool last = false;
         while (sides_[0].at + sides_[1].at < lines_.size()) {
             last = sides_[0].at + sides_[1].at + 1 == lines_.size();
+            on_ = sides_[1].at < sides_[0].at;
+            if (!last && sides_[on_].at < alike_ && sides_[on_].at != sides_[1 - on_].at) {
+                sides_[on_].from = sides_[1 - on_].from;
+                ++sides_[on_].at;
+                look_ahead();
+                continue;
+            }
             on_ = sides_[1].work < sides_[0].work;
             Side& side = sides_[on_];
             // A line that is thought to take too many is not begun.
@@ -125,10 +132,13 @@ public:
     // Whether each of the lines `along` is its own mirror image, and the lines `cross`
     // are each other's.
     static __attribute__((noinline)) bool mirrored(const std::vector<Line>& along, const std::vector<Line>& cross) {
-        return std::equal(cross.begin(), cross.end(), cross.rbegin()) && std::all_of(along.begin(), along.end(), [&](const Line& l) { return l == turned(l, static_cast<int>(cross.size())); });
+        return std::equal(cross.begin(), cross.end(), cross.rbegin()) && own_images(along, static_cast<int>(cross.size()));
     }
 
 private:
+    static bool own_images(const std::vector<Line>& lines, int cells) {
+        return std::all_of(lines.begin(), lines.end(), [&](const Line& l) { return l == turned(l, cells); });
+    }
     bool begin() {
         for (std::size_t c = 0; c < cross_.size(); ++c)
             if (cross_[c].open != 0) sides_[1].crossings.push_back(crossing(cross_[c], static_cast<int>(c), static_cast<int>(along_.size()), along_, true));
@@ -138,6 +148,8 @@ private:
             s.from.push_back(Key{0, 1});
         }
         ways_ = lines_.empty();
+        if (own_images(cross_, static_cast<int>(along_.size())))
+            while (alike_ < lines_.size() / 2 && along_[static_cast<std::size_t>(lines_[alike_])] == along_[static_cast<std::size_t>(lines_[lines_.size() - 1 - alike_])]) ++alike_;
         for (on_ = 0; !lines_.empty() && on_ < 2; ++on_) look_ahead();
         return true;
     }
@@ -412,8 +424,7 @@ private:
     // Where every line taken is its own mirror image and the lines crossing them are
     // each other's, a key and its mirror image have as many ways there and on. So
     // the lesser of them stands for both, with the ways of the two together: half the
-    // fillings on medium/38309. Not built: one end's keys taken for the other's where
-    // the lines are the same from both (a fifth of its fillings by the columns).
+    // fillings on medium/38309.
     __attribute__((noinline)) void set_mirror(const std::vector<Crossing>& crossings, std::size_t t) {
         const std::vector<Place> at = places(crossings, t);
         const std::vector<std::size_t> bytes = begins(at);
@@ -1065,6 +1076,9 @@ private:
     std::vector<Map> mirror_maps_;
     std::vector<Turn> mirror_;  // from a key to its mirror image, behind the line that is taken
     bool mirrored_ = false;     // whether the region is
+    // How many lines are the same from both ends, where those crossing them are their own
+    // mirror images: one end's keys are then the other's too.
+    std::size_t alike_ = 0;
     bool fits_ = true, overflown_ = false, too_many_ = false, goes_on_ = false;
     int on_ = 0;  // the end that takes a line
     bool (*stopped_)() = nullptr;
