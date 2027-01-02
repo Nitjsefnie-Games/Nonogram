@@ -135,7 +135,7 @@ int main() {
             LayerCount layers(lines[dir], lines[1 - dir], 1e18);
             if (std::isinf(layers.bound()) || !layers.run(~0ULL) || !layers.count(got[dir])) return 2;
             keys = std::max(keys, layers.keys());
-            LayerCount::near = 1000;  // parts as large as no board here makes them
+            LayerCount::near = 100;  // parts and lists of keys as large as no board here makes them
             LayerCount::few = 0;
             LayerCount wide(lines[dir], lines[1 - dir], 1e18);
             unsigned __int128 same = 0;
