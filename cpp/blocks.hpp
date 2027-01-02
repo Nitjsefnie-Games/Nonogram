@@ -78,6 +78,9 @@ struct BlockSpec {
         usable = true;
     }
     bool takes(int n) const { return usable && n <= kMaxCells; }
+    // The cells x of a line of n from its other end.
+    template <int W>
+    static Cells<W> turned_about(const Cells<W>& x, int n) { return shr(reverse(x), 64 * W - n); }
 
     // open: the unknown cells both FULL and EMPTY in some filling. full: those
     // FULL in one.

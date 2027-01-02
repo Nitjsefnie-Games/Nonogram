@@ -327,6 +327,8 @@ public:
                 place_[v][p] = load128(&y);
             }
         }
+        for (int s = 0; s < 2; ++s) clues_alike_[s] = clues_alike(s);
+        if (clues_alike_[0] || clues_alike_[1]) turned_.assign(kTurned);
         if (!MOVED) lay_constants(0, 0);
         untune();
         const int most = std::min(std::max(n_[0], n_[1]), 64 * W);
@@ -1630,25 +1632,30 @@ private:
     // hard/3867 -15%, easy_large/36950 -32%, hard/23210 -10%, medium/38332 -5%,
     // medium/18297 level, easy_large/40244 +3%. A table that evicts takes none,
     // as a state has two entries there and the work of an entry, which each hit
-    // raises, tells shape_asked() nothing (medium/38332 with 4 MB: cycles +4%).
+    // raises, tells shapes_ nothing (medium/38332 with 4 MB: cycles +4%).
     // Not shipped: states of up to 48 lines (hard/3867 +1%); the shape alone
     // where a line begins (easy_large/36950 +37%, medium/38332 +16%); also
     // within a row of values that leave one alive (level); mirrored shapes too,
     // counted alone (easy_medium/12130 19% of its nodes, medium/38332 7%,
     // others none).
     static constexpr int kShapeLines = 32;
-    static constexpr double kShapeWorth = 64;  // lines of a key that one branch node saved pays for
-    static constexpr double kShapeWindow = 1 << 17;
-    // While the keys cost more than they save, only one number of lines along
-    // the sweep in so many is tried: twins have the same.
-    void shape_asked(int lines) {
-        shape_lines_ += lines;
-        if (shape_lines_ < kShapeWindow) return;
-        const double pays = shape_saved_ * kShapeWorth / shape_lines_;
-        if (pays < 1) shape_step_ = std::min(2 * shape_step_, 16);
-        else if (pays > 3) shape_step_ = std::max(shape_step_ / 2, 1);
-        shape_lines_ = shape_saved_ = 0;
-    }
+    // A second key that states go by: shape_key() or mirror_key(). While the keys cost more
+    // than they save, only one number of lines along the sweep in so many is tried: twins
+    // have the same.
+    struct SecondKey {
+        static constexpr double kWorth = 64;  // lines of a key that one branch node saved pays for
+        static constexpr double kWindow = 1 << 17;
+        int step = 1;
+        double lines = 0, saved = 0;
+        void asked(int n) {
+            lines += n;
+            if (lines < kWindow) return;
+            const double pays = saved * kWorth / lines;
+            if (pays < 1) step = std::min(2 * step, 16);
+            else if (pays > 3) step = std::max(step / 2, 1);
+            lines = saved = 0;
+        }
+    };
     template <bool CREW>
     bool node(int at, int spare, int free, const Region& rg, int from = -1) {
         Frame f = frame(at), g = frame(spare);
@@ -1674,15 +1681,30 @@ private:
         Set rest = left;
         const Region first = component(f, rest, rg);
         const int lines = left.count() + (f.h->live[1 - along_] & rg.lines[1 - along_]).count();
-        const bool shaped = lines <= kShapeLines && !st_.state_cache.crowded() && !rest.any() && (left.count() & (shape_step_ - 1)) == 0 && next_line(f, rg, left) != from;
+        const auto begins = [&] { return next_line(f, rg, left) != from; };
+        // By its mirror image, where the clues have one. Over eight sampling seeds,
+        // instructions: easy_large/10810 -37%, easy_medium/8424 -34%, easy_large/12534 +5%.
+        // With a window of 2^14 or 2^16 lines easy_large/10810 stops asking before it pays.
+        if (clues_alike_[along_] && (left.count() & (mirrors_.step - 1)) == 0 && begins()) {
+            const StateTable::Key mirror = mirror_key(f, rg);
+            mirrors_.asked(lines);
+            if (const StateTable::Slot* const hit = CREW ? st_.state_cache.find_shared(mirror) : st_.state_cache.find(mirror)) {
+                ++st_.state_hits;
+                st_.state_cache.used(hit);
+                mirrors_.saved += static_cast<double>(StateTable::decode_work(StateTable::work(hit)));
+                st_.result = st_.state_cache.count(hit);
+                return true;
+            }
+        }
+        const bool shaped = lines <= kShapeLines && !st_.state_cache.crowded() && !rest.any() && (left.count() & (shapes_.step - 1)) == 0 && begins();
         StateTable::Key shape{};
         if (shaped) {
             shape = shape_key(f, rg);
-            shape_asked(lines);
+            shapes_.asked(lines);
             if (const StateTable::Slot* const hit = CREW ? st_.state_cache.find_shared(shape) : st_.state_cache.find(shape)) {
                 st_.state_cache.used(hit);
                 const std::uint64_t work = StateTable::decode_work(StateTable::work(hit));
-                shape_saved_ += static_cast<double>(work);
+                shapes_.saved += static_cast<double>(work);
                 st_.result = st_.state_cache.count(hit);
                 st_.state_evictions += insert<CREW>(key, st_.result, work);
                 return true;
@@ -1900,7 +1922,7 @@ private:
         }
         return a;
     }
-    struct Sample { StateTable::Key key; double weight; int parent; unsigned char* frame; Region rg; };
+    struct Sample { StateTable::Key key; double weight; int parent; unsigned char* frame; Region rg; StateTable::Key own; };  // key: either_key()
 
     using Layers = std::map<int, std::vector<Sample>>;  // by first unknown cell, in the sweep's order
     // The crossing lines taken first have the layers before the others'.
@@ -1931,7 +1953,7 @@ private:
                 to = slot();
                 copy(f, frame_at(to), part);
             }
-            layers_[layer_of(dir, f, part)].push_back(Sample{state_key(f, part), weight, parent, to, part});
+            layers_[layer_of(dir, f, part)].push_back(Sample{either_key(dir, f, part), weight, parent, to, part, state_key(f, part)});
             if (to == m) return;
         }
         free_.push_back(m);
@@ -1953,7 +1975,7 @@ private:
             st_.branch_nodes += states.size();
             if (g_debug_stats) g_stat_nodes += states.size();
             for (const Sample& s : states) {
-                if (st_.state_cache.find_any(s.key)) {
+                if (st_.state_cache.find_any(s.own)) {
                     free_.push_back(s.frame);
                     continue;
                 }
@@ -2100,6 +2122,66 @@ private:
         return open;
     }
 
+    // Whether each clue along side s is the same from both ends, and so are those across it
+    // as a whole: what is left behind a line then has a mirror image that the sweep comes to
+    // as well.
+    bool clues_alike(int s) const {
+        const std::vector<const LineSpec*>& across = *specs_[1 - s];
+        return std::equal(across.begin(), across.end(), across.rbegin()) && std::all_of(specs_[s]->begin(), specs_[s]->end(), [&](const LineSpec* spec) {
+            const BlockSpec& clue = spec->blocks;
+            return clue.takes(n_[1 - s]) && std::equal(clue.len, clue.len + clue.blocks / 2, std::reverse_iterator(clue.len + clue.blocks));
+        });
+    }
+    // state_key() of the mirror image. Right on any board, as it goes by the choices that the
+    // lines have left. Those of the lines across the sweep change places, and those along it
+    // turn about, which turned_ remembers.
+    __attribute__((noinline)) StateTable::Key mirror_key(const Frame& f, const Region& rg) {
+        __m128i sum = _mm_setzero_si128();
+        const int a = 1 - along_, last = n_[a] - 1 - base_[a];
+        const Set lines[2] = {f.h->live[0] & rg.lines[0], f.h->live[1] & rg.lines[1]};
+        for (int b = 0; b < W; ++b)
+            for (std::uint64_t m = lines[a].w[b]; m != 0; m &= m - 1) {
+                const int i = 64 * b + __builtin_ctzll(m);
+                sum = _mm_add_epi64(sum, line_share(seed_[a][last - i], unshared(seed_[a][base_[a] + i], f.con[a][i])));
+            }
+        for (int b = 0; b < W; ++b)
+            for (std::uint64_t m = lines[along_].w[b]; m != 0; m &= m - 1) {
+                const int i = 64 * b + __builtin_ctzll(m);
+                const __m128i con = f.con[along_][i];
+                const Turned& e = turned(con);
+                sum = _mm_add_epi64(sum, same(e.con, con) ? e.other : turn_about(f, i));
+            }
+        return StateTable::normalize(static_cast<std::uint64_t>(_mm_cvtsi128_si64(sum)), static_cast<std::uint64_t>(_mm_extract_epi64(sum, 1)));
+    }
+    // What a line along the sweep and the same turned about add to the state key.
+    struct Turned { __m128i con, other; };
+    static constexpr std::size_t kTurned = 1 << 12;
+    Turned& turned(__m128i con) { return turned_[static_cast<std::size_t>(_mm_cvtsi128_si64(con)) % kTurned]; }
+    __attribute__((noinline)) __m128i turn_about(const Frame& f, int i) {
+        const int n = n_[1 - along_], line = base_[along_] + i;
+        LineCells<LW> c = cells(f, along_, i);
+        c.unknown = BlockSpec::turned_about(c.unknown, n);
+        c.full = BlockSpec::turned_about(c.full, n);
+        std::uint64_t k[KW];
+        key(c, k);
+        const __m128i con = f.con[along_][i];
+        const __m128i other = line_share(seed_[along_][line], high96(residual_key_miss<KW>(*(*specs_[along_])[static_cast<std::size_t>(line)], nullptr, 1, static_cast<std::size_t>(n), k)));
+        turned(con) = Turned{con, other};
+        turned(other) = Turned{other, con};
+        return other;
+    }
+    // The key by which an estimate joins states: that of a state or of its mirror image,
+    // where the two can be in one layer, with as many cells settled at either end of the next
+    // line.
+    StateTable::Key either_key(int dir, const Frame& f, const Region& rg) {
+        const StateTable::Key k = state_key(f, rg);
+        if (!clues_alike_[along_] || crossing(f, rg) >= 0) return k;
+        const Set open = open_cells(f, first_line(dir, f.h->live[along_] & rg.lines[along_])) & rg.lines[1 - along_];
+        if (open.first() + open.last() != n_[1 - along_] - 1 - 2 * base_[1 - along_]) return k;
+        const StateTable::Key m = mirror_key(f, rg);
+        return m.a != k.a ? (m.a < k.a ? m : k) : m.b < k.b ? m : k;
+    }
+
     static StateTable::Key state_key(const Frame& f, const Region& rg) {
         const __m128i k = _mm_sub_epi64(f.h->key, rg.base);
         return StateTable::normalize(static_cast<std::uint64_t>(_mm_cvtsi128_si64(k)), static_cast<std::uint64_t>(_mm_extract_epi64(k, 1)));
@@ -2137,8 +2219,9 @@ private:
     int credit_ = 0;
     unsigned untested_ = 0;
 
-    int shape_step_ = 1;                  // see shape_asked()
-    double shape_lines_ = 0, shape_saved_ = 0;
+    SecondKey shapes_, mirrors_;
+    bool clues_alike_[2] = {};
+    HugeArray<Turned> turned_;  // by a part of con
 
     // The last lines solved, for their languages.
     static constexpr std::uint64_t kUnaskedKept = 8;

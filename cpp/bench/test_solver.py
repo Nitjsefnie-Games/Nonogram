@@ -54,6 +54,13 @@ def test_count_where_states_recur_elsewhere_on_the_board():
     assert "Found 3,399,038 solution" in run.stdout
 
 
+def test_count_where_states_are_mirror_images_of_others():
+    """The cap ends the count of a board that is its own mirror image unless such states are counted once."""
+    env = {**os.environ, "NONOGRAM_MAX_NODES": "60000"}  # takes some 46,000 nodes, or 81,000
+    run = subprocess.run(["cpp/solver", "nonograms/easy_medium/8424"], cwd=ROOT, env=env, capture_output=True, text=True, check=True)
+    assert "Found 101,738 solution" in run.stdout
+
+
 def test_count_line_by_line():
     """Small regions of boards too wide for a word, one of 12 million fillings."""
     for puzzle, count in ("easy_large/30713", "14,937"), ("hard/3867", "63,502,007,481"):
