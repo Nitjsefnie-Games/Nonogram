@@ -1,12 +1,13 @@
 import argparse
 import os
+import signal
 import time
 import sys
 from os import listdir
 from os.path import isfile, join
 
 from puzzle_io import load_clues, clues_error
-from search import solve, warm_up
+from search import interrupt, solve, warm_up
 
 
 def solve_folder(loc):
@@ -103,6 +104,7 @@ def main():
     if invalid:
         sys.exit(f"Invalid clues: {filename}: {invalid}")
 
+    signal.signal(signal.SIGINT, interrupt)
     warm_up()
     if args.benchmark:
         pic = benchmark(rows, cols, args.runs, max_solutions=max_solutions)

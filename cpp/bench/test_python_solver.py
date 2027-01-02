@@ -98,6 +98,34 @@ def test_an_interrupted_count_says_what_it_found():
     assert stopped is not None and int(stopped[1].replace(",", "")) >= 10
 
 
+# Runs solver.py and sends it SIGINT at the given call of a function numba's compiled code makes.
+INTERRUPTED_IN_NUMBA = """
+import runpy, signal, sys
+left = int(sys.argv.pop(1))
+def watch(frame, event, _):
+    global left
+    if event == "call" and frame.f_code.co_name == "_numba_unpickle":
+        left -= 1
+        if left == 0:
+            sys.setprofile(None)
+            signal.raise_signal(signal.SIGINT)
+sys.argv.pop(0)
+sys.path.insert(0, ".")
+sys.setprofile(watch)
+runpy.run_path("solver.py", run_name="__main__")
+"""
+
+
+@pytest.mark.parametrize("options", [[], ["--benchmark"]], ids=["count", "benchmark"])
+@pytest.mark.parametrize("call", [1, 50, 5000])
+def test_an_interrupt_inside_a_kernel_ends_the_solver_quietly(call, options):
+    """The first call is in warm_up()."""
+    command = [sys.executable, "-c", INTERRUPTED_IN_NUMBA, str(call), "solver.py", "nonograms/trivial/35648", *options]
+    run = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=False)
+    assert run.stderr == "" and run.returncode == 130 and "Found" not in run.stdout
+    assert ("Stopped after" in run.stdout) == (call > 1 and not options)
+
+
 @pytest.mark.parametrize("options", [["--print"], ["--help"]])
 def test_a_reader_that_has_seen_enough_ends_the_solver_quietly(two_ways, options):
     """`solver.py puzzle --print | head`"""
