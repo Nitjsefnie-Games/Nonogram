@@ -1929,12 +1929,13 @@ inline __m128i cells_hash(std::uint64_t lo, std::uint64_t hi) {
 // A language hash with the unknown cells it speaks of. Their cells_hash() can be
 // taken off again, which leaves what the line's choices are wherever it lies.
 template <int KW>
-inline __m128i with_unknowns(__m128i x, const std::uint64_t* words) {
+inline __m128i with_unknowns(__m128i x, const Cells<(KW + 1) / 2>& open) {
     const __m128i sd = _mm_set_epi64x(static_cast<long long>(0xD1310BA698DFB5ACULL), 0x2FFD72DBD01ADFB7LL);
-    const Cells<(KW + 1) / 2> open = line_cells<(KW + 1) / 2, KW>(words).unknown;
     x = _mm_aesenc_si128(_mm_aesenc_si128(_mm_aesenc_si128(_mm_xor_si128(x, sd), sd), sd), sd);
     return _mm_xor_si128(x, cells_hash(open.w[0], KW > 2 ? open.w[(KW - 1) / 2] : 0));
 }
+template <int KW>
+inline __m128i with_unknowns(__m128i x, const std::uint64_t* words) { return with_unknowns<KW>(x, line_cells<(KW + 1) / 2, KW>(words).unknown); }
 
 // For a line that BlockSpec takes.
 template <int W, int KW>
