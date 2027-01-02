@@ -3415,7 +3415,7 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
         }
         // Nor do parts of it that only share lines need each other.
         // Instructions over eight sampling seeds: hard/3867 11.5G to 7.2G,
-        // partially_solved/29433 24G to 1.0G (the smallest part first: 7.8G and
+        // easy_large/29433 24G to 1.0G (the smallest part first: 7.8G and
         // 1.2G). In regions down to 60 cells five more puzzles have parts, all
         // of few nodes. Looked for once probes settle nothing more, as most
         // boards are solved by them, which restart the node with each pass.
