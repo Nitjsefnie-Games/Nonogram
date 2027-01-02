@@ -55,7 +55,63 @@ inline void from_planes(const Plane* planes, std::uint64_t* keys) {
     transpose(r);
     for (int i = 0; i < 8; ++i) _mm512_storeu_si512(keys + 8 * i, _mm512_permutexvar_epi8(at, r[i]));
 }
+// A hash of keys that have some bits of each byte alone, the lowest: those packed as
+// by _pext_u64(), moved up by `free` and multiplied. Every second byte moves down to the
+// one below it, then every second pair of them, then the upper half.
+class Packer {
+public:
+    Packer() = default;
+    Packer(std::uint64_t bits, int free, std::uint64_t by) : up_(_mm_cvtsi32_si128(free)), times_(_mm512_set1_epi64(static_cast<long long>(by))) {
+        alignas(64) std::uint16_t two[32];
+        alignas(64) std::uint32_t four[16];
+        for (int i = 0; i < 32; ++i) two[i] = static_cast<std::uint16_t>(8 - _mm_popcnt_u64(bits >> (16 * (i % 4)) & 0xFF));
+        for (int i = 0; i < 16; ++i) four[i] = static_cast<std::uint32_t>(16 - _mm_popcnt_u64(bits >> (32 * (i % 2)) & 0xFFFF));
+        down_[0] = _mm512_load_si512(two);
+        down_[1] = _mm512_load_si512(four);
+        down_[2] = _mm512_set1_epi64(32 - _mm_popcnt_u64(bits & 0xFFFFFFFF));
+    }
+    // Of the keys that `which` has a bit for, one behind the other, with `cells` added, and
+    // their ways. Both take room for 72. Added to the hashes once they are in memory, the
+    // cells took back what this gains: medium/38332 0.98 of the cycles instead of 0.95.
+    unsigned operator()(std::uint64_t which, const std::uint64_t* keys, const std::uint64_t* ways, std::uint64_t cells, std::uint64_t* hashes, std::uint64_t* its_ways) const {
+        unsigned n = 0;
+        for (int i = 0; which != 0; i += 8, which >>= 8) {
+            const __mmask8 m = static_cast<__mmask8>(which);
+            const __m512i bytes = _mm512_set1_epi16(0xFF), pairs = _mm512_set1_epi32(0xFFFF), halves = _mm512_set1_epi64(0xFFFFFFFF);
+            __m512i k = _mm512_loadu_si512(keys + i);
+            k = either(k, _mm512_srlv_epi16(_mm512_andnot_si512(bytes, k), down_[0]), bytes);
+            k = either(k, _mm512_srlv_epi32(_mm512_andnot_si512(pairs, k), down_[1]), pairs);
+            k = either(k, _mm512_srlv_epi64(_mm512_andnot_si512(halves, k), down_[2]), halves);
+            k = _mm512_or_si512(_mm512_mullo_epi64(_mm512_sll_epi64(k, up_), times_), _mm512_set1_epi64(static_cast<long long>(cells)));
+            _mm512_storeu_si512(hashes + n, _mm512_maskz_compress_epi64(m, k));
+            _mm512_storeu_si512(its_ways + n, _mm512_maskz_compress_epi64(m, _mm512_loadu_si512(ways + i)));
+            n += static_cast<unsigned>(_mm_popcnt_u32(m));
+        }
+        return n;
+    }
+private:
+    static __m512i either(__m512i k, __m512i other, __m512i bits) { return _mm512_ternarylogic_epi64(k, other, bits, 0xEC); }  // k & bits | other
+    __m128i up_;
+    __m512i times_, down_[3];
+};
 #else
+class Packer {
+public:
+    Packer() = default;
+    Packer(std::uint64_t bits, int free, std::uint64_t by) : bits_(bits), by_(by), up_(free) {}
+    unsigned operator()(std::uint64_t which, const std::uint64_t* keys, const std::uint64_t* ways, std::uint64_t cells, std::uint64_t* hashes, std::uint64_t* its_ways) const {
+        unsigned n = 0;
+        for (; which != 0; which &= which - 1) {
+            const int i = __builtin_ctzll(which);
+            hashes[n] = (_pext_u64(keys[i], bits_) << up_) * by_ | cells;
+            its_ways[n++] = ways[i];
+        }
+        return n;
+    }
+private:
+    std::uint64_t bits_ = 0, by_ = 0;
+    int up_ = 0;
+};
 struct alignas(64) Plane { unsigned char of[64]; };
 inline Plane nothing() { return Plane{}; }
 inline Plane both(const Plane& a, const Plane& b) {

@@ -554,7 +554,8 @@ private:
     // by them, and a pattern's fillings are made once for all its keys: by 2^17 keys at
     // a time insane/7785's largest region took 80% more instructions and cycles.
     struct Pattern { std::uint64_t may = 0, full = 0; std::uint32_t id = 0; };
-    static std::uint64_t mix(std::uint64_t key) { return key * 0x9E3779B97F4A7C15ULL; }
+    static constexpr std::uint64_t kMix = 0x9E3779B97F4A7C15ULL;
+    static std::uint64_t mix(std::uint64_t key) { return key * kMix; }
     static std::uint64_t other_mix(std::uint64_t key) { return key * 0xC2B2AE3D27D4EB4FULL; }
     std::uint32_t pattern(std::uint64_t may, std::uint64_t full) {
         const Pattern* const index = index_.data();
@@ -881,18 +882,19 @@ private:
                 // Most places have no key (63 to 82% on insane/7785), and no branch tells
                 // which, as that is hard to foresee. Asked for one or two such groups of keys
                 // ahead, the bits take insane/7785 2% fewer cycles and hard/3867 up to 2% more.
-                std::uint64_t hashes[64], its_ways[64];
+                alignas(64) std::uint64_t hashes[64 + 8], its_ways[64 + 8];
                 unsigned some = 0;
                 fillings_ += static_cast<unsigned>(__builtin_popcountll(left[0][b]));
-                for (std::uint64_t m = left[0][b]; m != 0; m &= m - 1) {
+                if (!looks) some = packer_(left[0][b], keys, &ways_of_[at + 64 * b], stores_ ? cells : 0, hashes, its_ways);
+                for (std::uint64_t m = looks ? left[0][b] : 0; m != 0; m &= m - 1) {
                     const std::uint32_t i = static_cast<std::uint32_t>(__builtin_ctzll(m));
                     const std::uint64_t h = hashes[some] = hash(keys[i]), first = h >> shift_;
                     its_ways[some] = ways_of_[at + 64 * b + i];
-                    some += looks ? marks_[first >> 6].taken >> (first & 63) & 1 : 1;
+                    some += marks_[first >> 6].taken >> (first & 63) & 1;
                 }
                 passed_ += some;
                 if (stores_) {
-                    for (unsigned k = 0; k < some; ++k) hashes[k] |= cells;
+                    if (looks) for (unsigned k = 0; k < some; ++k) hashes[k] |= cells;
                     put_in_parts<true>(hashes, its_ways, some);
                     continue;
                 }
@@ -1205,6 +1207,7 @@ private:
             for (const unsigned char cell : crossings[c].turn[1].of) full_bits_ |= static_cast<std::uint64_t>(cell) << (side.crossings[c].cell & ~7);
         }
         free_ = std::min(63, 64 - __builtin_popcountll(key_bits_));
+        packer_ = Packer(key_bits_, free_, kMix);
         const bool packs = __builtin_popcountll(full_bits_) <= free_;  // the cells behind a hash
         waits_ = packs && made < wait_below * static_cast<double>(other.from.size());
         stores_ = waits_ || (packs && made >= few);
@@ -1267,6 +1270,7 @@ private:
     std::vector<std::uint64_t, Raw<std::uint64_t>> sums_;
     std::uint64_t key_bits_ = 0, full_bits_ = 0;  // those that they have
     int free_ = 0;
+    Packer packer_;  // hash() of many
     std::vector<Marks> marks_;  // by the first bits of a key's hash
     std::uint64_t most_on_ = 0;  // the bits of a place that a later one may differ in
     int shift_ = 0;
