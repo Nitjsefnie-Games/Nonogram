@@ -2817,6 +2817,15 @@ bool count_layers(SolveState& state, double nodes) {
     return true;
 }
 
+// Whether the region is its own mirror image, on a board whose clues are.
+bool mirrored(SolveState& state, const Picture& pic, const std::vector<const LineSpec*>& rows, const std::vector<const LineSpec*>& cols) {
+    const auto alike = [](const std::vector<const LineSpec*>& specs) { return std::equal(specs.begin(), specs.end(), specs.rbegin()); };
+    if (!alike(rows) && !alike(cols)) return false;
+    state.sweeper->load(pic);
+    const std::vector<LayerCount::Line> lines[2] = {state.sweeper->lines(0), state.sweeper->lines(1)};
+    return !lines[0].empty() && !lines[1].empty() && (LayerCount::mirrored(lines[0], lines[1]) || LayerCount::mirrored(lines[1], lines[0]));
+}
+
 // Counts the current region by a sweep: first in the direction that won last (see
 // kSweepAgain), then by estimates of all four, which take turns (see kSweepLoyal).
 // With `trial` the sweep itself is on trial (see kTrialBelow): given up, it sets
@@ -4028,6 +4037,16 @@ bool solve_backtrack(const std::vector<const LineSpec*>& mapped_rows,
         if (splits_lines && engine && n_unknown > g_sweep_below) {
             state.parts = state.sweeper->parts(pic);
             if (!state.parts.empty()) return solve_backtrack(mapped_rows, mapped_cols, pic, state, on_solution, trail);
+        }
+        // A branch would leave two regions that are no longer their own mirror image, and
+        // LayerCount takes half the fillings for one that is. Instructions: medium/38309
+        // 84G to 39G, easy_medium/12130 and trivial/35648 half, easy_medium/8424 -9%.
+        if (splits_lines && engine && state.branch_depth == 0 && n_unknown <= g_sweep_below && mirrored(state, pic, mapped_rows, mapped_cols)) {
+            state.mark_backtrack();
+            bool given_up = false;
+            const bool go_on = race_sweeps(mapped_rows, mapped_cols, pic, state, on_solution, trail, false, given_up);
+            if (!given_up) return go_on;
+            state.result = 0;
         }
         if (on_trial) {
             const double known = H * W - pic.unknown_count;
