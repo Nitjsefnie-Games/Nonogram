@@ -1064,8 +1064,16 @@ private:
         packed_ = __builtin_popcountll(full_bits_) <= full_room_;
         begins_.assign((1ULL << (64 - shift_)) + 1, 0);
         taken_.assign((begins_.size() + 63) / 64, 0);
-        for (Half& h : halves) {
-            h.key = hash(h.key);
+        for (Half& h : halves) h.key = hash(h.key);
+        if (halves.size() > near) {  // by their first bits, so that what is written next lies close together
+            std::vector<Half> sorted(halves.size());
+            std::uint32_t begin[1025] = {};
+            for (const Half& h : halves) ++begin[(h.key >> 54) + 1];
+            for (int p = 0; p < 1024; ++p) begin[p + 1] += begin[p];
+            for (const Half& h : halves) sorted[begin[h.key >> 54]++] = h;
+            halves.swap(sorted);
+        }
+        for (const Half& h : halves) {
             taken_[h.key >> shift_ >> 6] |= 1ULL << (h.key >> shift_ & 63);
             ++begins_[(h.key >> shift_) + 1];
         }
@@ -1073,10 +1081,6 @@ private:
         halves_.resize(halves.size() / 4 + 1);
         fulls_.resize(packed_ ? 0 : halves.size());
         for (std::size_t k = halves.size(); k-- > 0;) {
-            if (k >= 32) {  // both lists are larger than the cache, and k's places in them anywhere
-                __builtin_prefetch(&begins_[(halves[k - 32].key >> shift_) + 1], 1);
-                __builtin_prefetch(&halves_[begins_[(halves[k - 16].key >> shift_) + 1] / 4], 1);
-            }
             const std::uint32_t at = --begins_[(halves[k].key >> shift_) + 1];
             const std::uint64_t cells = _pext_u64(halves[k].full, full_bits_);
             halves_[at / 4].of[at % 4] = Kept{halves[k].key << (64 - shift_) | (packed_ ? cells : 0), halves[k].ways};
