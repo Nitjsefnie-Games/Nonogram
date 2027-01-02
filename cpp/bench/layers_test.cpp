@@ -2,8 +2,9 @@
 // known here and there, by rows and by columns, in one go and in many; those of one
 // shape have one count, and an empty line at an edge does not change it. Then boards
 // too large for that, whose tables of keys grow: by rows against by columns, with
-// parts that are taken for large ones, and stopped on the way. One in four of the
-// first and half of the others are their own mirror image.
+// parts that are taken for large ones, the other end's keys laid out before the last
+// line or behind it, and stopped on the way. One in four of the first and half of the
+// others are their own mirror image.
 #include "../layers.hpp"
 
 #include <algorithm>
@@ -92,6 +93,7 @@ int main() {
             lines[row ? 0 : 1].push_back(LayerCount::Line{clues[i], cells(all & ~known), cells(board & known)});
         }
         LayerCount::few = round % 8 < 4 ? 1 << 16 : 0;
+        LayerCount::wait_below = round % 16 < 8 ? 1e9 : 0;
         for (int dir = 0; dir < 2; ++dir) {
             LayerCount layers(lines[dir], lines[1 - dir], 1e9);
             const bool own = LayerCount::mirrored(lines[dir], lines[1 - dir]);
@@ -115,6 +117,8 @@ int main() {
         }
     }
     std::printf("%d boards with several fillings, %d with cells to fill of a shape met before, %d times one that is its own mirror image\n", living, again, folded);
+    LayerCount::few = 1 << 16;
+    LayerCount::wait_below = 2;
     std::uint64_t keys = 0;
     int resumed = 0;
     for (int round = 0; round < 10; ++round) {
@@ -137,11 +141,15 @@ int main() {
             keys = std::max(keys, layers.keys());
             LayerCount::near = 100;  // parts and lists of keys as large as no board here makes them
             LayerCount::few = 0;
+            LayerCount::most_sums = round % 4 < 2 ? 16 : 0;
+            LayerCount::wait_below = round % 8 < 4 ? 1e9 : 0;
             LayerCount wide(lines[dir], lines[1 - dir], 1e18);
             unsigned __int128 same = 0;
             if (!wide.run(~0ULL) || !wide.count(same) || same != got[dir]) return 4;
             LayerCount::near = 1 << 16;
             LayerCount::few = 1 << 16;
+            LayerCount::most_sums = 16;
+            LayerCount::wait_below = 2;
             LayerCount cut(lines[dir], lines[1 - dir], 1e18);  // stopped some way in
             static int asked;
             asked = 0;

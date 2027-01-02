@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -24,7 +25,9 @@
 class LayerCount {
 public:
     static inline std::size_t near = 1 << 16;  // keys in a part, below which 16 bits say where one is; less only in a test
-    static inline double few = 1 << 16;  // fillings of the last line, below which each meets the other end's keys at once, and after which join() knows how many do; less only in a test
+    static inline double few = 1 << 16;  // fillings of the last line, below which each meets the other end's keys at once where those are laid out, and after which join() knows how many do; less only in a test
+    static inline std::uint64_t most_sums = 16;  // words a key of the other end, above which a group of them lies as it is; less only in a test
+    static inline double wait_below = 2;  // fillings of the last line for a key of the other end, below which they are made before its keys are laid out; other only in a test
     static constexpr int kMaxCells = 62;  // of a line: its clue's automaton then has 64 states at most
 
     // A line of the board: its clue, its unknown cells and its FULL ones.
@@ -100,9 +103,8 @@ public:
             if (last) {
                 if (stopped_()) return false;
                 pool_ = Keys();  // its memory is for what meet() makes
-                const std::vector<int> as = meet();
+                const std::vector<int> as = meet(side.made);
                 set_layer(as.data());
-                begin_meetings(side.made);
             } else {
                 begin_parts(side.made);
                 if (mirrored_) set_mirror(side.crossings, side.at + 1);
@@ -111,7 +113,6 @@ public:
             keys_ += side.from.size();
             if (last) {
                 if (stores_) meet_parts();
-                for (unsigned k = 0; k < kWaiting; ++k) pass_on();
             } else {
                 side.from.clear();
                 end_parts(side.from);
@@ -634,17 +635,17 @@ private:
         for (std::uint32_t k = 0; k < n; k += 64) to_planes(&keys_of_[at + k], bunch_[k / 64]);
     }
     // The keys behind a filling, or with the part of one from byte `low` on, for the
-    // 64 keys at b.
+    // 64 keys in `in`.
     int turns(Layer& y, std::uint64_t full, int low, Turn* to) {
         int n = 0;
         for (const Way& w : y.keys)
             if (w.out >= low) to[n++] = Turn{&turn(y, w, full), w.in, w.out};
         return n;
     }
-    __attribute__((always_inline)) void behind(const Turn* t, int n, std::uint32_t b, std::uint64_t* keys) const {
+    __attribute__((always_inline)) void behind(const Turn* t, int n, const Plane* in, std::uint64_t* keys) const {
         Plane out[kPlanes];
         for (Plane& p : out) p = nothing();
-        for (int i = 0; i < n; ++i) out[t[i].out] = both(out[t[i].out], look_up(*t[i].map, bunch_[b][t[i].in]));
+        for (int i = 0; i < n; ++i) out[t[i].out] = both(out[t[i].out], look_up(*t[i].map, in[t[i].in]));
         from_planes(out, keys);
     }
 
@@ -663,7 +664,7 @@ private:
                         for (int w = 0; w < ways; ++w) keys[i] += static_cast<std::uint64_t>(t[w].map->to[keys_of_[at + i] >> (8 * t[w].in) & 255]) << (8 * t[w].out);
                     }
                 } else {
-                    behind(t, ways, k / 64, keys);
+                    behind(t, ways, bunch_[k / 64], keys);
                 }
                 if (mirrored_) fold(keys);
                 put_in_parts(keys, &ways_of_[at + k], std::min<std::uint32_t>(64, n - k));
@@ -792,12 +793,32 @@ private:
     // case: between two blocks the cell before may end one and the cell behind begin
     // the next, not both.
     // full: the cells FULL in the last line; of the other end's keys, those which may not be.
-    struct Half { std::uint64_t key = 0, full = 0, ways = 0; };
-    // They are kept by the first bits of their key's hash, and that is its key turned
-    // about: the bits behind those say the rest. The cells take the room below where
-    // there is enough (packed_), and lie apart where not.
-    struct Kept { std::uint64_t word, ways; };
-    struct alignas(64) Four { Kept of[4]; };
+    struct Half { std::uint64_t key, full, ways; };
+    using Halves = std::vector<Half, Raw<Half>>;
+    // Those with one key are a group, and a filling goes with those of them whose cells it
+    // leaves EMPTY. Their ways are summed up beforehand for each choice of the cells that
+    // any of them has FULL, so that a filling reads one sum: a group has 8 keys on
+    // medium/38309, and a scan of all that lay at a place read 12. Where that takes more
+    // than most_sums words a key, which is rare, the group lies as it is, a pair of words
+    // each. With 2 or 4 words that is common and hard to foresee: +15 to +40% cycles.
+    struct Group {
+        static constexpr std::uint32_t kList = 1U << 30, kOn = 1U << 31;
+        std::uint64_t key;
+        std::uint32_t cells, at;  // those cells; where the sums begin, with kList where it lies as it is, and kOn where a later place has a group of this one's
+        // Whether that of `key` is to be looked for at a later place. One branch, as
+        // whether a place is the key's own or free is hard to foresee.
+        bool taken_from(std::uint64_t its) const {
+            unsigned other = key != its;
+            __asm__("" : "+r"(other));
+            return __builtin_expect(other & static_cast<unsigned>(at != 0), 0);
+        }
+        bool lists() const { return (at & kList) != 0; }
+        std::uint32_t begin() const { return at & (kList - 1); }
+    };
+    // A place for each first bits of a hash, a bit whether it has a group, and how many
+    // those before have: the groups lie one behind the other, as a table with room between
+    // them takes hard/3867 7% more cycles.
+    struct Marks { std::uint64_t taken = 0, before = 0; };
     std::uint64_t hash(std::uint64_t key) const { return mix(_pext_u64(key, key_bits_) << free_); }
 
     // The other end's keys from some byte on, which the cells of the last line from
@@ -816,7 +837,7 @@ private:
     void join(Layer& y, const Pattern& p, std::uint32_t at, std::uint32_t n) {
         load(at, n);
         // Where nearly all have one, as on medium/38309, the look is a wait for nothing.
-        const bool looks = !stores_ || static_cast<double>(looked_) < few || passed_ < looked_ / 8 * 7;
+        const bool looks = !waits_ && (!stores_ || static_cast<double>(looked_) < few || passed_ < looked_ / 8 * 7);
         const std::uint64_t before = fillings_;
         const int blocks = static_cast<int>(y.line.len.size());
         std::uint64_t left[kMaxCells + 1][kBunch];  // of the keys, by the block that is placed
@@ -836,7 +857,7 @@ private:
                 std::uint64_t some = 0;
                 if (left[from][b] != 0) {
                     std::uint64_t keys[64];
-                    behind(t, ways, b, keys);
+                    behind(t, ways, bunch_[b], keys);
                     for (std::uint64_t& k : keys) k = gate_.place(k);
                     for (std::uint64_t m = left[from][b]; m != 0; m &= m - 1) {
                         const int i = __builtin_ctzll(m);
@@ -856,7 +877,7 @@ private:
             for (std::uint32_t b = 0; b * 64 < n; ++b) {
                 if (left[0][b] == 0) continue;
                 std::uint64_t keys[64];
-                behind(t, ways, b, keys);
+                behind(t, ways, bunch_[b], keys);
                 // Most places have no key (63 to 82% on insane/7785), and no branch tells
                 // which, as that is hard to foresee. Asked for one or two such groups of keys
                 // ahead, the bits take insane/7785 2% fewer cycles and hard/3867 up to 2% more.
@@ -867,7 +888,7 @@ private:
                     const std::uint32_t i = static_cast<std::uint32_t>(__builtin_ctzll(m));
                     const std::uint64_t h = hashes[some] = hash(keys[i]), first = h >> shift_;
                     its_ways[some] = ways_of_[at + 64 * b + i];
-                    some += looks ? taken_[first >> 6] >> (first & 63) & 1 : 1;
+                    some += looks ? marks_[first >> 6].taken >> (first & 63) & 1 : 1;
                 }
                 passed_ += some;
                 if (stores_) {
@@ -875,84 +896,210 @@ private:
                     put_in_parts<true>(hashes, its_ways, some);
                     continue;
                 }
-                for (unsigned k = 0; k < some; ++k) {
-                    const std::uint64_t h = hashes[k], first = h >> shift_;
-                    __builtin_prefetch(&begins_[first]);
-                    pass_on() = Made{h << (64 - shift_), cells, its_ways[k], first};
-                }
+                meet_now(some, hashes, cells, its_ways);
             }
         });
         looked_ += fillings_ - before;
     }
     // What the last line's fillings come to is kept in parts as well, by the first bits
-    // of its hash, with the cells in those that are free: what is alike meets the other
-    // end's keys once, and a part only those of a part. Against each filling on its own,
-    // cycles: medium/38309 -53%, medium/38332 -27%, insane/7785 -11%, hard/3867 +4%,
-    // where a third of what is kept is alike. With 2^22 at a time medium/38309 takes
-    // 12% more instructions, with 2^25 6% fewer for twice the memory.
+    // of its hash, with the cells in those that are free: a part meets only the groups of
+    // a part, which then lie in the cache. With 2^22 at a time medium/38309's count takes
+    // 8% more cycles, with 2^23 2%. Where the other end has many keys for them they are
+    // made first, and of those keys only the ones that they ask for are laid out: on
+    // small puzzles 2400 fillings meet 85000 keys.
     // Not shipped: lines cut in two to four pieces, at which equal keys come together
     // (medium/38309 a fifth fewer fillings of pieces than of lines at best, before
     // what the cuts cost).
     static constexpr std::size_t kMostWaiting = std::size_t{1} << 24;
-    void begin_meetings(double made) {
-        stores_ = made >= few && __builtin_popcountll(full_bits_) <= free_;
-        if (stores_) begin_parts(std::min(made, static_cast<double>(kMostWaiting)));
+    // Those of the other end's keys that share a place with a filling in the parts.
+    Halves those_asked() {
+        int shift = 60;
+        while (shift > 32 && used_ >> (60 - shift) != 0) --shift;
+        std::vector<std::uint64_t> asked((1ULL << (64 - shift)) / 64);
+        for (const PartEnd& part : parts_)
+            for (std::size_t end = part.end; end != 0;) {
+                const std::size_t block = (end - 1) / kBlock * kBlock;
+                for (std::size_t k = block + 1; k < end; ++k) asked[pool_[k].key >> shift >> 6] |= 1ULL << (pool_[k].key >> shift & 63);
+                end = pool_[block].key;
+            }
+        return halves([&](std::uint64_t key) { return asked[key >> shift >> 6] >> (key >> shift & 63) & 1; });
     }
     __attribute__((noinline)) void meet_parts() {
         const std::uint64_t cells = (1ULL << free_) - 1;
+        const Key* const pool = pool_.data();
+        if (waits_) group(those_asked());
         for (PartEnd& part : parts_) {
-            if (part.blocks == 0) continue;
-            const std::size_t n = part.blocks * (kBlock - 1);
-            std::size_t slots = 64;
-            while (slots < 3 * n) slots *= 2;
-            room(met_, n + 1);
-            Key* const its = met_.data() - 1;
-            const std::uint32_t keys = n < near ? merge(part, near_, slots, its) : merge(part, places_, slots, its);
-            for (std::uint32_t k = 1; k <= keys; ++k) {
-                const std::uint64_t h = its[k].key & ~cells, first = h >> shift_;
-                __builtin_prefetch(&begins_[first]);
-                pass_on() = Made{h << (64 - shift_), its[k].key & cells, its[k].ways, first};
+            for (std::size_t end = part.end; end != 0;) {
+                const std::size_t block = (end - 1) / kBlock * kBlock, before = pool[block].key;
+                if (before != 0)  // see merge()
+                    for (std::size_t k = 0; k < kBlock; k += 4) __builtin_prefetch(&pool[(before - 1) / kBlock * kBlock + k]);
+                for (const Key *its = pool + block + 1, *const stop = pool + end; its < stop; its += 64)
+                    add_ways(static_cast<unsigned>(std::min<std::ptrdiff_t>(64, stop - its)), [&](unsigned k) { return its[k].key & ~cells; }, [&](unsigned k) { return its[k].key & cells; }, [&](unsigned k) { return its[k].ways; });
+                end = before;
             }
             part = PartEnd{};
         }
         used_ = kBlock;
     }
-    // Where a filling's keys begin arrives while others are made, and then they do.
-    struct Made { std::uint64_t word = 0, full = 0, ways = 0, first = 0; };
-    static constexpr unsigned kWaiting = 32;
-    Made& pass_on() {
-        Made& h = waiting_[turn_++ % kWaiting];
-        __builtin_prefetch(&halves_[begins_[waiting_[(turn_ + kWaiting / 2) % kWaiting].first] / 4]);
-        if (h.ways != 0) meet_with(h);
-        h.ways = 0;
-        return h;
+    __attribute__((noinline)) void meet_now(unsigned n, const std::uint64_t* keys, std::uint64_t cells, const std::uint64_t* ways) {
+        add_ways(n, [&](unsigned k) { return keys[k]; }, [&](unsigned) { return cells; }, [&](unsigned k) { return ways[k]; });
     }
-    const Kept& kept(std::uint32_t k) const { return halves_[k / 4].of[k % 4]; }
-    void meet_with(const Made& h) {
-        std::uint64_t ways = 0;  // no branch: whether one goes with it is hard to foresee
-        const std::uint32_t begin = begins_[h.first], end = begins_[h.first + 1];
-        if (!packed_) {
-            for (std::uint32_t k = begin; k < end; ++k) ways += ((kept(k).word ^ h.word) | (fulls_[k] & h.full)) == 0 ? kept(k).ways : 0;
-        } else {
-            const std::uint64_t asked = ~0ULL << full_room_ | h.full;
-#if defined(__AVX512VBMI__)
-            const __m512i word = _mm512_set1_epi64(static_cast<long long>(h.word)), mask = _mm512_set1_epi64(static_cast<long long>(asked));
-            __m512i sum = _mm512_setzero_si512();
-            unsigned lanes = 0x55U << (2 * (begin & 3));
-            for (std::uint32_t k = begin & ~3U;; k += 4, lanes = 0x55) {
-                const __m512i four = _mm512_load_si512(&halves_[k / 4]);
-                const bool last = k + 4 >= end;
-                if (last) lanes &= (1U << (2 * (end - k))) - 1;
-                const __mmask8 go = _mm512_mask_testn_epi64_mask(static_cast<__mmask8>(lanes), _mm512_xor_si512(four, word), mask);
-                sum = _mm512_mask_add_epi64(sum, static_cast<__mmask8>(go << 1), sum, four);
-                if (last) break;
-            }
-            ways = static_cast<std::uint64_t>(_mm512_reduce_add_epi64(sum));
-#else
-            for (std::uint32_t k = begin; k < end; ++k) ways += ((kept(k).word ^ h.word) & asked) == 0 ? kept(k).ways : 0;
-#endif
+    // The group at a place, or where that has none the one before it, which has another key.
+    std::uint32_t group_at(std::uint64_t place) const {
+        const Marks& m = marks_[place >> 6];
+        return static_cast<std::uint32_t>(m.before) + static_cast<std::uint32_t>(__builtin_popcountll(m.taken << (~place & 63)));
+    }
+    __attribute__((noinline)) const Group& later(std::uint64_t key) const {
+        for (std::uint64_t place = key >> shift_;;) {
+            place = (place & ~most_on_) | ((place + 1) & most_on_);
+            const Group& g = heads_[group_at(place)];
+            if (g.key == key || (g.at & Group::kOn) == 0) return g;
         }
-        overflown_ |= __builtin_add_overflow(ways_, static_cast<unsigned __int128>(ways) * h.ways, &ways_);
+    }
+    // For n fillings at most 64: what each makes, the cells it has FULL and its ways.
+    template <class K, class F, class N>
+    __attribute__((always_inline)) void add_ways(unsigned n, const K& key, const F& full, const N& ways) {
+        const Group* its_group[64];
+        std::uint64_t asked[64];  // where its sum is
+        const Group* const heads = heads_.data();
+        const std::uint64_t* const sums = sums_.data();
+        unsigned __int128 all = 0;
+        for (unsigned k = 0; k < n; ++k) __builtin_prefetch(its_group[k] = heads + group_at(key(k) >> shift_));
+        for (unsigned k = 0; k < n; ++k) {
+            const Group* g = its_group[k];
+            std::uint32_t other = g->key != key(k);
+            __asm__("" : "+r"(other));
+            if (__builtin_expect(g->at & (2 * other + 1) * Group::kList, 0)) {
+                if (other && (g->at & Group::kOn) != 0) g = &later(key(k));
+                other = g->key != key(k);
+                if (!other && g->lists()) {
+                    const std::uint64_t* const list = sums + g->begin();
+                    std::uint64_t those = 0;
+                    for (std::uint64_t i = 1; i <= list[0]; ++i) those += (list[2 * i - 1] & full(k)) == 0 ? list[2 * i] : 0;
+                    overflown_ |= __builtin_add_overflow(all, static_cast<unsigned __int128>(those) * ways(k), &all);
+                    asked[k] = 0;
+                    continue;
+                }
+            }
+            asked[k] = (g->begin() + _pext_u64(~full(k), g->cells)) & (static_cast<std::uint64_t>(other) - 1);
+            __builtin_prefetch(sums + asked[k]);
+        }
+        for (unsigned k = 0; k < n; ++k) overflown_ |= __builtin_add_overflow(all, static_cast<unsigned __int128>(sums[asked[k]]) * ways(k), &all);
+        overflown_ |= __builtin_add_overflow(ways_, all, &ways_);
+    }
+
+    __attribute__((noinline)) void group(Halves halves) {
+        for (Half& h : halves) h.key = hash(h.key);
+        std::vector<std::uint32_t> ends{static_cast<std::uint32_t>(halves.size())};
+        if (halves.size() > near) {  // by their first bits, so that what is written next lies close together
+            Halves sorted(halves.size());
+            std::vector<std::uint32_t> begin(1025);
+            for (const Half& h : halves) ++begin[(h.key >> 54) + 1];
+            for (int p = 0; p < 1024; ++p) begin[p + 1] += begin[p];
+            for (const Half& h : halves) sorted[begin[h.key >> 54]++] = h;
+            halves.swap(sorted);
+            ends.assign(begin.begin(), begin.end() - 1);
+        }
+        const auto places = [&] { return std::size_t{1} << (64 - shift_); };
+        const int least = ends.size() == 1 ? 62 : 47;  // for 64 places or more to each of those
+        shift_ = least;
+        while (halves.size() >> (63 - shift_) != 0) --shift_;
+        marks_.assign(places() / 64 + 1, Marks{});
+        for (const Half& h : halves) marks_[h.key >> shift_ >> 6].taken |= 1ULL << (h.key >> shift_ & 63);
+        std::size_t used = 0;
+        for (const Marks& m : marks_) used += static_cast<unsigned>(__builtin_popcountll(m.taken));
+        while (places() > 8 * used && shift_ < least) ++shift_;
+        for (;; --shift_) {
+            marks_.assign(places() / 64 + 1, Marks{});
+            if (group_by(halves, ends)) return;
+        }
+    }
+    bool group_by(const Halves& halves, const std::vector<std::uint32_t>& ends) {
+        const bool wide = __builtin_popcountll(full_bits_) > 31;
+        const std::size_t places = (std::size_t{1} << (64 - shift_)) / ends.size();
+        most_on_ = places - 1;
+        heads_.assign(1, Group{0, 0, 0});  // for keys of no group, as is the first word
+        sums_.assign(1, 0);
+        std::vector<Group> all(places);
+        std::vector<std::uint32_t> of;  // where each one's group is
+        std::size_t k = 0, first = 0;
+        for (const std::size_t end : ends) {  // what is near each other at once, as it stays in the cache
+            const Half* const its = halves.data() + k;
+            const std::size_t n = end - k;
+            k = end;
+            if (of.size() < n) of.resize(n);
+            std::memset(all.data(), 0, places * sizeof(Group));
+            Marks* const marks = &marks_[first >> 6];
+            std::size_t found = 0;
+            for (std::size_t i = 0; i < n; ++i) {
+                const Half& h = its[i];
+                std::size_t at = h.key >> shift_ & most_on_;
+                while (all[at].taken_from(h.key)) {
+                    all[at].at |= Group::kOn;
+                    at = (at + 1) & most_on_;
+                }
+                Group& g = all[at];
+                found += g.at == 0;
+                if (found > places / 4 * 3) return false;
+                g.key = h.key;
+                g.cells |= static_cast<std::uint32_t>(_pext_u64(h.full, full_bits_));
+                ++g.at;
+                marks[at >> 6].taken |= 1ULL << (at & 63);
+                of[i] = static_cast<std::uint32_t>(at);
+            }
+            const std::size_t before = sums_.size();
+            std::size_t room = before;
+            for (std::size_t w = 0; w < (places + 63) / 64; ++w) {
+                marks[w].before = heads_.size() - 1;
+                for (std::uint64_t m = marks[w].taken; m != 0; m &= m - 1) {
+                    Group& g = all[64 * w + static_cast<unsigned>(__builtin_ctzll(m))];
+                    const std::uint32_t keys = g.begin();
+                    const std::uint64_t sums = 1ULL << __builtin_popcount(g.cells);
+                    const bool lists = wide || sums > most_sums * keys + 4;
+                    const Group to{g.key, g.cells, static_cast<std::uint32_t>(room) | (lists ? std::uint32_t{Group::kList} : 0) | (g.at & Group::kOn)};
+                    room += lists ? 2 * keys + 1 : sums;
+                    g = to;
+                    heads_.push_back(to);
+                }
+            }
+            if (sums_.capacity() < room) sums_.reserve(std::max(room, static_cast<std::size_t>(1.1 * static_cast<double>(room) * static_cast<double>(halves.size()) / static_cast<double>(end))));
+            sums_.resize(room);
+            std::fill(sums_.begin() + static_cast<std::ptrdiff_t>(before), sums_.end(), 0);
+            for (std::size_t i = 0; i < n; ++i) {
+                const Half& h = its[i];
+                const Group& g = all[of[i]];
+                std::uint64_t* const sums = &sums_[g.begin()];
+                const std::uint64_t cells = _pext_u64(h.full, full_bits_);
+                if (__builtin_expect(g.lists(), 0)) {
+                    const std::uint64_t at = ++sums[0];
+                    sums[2 * at - 1] = cells;
+                    sums[2 * at] = h.ways;
+                } else {
+                    sums[_pext_u64(cells, g.cells)] += h.ways;
+                }
+            }
+            for (std::size_t h = marks[0].before + 1; h < heads_.size(); ++h)
+                if (!heads_[h].lists()) sum_up(&sums_[heads_[h].begin()], std::size_t{1} << __builtin_popcount(heads_[h].cells));
+            first += places;
+        }
+        return true;
+    }
+    // Each of n, a power of two, gets those added whose places have some of its bits alone.
+    static void sum_up(std::uint64_t* its, std::size_t n) {
+        if (n < 8) {
+            for (std::size_t bit = 1; bit < n; bit *= 2)
+                for (std::size_t i = bit; i < n; i = (i + 1) | bit) its[i] += its[i ^ bit];
+            return;
+        }
+        for (std::uint64_t* s = its; s != its + n; s += 8) {
+            s[1] += s[0]; s[3] += s[2]; s[5] += s[4]; s[7] += s[6];
+            s[2] += s[0]; s[3] += s[1]; s[6] += s[4]; s[7] += s[5];
+            for (int i = 0; i < 4; ++i) s[4 + i] += s[i];
+        }
+        for (std::size_t bit = 8; bit < n; bit *= 2)
+            for (std::size_t i = 0; i < n; i += 2 * bit)
+                for (std::size_t j = i; j < i + bit; j += 8)
+                    for (std::size_t w = j; w < j + 8; ++w) its[w + bit] += its[w];
     }
 
     // Every key that those of a side stand for, with its own ways.
@@ -973,9 +1120,36 @@ private:
         }
     }
 
+    // The other end's keys of whose hash asked(hash) is 1.
+    template <class Asked>
+    Halves halves(const Asked& asked) {
+        const Keys& from = sides_[1 - on_].from;
+        Halves halves(from.size());
+        std::size_t n = 0;
+        std::uint64_t all = 0;  // that one sum can hold
+        for (std::size_t k = 0; k < from.size(); k += 64) {
+            const std::size_t some = std::min<std::size_t>(64, from.size() - k);
+            std::uint64_t keys[64] = {}, cells[64], those = 0;
+            for (std::size_t i = 0; i < some; ++i) keys[i] = from[k + i].key;
+            Plane in[kPlanes];
+            to_planes(keys, in);
+            behind(half_[0].data(), static_cast<int>(half_[0].size()), in, keys);
+            for (std::size_t i = 0; i < some; ++i) those |= static_cast<std::uint64_t>(asked(hash(keys[i]))) << i;
+            if (those == 0) continue;
+            behind(half_[1].data(), static_cast<int>(half_[1].size()), in, cells);
+            for (; those != 0; those &= those - 1) {
+                const int i = __builtin_ctzll(those);
+                const std::uint64_t ways = from[k + static_cast<std::size_t>(i)].ways;
+                halves[n++] = Half{keys[i], cells[i], ways};
+                overflown_ |= __builtin_add_overflow(all, ways, &all);
+            }
+        }
+        halves.resize(n);
+        return halves;
+    }
     // Makes the other end's keys ready for the last line, which the end on_ takes:
     // what its states are in a Half, 64 to a crossing line.
-    std::vector<int> meet() {
+    std::vector<int> meet(double made) {
         const Side& side = sides_[on_];
         Side& other = sides_[1 - on_];
         if (mirrored_) unfold(other);
@@ -1019,29 +1193,29 @@ private:
                 }
             }
         }
-        std::vector<Map> maps;
-        std::vector<Turn> turns[2];
-        maps.reserve(ways[0].size() + ways[1].size());
+        half_maps_.reserve(ways[0].size() + ways[1].size());
         for (int f = 0; f < 2; ++f)
             for (const Way& w : ways[f]) {
-                maps.emplace_back();
-                fill_map(maps.back(), begins(from), w, [&](std::size_t c) { return std::pair(crossings[c].states, &crossings[c].turn[f]); });
-                turns[f].push_back(Turn{&maps.back(), w.in, w.out});
+                half_maps_.emplace_back();
+                fill_map(half_maps_.back(), begins(from), w, [&](std::size_t c) { return std::pair(crossings[c].states, &crossings[c].turn[f]); });
+                half_[f].push_back(Turn{&half_maps_.back(), w.in, w.out});
             }
-        std::vector<Half> halves(other.from.size());
-        std::uint64_t all = 0;  // that meet_with() can add in one word
-        for (std::size_t k = 0; k < halves.size(); k += 64) {
-            const std::size_t some = std::min<std::size_t>(64, halves.size() - k);
-            std::uint64_t keys[64] = {}, cells[64];
-            for (std::size_t i = 0; i < some; ++i) keys[i] = other.from[k + i].key;
-            to_planes(keys, bunch_[0]);
-            behind(turns[0].data(), static_cast<int>(turns[0].size()), 0, keys);
-            behind(turns[1].data(), static_cast<int>(turns[1].size()), 0, cells);
-            for (std::size_t i = 0; i < some; ++i) {
-                halves[k + i] = Half{keys[i], cells[i], other.from[k + i].ways};
-                overflown_ |= __builtin_add_overflow(all, other.from[k + i].ways, &all);
-            }
+        for (std::size_t c = 0; c < count; ++c) {
+            key_bits_ |= (~0ULL >> __builtin_clzll(static_cast<std::uint64_t>(to[c].scale * states(side.crossings[c], side.at + 1) - 1) | 1)) << (8 * to[c].byte);
+            for (const unsigned char cell : crossings[c].turn[1].of) full_bits_ |= static_cast<std::uint64_t>(cell) << (side.crossings[c].cell & ~7);
         }
+        free_ = std::min(63, 64 - __builtin_popcountll(key_bits_));
+        const bool packs = __builtin_popcountll(full_bits_) <= free_;  // the cells behind a hash
+        waits_ = packs && made < wait_below * static_cast<double>(other.from.size());
+        stores_ = waits_ || (packs && made >= few);
+        if (!waits_) lay_out(side, other, to);
+        if (stores_) begin_parts(std::min(made, static_cast<double>(kMostWaiting)));  // in the memory that this has left
+        return as;
+    }
+    // The other end's keys, all of them, and the gate to them.
+    void lay_out(const Side& side, Side& other, const std::vector<Place>& to) {
+        const std::size_t count = side.crossings.size();
+        Halves halves = this->halves([](std::uint64_t) { return 1; });
         other.from = Keys();
         const int bytes = to.back().byte + 1;
         const int byte = (bytes + 1) / 2;
@@ -1054,41 +1228,7 @@ private:
             gate_.bits.resize(1ULL << (58 - gate_.hash));
             for (const Half& h : halves) gate_.bits[gate_.place(h.key) >> 6] |= 1ULL << (gate_.place(h.key) & 63);
         }
-        shift_ = 62;
-        while (halves.size() >> (63 - shift_) != 0) --shift_;
-        key_bits_ = full_bits_ = 0;
-        for (std::size_t c = 0; c < count; ++c) key_bits_ |= (~0ULL >> __builtin_clzll(static_cast<std::uint64_t>(to[c].scale * states(side.crossings[c], side.at + 1) - 1) | 1)) << (8 * to[c].byte);
-        for (const Half& h : halves) full_bits_ |= h.full;
-        free_ = std::min(63, 64 - __builtin_popcountll(key_bits_));
-        full_room_ = std::min(63, free_ + 64 - shift_);
-        packed_ = __builtin_popcountll(full_bits_) <= full_room_;
-        begins_.assign((1ULL << (64 - shift_)) + 1, 0);
-        taken_.assign((begins_.size() + 63) / 64, 0);
-        for (Half& h : halves) h.key = hash(h.key);
-        if (halves.size() > near) {  // by their first bits, so that what is written next lies close together
-            std::vector<Half> sorted(halves.size());
-            std::uint32_t begin[1025] = {};
-            for (const Half& h : halves) ++begin[(h.key >> 54) + 1];
-            for (int p = 0; p < 1024; ++p) begin[p + 1] += begin[p];
-            for (const Half& h : halves) sorted[begin[h.key >> 54]++] = h;
-            halves.swap(sorted);
-        }
-        for (const Half& h : halves) {
-            taken_[h.key >> shift_ >> 6] |= 1ULL << (h.key >> shift_ & 63);
-            ++begins_[(h.key >> shift_) + 1];
-        }
-        for (std::size_t b = 1; b < begins_.size(); ++b) begins_[b] += begins_[b - 1];
-        halves_.resize(halves.size() / 4 + 1);
-        fulls_.resize(packed_ ? 0 : halves.size());
-        for (std::size_t k = halves.size(); k-- > 0;) {
-            const std::uint32_t at = --begins_[(halves[k].key >> shift_) + 1];
-            const std::uint64_t cells = _pext_u64(halves[k].full, full_bits_);
-            halves_[at / 4].of[at % 4] = Kept{halves[k].key << (64 - shift_) | (packed_ ? cells : 0), halves[k].ways};
-            if (!packed_) fulls_[at] = cells;
-        }
-        begins_.erase(begins_.begin());
-        begins_.push_back(static_cast<std::uint32_t>(halves.size()));
-        return as;
+        group(std::move(halves));
     }
 
     std::vector<Line> along_, cross_;
@@ -1119,18 +1259,16 @@ private:
     int part_shift_ = 0;
     std::vector<std::uint32_t> places_;  // where a part's keys are
     std::vector<std::uint16_t> near_;    // the same for one of fewer than 2^16
-    Made waiting_[kWaiting];
-    bool stores_ = false;  // see meet_parts()
+    bool stores_ = false, waits_ = false;  // see meet_parts(); waits_: the other end's keys, for the fillings
+    std::vector<Map> half_maps_;
+    std::vector<Turn> half_[2];  // from a key of the other end to a Half's key, and its cells
     std::uint64_t looked_ = 0, passed_ = 0;  // the last line's fillings, and those whose place has a key
-    Keys met_;
-    unsigned turn_ = 0;
-    std::vector<Four> halves_;  // the other end's keys
-    std::vector<std::uint64_t> fulls_;
+    std::vector<Group> heads_;  // of the other end's keys
+    std::vector<std::uint64_t, Raw<std::uint64_t>> sums_;
     std::uint64_t key_bits_ = 0, full_bits_ = 0;  // those that they have
-    int free_ = 0, full_room_ = 0;
-    bool packed_ = false;
-    std::vector<std::uint32_t> begins_;  // where those begin
-    std::vector<std::uint64_t> taken_;   // a bit for each place of begins_ that has some
+    int free_ = 0;
+    std::vector<Marks> marks_;  // by the first bits of a key's hash
+    std::uint64_t most_on_ = 0;  // the bits of a place that a later one may differ in
     int shift_ = 0;
     Gate gate_;
     unsigned __int128 ways_ = 0;
