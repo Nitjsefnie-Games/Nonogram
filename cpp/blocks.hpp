@@ -90,25 +90,15 @@ struct BlockSpec {
 private:
     __extension__ typedef unsigned __int128 Bits;
     typedef std::uint64_t Lanes __attribute__((vector_size(64)));
-    template <int W>
-    struct Wide { Lanes w[W]; };
+    typedef std::uint64_t Pair __attribute__((vector_size(16)));
+    template <int W, class V = Lanes>
+    struct Wide { V w[W]; };
     // A set for each block, a word at a time.
     template <int W>
     struct Column {
         alignas(64) std::uint64_t v[W][kMaxBlocks + 8];
         Cells<W> get(int j) const { Cells<W> c; for (int w = 0; w < W; ++w) c.w[w] = v[w][j]; return c; }
-        void set(int j, const Cells<W>& c) { for (int w = 0; w < W; ++w) v[w][j] = c.w[w]; }
         Wide<W> load(int j) const { Wide<W> c; for (int w = 0; w < W; ++w) c.w[w] = BlockSpec::load(v[w] + j); return c; }
-        // load() of sets just stored one by one: a load wider than the store it
-        // reads from waits for the store queue.
-        Wide<W> collect(int j) const {
-            Wide<W> c;
-            for (int w = 0; w < W; ++w) {
-                const volatile std::uint64_t* const p = v[w] + j;
-                c.w[w] = Lanes{p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]};
-            }
-            return c;
-        }
         void store(int j, const Wide<W>& c) { for (int w = 0; w < W; ++w) __builtin_memcpy(v[w] + j, &c.w[w], 64); }
     };
     // What language() takes, of a line cut to W words.
@@ -229,61 +219,66 @@ private:
         // the boundaries that the first j blocks, each with the blank behind
         // it, can be done by. down[j]: likewise the blocks from j on, each with
         // the blank before it, boundaries counted from the end.
-        Column<W> up, down, fits, fits_down;
+        Column<W> fits, fits_down;
+        Column<1> steps;  // a block's length and its blank
         const int turn = 64 * W - 1 - n;  // turned round, boundary p is n - p
         Cells<W> blank = may_empty, blank_down = shr(reverse(may_empty), turn + 1);
         blank.add(n);
         blank_down.add(n);
         const Wide<W> wide_blank = all(blank), wide_down = all(blank_down);
+        const Runs<W> runs(may_full);
         for (int g = 0; g < k; g += 8) {
-            // The starts of the runs of len cells that may be full, by
-            // doubling.
-            Wide<W> x = all(may_full);
-            Lanes have = all(1);
             const Lanes l = load(len + g);
-            for (int done = 1; done < longest; done *= 2) {
-                const Lanes by = least(have, l - have);
-                x = both(x, shr(x, by));
-                have += by;
-            }
+            const Wide<W> x = runs.starts(l, longest);
             fits.store(g, both(x, shr(wide_blank, l)));
-            fits_down.store(g, both(shr(turned(x, turn), l), shr(wide_down, l)));
+            fits_down.store(g, shr(both(turned(x, turn), wide_down), l));
+            steps.store(g, Wide<1>{{l + 1}});
         }
-        Cells<W> a, b;
-        a.w[0] = b.w[0] = 1;
-        a = flood(a, blank);
-        b = flood(b, blank_down);
-        up.set(0, a);
-        down.set(k, b);
-        for (int j = 0; j < k; ++j) {
-            const int i = k - 1 - j;
-            a = flood(shl(a & fits.get(j), static_cast<unsigned>(len[j]) + 1), blank);
-            b = flood(shl(b & fits_down.get(i), static_cast<unsigned>(len[i]) + 1), blank_down);
-            up.set(j + 1, a);
-            down.set(i, b);
+        // up[j] and down[k - j] side by side, as both are found at once.
+        Pair ends[W][kMaxBlocks + 16];
+        constexpr int kFirst = 8;  // the place of j = 0: eight at a time are read from there and from before k
+        Wide<W, Pair> x = {}, blanks;
+        x.w[0] = Pair{1, 1};
+        for (int w = 0; w < W; ++w) blanks.w[w] = Pair{blank.w[w], blank_down.w[w]};
+        x = flood(x, blanks);
+        for (int w = 0; w < W; ++w) ends[w][kFirst] = x.w[w];
+        Cells<W> e, rest;
+        for (int w = 0; w < W; ++w) e.w[w] = x.w[w][0];
+        for (int j = 0, i = k - 1; i >= 0; ++j, --i) {
+            for (int w = 0; w < W; ++w) x.w[w] &= Pair{fits.v[w][j], fits_down.v[w][i]};
+            x = flood(shl_words<W>(x, Pair{steps.v[0][j], steps.v[0][i]}), blanks);
+            for (int w = 0; w < W; ++w) ends[w][kFirst + 1 + j] = x.w[w];
         }
-        if (!a.has(n + 1)) return false;
+        for (int w = 0; w < W; ++w) rest.w[w] = x.w[w][1];
+        if (!((x.w[W == 1 ? 0 : (n + 1) >> 6][0] >> ((n + 1) & 63)) & 1)) return false;
         // Turned round, down[j]'s boundary p lies before cell p too. A cell can
         // be EMPTY where up[j] has just passed a blank that down[j] starts
         // with.
-        Cells<W> f, e = shr(up.get(0), 1) & shr(reverse(down.get(0)), turn);
+        e = shr(e, 1) & shr(reverse(rest), turn);
+        Wide<W> full = {}, empty = {};
         for (int g = 0; g < k; g += 8) {
             const Lanes l = load(len + g);
-            const Wide<W> rest = turned(down.collect(g + 1), turn);
-            Wide<W> x = both(both(up.collect(g), fits.load(g)), shr(rest, l));
-            if (LANGUAGE) later->choices<W>().starts.store(g, x);
-            const Wide<W> gap = both(shr(up.collect(g + 1), all(1)), rest);
-            Lanes have = all(1);
-            for (int done = 1; done < longest; done *= 2) {
-                const Lanes by = least(have, l - have);
-                x = either(x, shl(x, by));
-                have += by;
-            }
-            const int lanes = std::min(8, k - g);
+            Wide<W> up, up_next, down;
             for (int w = 0; w < W; ++w) {
-                f.w[w] |= any(x.w[w], lanes);
-                e.w[w] |= any(gap.w[w], lanes);
+                const Pair* const from = ends[w] + kFirst;
+                up.w[w] = firsts(from + g);
+                up_next.w[w] = __builtin_shufflevector(up.w[w], all(from[g + 8][0]), 1, 2, 3, 4, 5, 6, 7, 8);
+                down.w[w] = seconds_back(from + (k - g - 8));
             }
+            const Wide<W> behind = turned(down, turn);
+            const Wide<W> x = both(both(up, fits.load(g)), shr(behind, l));
+            if (LANGUAGE) later->choices<W>().starts.store(g, x);
+            const Wide<W> gap = both(shr(up_next, all(1)), behind), covered = cover(x, l, longest);
+            for (int w = 0; w < W; ++w) {
+                full.w[w] = with(full.w[w], covered.w[w], k - g);
+                empty.w[w] = with(empty.w[w], gap.w[w], k - g);
+            }
+        }
+        Cells<W> f;
+        for (int w = 0; w < W; ++w) {
+            const Pair its = any(full.w[w], empty.w[w]);
+            f.w[w] = its[0];
+            e.w[w] |= its[1];
         }
         left.full = unknown & f;
         left.open = left.full & e;
@@ -343,6 +338,68 @@ private:
         return h[0][0];
     }
 
+    // The starts of the runs of l cells of a set, for the l of each lane.
+#if defined(__AVX512F__) && defined(__AVX512CD__)
+    // Such a run is two of 2^e cells, the most that it holds: one begins where it
+    // does and one ends where it does.
+    static Lanes power(Lanes l) { return all(1ULL << 63) >> leading(l); }
+    static Lanes leading(Lanes l) { return reinterpret_cast<Lanes>(_mm512_lzcnt_epi64(reinterpret_cast<__m512i>(l))); }
+    template <int W>
+    struct Runs {
+        Wide<W> of;  // for 2^e cells in lane 7 - e, which are the last bits of leading()
+        explicit Runs(const Cells<W>& x) : of(all(x)) {
+            of = both(of, shr(of, Lanes{0, 0, 1, 1, 1, 1, 1, 0}));
+            of = both(of, shr(of, Lanes{0, 0, 2, 2, 2, 2, 0, 0}));
+            of = both(of, shr(of, Lanes{0, 0, 4, 4, 4, 0, 0, 0}));
+            of = both(of, shr(of, Lanes{0, 0, 8, 8, 0, 0, 0, 0}));
+            of = both(of, shr(of, Lanes{0, 0, 16, 0, 0, 0, 0, 0}));
+        }
+        Wide<W> starts(Lanes l, int) const {
+            const Lanes first = leading(l);
+            Wide<W> x;
+            for (int w = 0; w < W; ++w) x.w[w] = reinterpret_cast<Lanes>(_mm512_permutexvar_epi64(reinterpret_cast<__m512i>(first), reinterpret_cast<__m512i>(of.w[w])));
+            return both(x, shr(x, l - power(l)));
+        }
+    };
+    // The cells of the runs of l that start at x.
+    template <int W>
+    static Wide<W> cover(Wide<W> x, Lanes l, int longest) {
+        Lanes half = power(l);
+        x = either(x, shl(x, l - half));
+        for (; longest > 1; longest >>= 1) {
+            half >>= 1;
+            x = either(x, shl(x, half));
+        }
+        return x;
+    }
+#else
+    template <int W>
+    struct Runs {
+        Wide<W> of;
+        explicit Runs(const Cells<W>& x) : of(all(x)) {}
+        Wide<W> starts(Lanes l, int longest) const {
+            Wide<W> x = of;
+            Lanes have = all(1);
+            for (int done = 1; done < longest; done *= 2) {
+                const Lanes by = least(have, l - have);
+                x = both(x, shr(x, by));
+                have += by;
+            }
+            return x;
+        }
+    };
+    template <int W>
+    static Wide<W> cover(Wide<W> x, Lanes l, int longest) {
+        Lanes have = all(1);
+        for (int done = 1; done < longest; done *= 2) {
+            const Lanes by = least(have, l - have);
+            x = either(x, shl(x, by));
+            have += by;
+        }
+        return x;
+    }
+#endif
+
     static Lanes all(std::uint64_t v) { return Lanes{} + v; }
     template <int W>
     static Wide<W> all(const Cells<W>& c) { Wide<W> v; for (int w = 0; w < W; ++w) v.w[w] = all(c.w[w]); return v; }
@@ -359,17 +416,26 @@ private:
     static Wide<W> both(Wide<W> a, const Wide<W>& b) { for (int w = 0; w < W; ++w) a.w[w] &= b.w[w]; return a; }
     template <int W>
     static Wide<W> either(Wide<W> a, const Wide<W>& b) { for (int w = 0; w < W; ++w) a.w[w] |= b.w[w]; return a; }
-    // Shifts by less than 64: S is a word or Lanes, X an array of W of them.
+    // The last word of two shifted to the right, and the first one to the left.
+    template <class S>
+    static S shrd(S low, S high, S by) { return (low >> by) | ((high << 1) << (63 - by)); }
+    template <class S>
+    static S shld(S high, S low, S by) { return (high << by) | ((low >> 1) >> (63 - by)); }
+#ifdef __AVX512VBMI2__
+    static Lanes shrd(Lanes low, Lanes high, Lanes by) { return reinterpret_cast<Lanes>(_mm512_shrdv_epi64(reinterpret_cast<__m512i>(low), reinterpret_cast<__m512i>(high), reinterpret_cast<__m512i>(by))); }
+    static Lanes shld(Lanes high, Lanes low, Lanes by) { return reinterpret_cast<Lanes>(_mm512_shldv_epi64(reinterpret_cast<__m512i>(high), reinterpret_cast<__m512i>(low), reinterpret_cast<__m512i>(by))); }
+#endif
+    // Shifts by less than 64: S is a word, Pair or Lanes, X an array of W of them.
     template <int W, class X, class S>
     static X shr_words(X x, S by) {
-        if (W == 2) x.w[0] = (x.w[0] >> by) | ((x.w[W - 1] << 1) << (63 - by));
+        if (W == 2) x.w[0] = shrd(x.w[0], x.w[W - 1], by);
         else x.w[0] >>= by;
         if (W == 2) x.w[W - 1] >>= by;
         return x;
     }
     template <int W, class X, class S>
     static X shl_words(X x, S by) {
-        if (W == 2) x.w[W - 1] = (x.w[W - 1] << by) | ((x.w[0] >> 1) >> (63 - by));
+        if (W == 2) x.w[W - 1] = shld(x.w[W - 1], x.w[0], by);
         x.w[0] <<= by;
         return x;
     }
@@ -378,26 +444,51 @@ private:
     template <int W>
     static Wide<W> shl(const Wide<W>& x, Lanes by) { return shl_words<W>(x, by); }
     template <int W>
-    static Cells<W> shl(const Cells<W>& x, unsigned by) { return shl_words<W>(x, by); }
+    static Cells<W> shl(const Cells<W>& x, unsigned by) { return shl_words<W>(x, std::uint64_t{by}); }
     template <int W>
     static Cells<W> shr(Cells<W> x, int by) {
         if (W == 2 && by >= 64) { x.w[0] = x.w[W - 1]; x.w[W - 1] = 0; by -= 64; }
-        return shr_words<W>(x, static_cast<unsigned>(by));
+        return shr_words<W>(x, static_cast<std::uint64_t>(by));
     }
     template <int W>
     static Cells<W> shl_far(Cells<W> x, int by) {
         if (W == 2 && by >= 64) { x.w[W - 1] = x.w[0]; x.w[0] = 0; by -= 64; }
         return shl(x, static_cast<unsigned>(by));
     }
-    static std::uint64_t any(Lanes v, int lanes) {
+    // a with the first `lanes` of b.
+    static Lanes with(Lanes a, Lanes b, int lanes) {
 #ifdef __AVX512F__
-        return static_cast<std::uint64_t>(_mm512_mask_reduce_or_epi64(static_cast<__mmask8>((1u << lanes) - 1), reinterpret_cast<__m512i>(v)));
+        return reinterpret_cast<Lanes>(_mm512_mask_or_epi64(reinterpret_cast<__m512i>(a), static_cast<__mmask8>(_bzhi_u32(0xFF, static_cast<unsigned>(lanes))), reinterpret_cast<__m512i>(a), reinterpret_cast<__m512i>(b)));
 #else
-        std::uint64_t o = 0;
-        for (int i = 0; i < lanes; ++i) o |= v[i];
+        for (int i = 0; i < std::min(8, lanes); ++i) a[i] |= b[i];
+        return a;
+#endif
+    }
+    // What any lane of a holds, and of b.
+    static Pair any(Lanes a, Lanes b) {
+#ifdef __AVX512F__
+        const __m512i x = reinterpret_cast<__m512i>(a), y = reinterpret_cast<__m512i>(b), four = _mm512_or_si512(_mm512_unpacklo_epi64(x, y), _mm512_unpackhi_epi64(x, y));
+        const __m256i two = _mm256_or_si256(_mm512_castsi512_si256(four), _mm512_extracti64x4_epi64(four, 1));
+        return reinterpret_cast<Pair>(_mm_or_si128(_mm256_castsi256_si128(two), _mm256_extracti128_si256(two, 1)));
+#else
+        Pair o{};
+        for (int i = 0; i < 8; ++i) o |= Pair{a[i], b[i]};
         return o;
 #endif
     }
+    // Of eight pairs the first words, and the second ones from the last pair on. Read
+    // pair by pair, as they were just stored so: a wider load waits for the store queue.
+#ifdef __AVX512F__
+    static __m512i four(const Pair* p) {
+        const auto two = [](const Pair* q) { return _mm256_inserti128_si256(_mm256_castsi128_si256(reinterpret_cast<__m128i>(q[0])), reinterpret_cast<__m128i>(q[1]), 1); };
+        return _mm512_inserti64x4(_mm512_castsi256_si512(two(p)), two(p + 2), 1);
+    }
+    static Lanes firsts(const Pair* p) { return __builtin_shufflevector(reinterpret_cast<Lanes>(four(p)), reinterpret_cast<Lanes>(four(p + 4)), 0, 2, 4, 6, 8, 10, 12, 14); }
+    static Lanes seconds_back(const Pair* p) { return __builtin_shufflevector(reinterpret_cast<Lanes>(four(p)), reinterpret_cast<Lanes>(four(p + 4)), 15, 13, 11, 9, 7, 5, 3, 1); }
+#else
+    static Lanes firsts(const Pair* p) { return Lanes{p[0][0], p[1][0], p[2][0], p[3][0], p[4][0], p[5][0], p[6][0], p[7][0]}; }
+    static Lanes seconds_back(const Pair* p) { return Lanes{p[7][1], p[6][1], p[5][1], p[4][1], p[3][1], p[2][1], p[1][1], p[0][1]}; }
+#endif
     template <class T>
     static T swap_bits(T x) {
         x = ((x >> 1) & 0x5555555555555555ULL) | ((x & 0x5555555555555555ULL) << 1);
@@ -407,7 +498,11 @@ private:
     template <int W>
     static Cells<W> reverse(const Cells<W>& x) {
         Cells<W> r;
+#ifdef __GFNI__
+        for (int w = 0; w < W; ++w) r.w[w] = __builtin_bswap64(static_cast<std::uint64_t>(_mm_cvtsi128_si64(_mm_gf2p8affine_epi64_epi8(_mm_cvtsi64_si128(static_cast<long long>(x.w[W - 1 - w])), _mm_set1_epi64x(static_cast<long long>(0x8040201008040201ULL)), 0))));
+#else
         for (int w = 0; w < W; ++w) r.w[w] = __builtin_bswap64(swap_bits(x.w[W - 1 - w]));
+#endif
         return r;
     }
     static Lanes reverse(Lanes v) {
@@ -430,15 +525,14 @@ private:
     // The boundaries reached from those of x over blanks: a carry runs up each
     // run of blanks from its first boundary in x.
     template <int W>
-    static Cells<W> flood(const Cells<W>& x, const Cells<W>& blanks) {
-        Cells<W> r;
-        unsigned long long sum;
-        unsigned char carry = 0;
+    static Wide<W, Pair> flood(Wide<W, Pair> x, const Wide<W, Pair>& blanks) {
+        Pair carry{};
         for (int w = 0; w < W; ++w) {
-            carry = _addcarry_u64(carry, x.w[w] & blanks.w[w], blanks.w[w], &sum);
-            r.w[w] = x.w[w] | (sum ^ blanks.w[w]);
+            const Pair sum = (x.w[w] & blanks.w[w]) + blanks.w[w] - carry;
+            carry = reinterpret_cast<Pair>(sum < blanks.w[w]);
+            x.w[w] |= sum ^ blanks.w[w];
         }
-        return r;
+        return x;
     }
 };
 #pragma GCC diagnostic pop
