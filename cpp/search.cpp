@@ -321,7 +321,7 @@ constexpr int kSmallNoProbe = 47;
 // of the two sides are joined. Both ways a sweep has about as many states at a line,
 // and most of them at the same one: counted exactly, before the cost of the join, it
 // would save none of hard/3867's and extreme/30254's nodes, 2% of insane/7785's and
-// 3% of medium/38332's. Nor do stronger keys: of the states that begin a line on
+// 3% of medium/38332's, and by the estimates none of extreme/2712's. Nor do stronger keys: of the states that begin a line on
 // medium/38332 98 in 100 leave another set of fillings than any other there.
 constexpr int kSweepBelow = 250;
 constexpr int kSweepRace = 2000;
@@ -389,10 +389,10 @@ constexpr double kSweepHopeless = 2.0;
 // sweep of another direction as the end of a row (medium/18297 level).
 constexpr double kSweepSure = 40.0;
 // While probing is on and states are met again, up to kRounds more estimates are
-// averaged into the first ones, by their logs, while the least is over kRoundPays
-// times what they all took. From one 32 samples rank the directions by luck, and an
-// average ranks them better than as many samples at once do: those come out too high
-// alike, as most meetings of states go unseen. Instructions over 16 sampling seeds:
+// averaged into the first ones while the least is over kRoundPays times what they all
+// took. From one 32 samples rank the directions by luck, and an average ranks them
+// better than as many samples at once do: those come out too high alike, as most
+// meetings of states go unseen. Instructions over 16 sampling seeds:
 // easy_medium/38583 -21%, medium/38332 -9%, hard/3867 and hard/23210 level; over 8
 // and 4 extreme/2712 -14%, as one seed no longer takes 2.5 times the others',
 // extreme/30254 +3%, insane/7785 -5%. Not shipped: two at once everywhere
@@ -430,6 +430,29 @@ constexpr std::size_t kFiner = 8;
 constexpr double kFinerPays = 3.0, kFinerWorth = 10.0, kSweepOutran = 1.5, kSweepFar = 8.0, kSweepProven = 4.0;
 // The deviation of log2(nodes / estimate) at 32, 256 and 2048 samples.
 constexpr double kSpread[] = {2.0, 1.4, 0.9};
+// A region thought to take kAcrossFrom nodes may be swept in a way that first takes
+// some lines across (SweepWay): 713 cells of extreme/2712 take 0.40M nodes by the
+// last 9 columns and then the rows, 2.5M by the rows alone. Once the runs took
+// kAcrossAfter times the nodes of the estimates, or a trial looks hopeless, the race
+// estimates all such ways of kAcross lines, the best kAcrossKept of them kRounds
+// times more and kAcrossFiner of those from kFiner times the samples. Those thought
+// to take 1 / kAcrossGain of the nodes join it. Looks that found none take one node
+// in kAcrossShare at most, but for the first. 32 and 256 samples err by 5 to 100
+// times here, each on other ways, so the log mean of the two ranks them better than
+// either. A way that won a sweep of kAcrossLearnt nodes joins the race of each later
+// region thought to take kAcrossKnown from its start, and no others are looked for.
+// Its estimates count for less by as much as it beat those of the four directions, up
+// to kAcrossTrust times, the finer ones by the root of that. Instructions over
+// sampling seeds: extreme/2712 189G to 98G (24), extreme/30254 +6% (8), mostly for
+// looks that find nothing; ten others level (8), whose regions are smaller. Not
+// shipped, extreme/2712 over 24 seeds: a fixed trust of kAcrossTrust 140G against
+// 118G; without it at 2048 samples 111G against 98G; letting in all that are thought
+// shorter (extreme/30254 +31%); looks from any size on (hard/23210 +31%,
+// easy_large/40244 +46%).
+constexpr int kAcross[] = {3, 6, 9, 12, 18, 24};
+constexpr double kAcrossFrom = 1e6, kAcrossAfter = 4, kAcrossGain = 4, kAcrossShare = 100;
+constexpr std::size_t kAcrossKept = 5, kAcrossFiner = 3;
+constexpr double kAcrossKnown = 20000, kAcrossLearnt = 50000, kAcrossTrust = 10;
 // Which of two neighbouring lines a sweep takes first changes the states between
 // them alone, so the order is tuned pair by pair from the same samples
 // (SweeperBase::tune), once the first estimates think a sweep of kTuneFrom nodes is
@@ -1495,6 +1518,24 @@ struct SolveState;
 struct RegionPart;
 bool goes_on(SolveState& st);
 
+// A sweep takes the region's lines along its direction (0 and 1 from the first and the
+// last row, 2 and 3 from the first and the last column), but before those the `across`
+// first or last ones of the lines it crosses.
+struct SweepWay { int dir = 0, across = 0; bool last = false; };
+#ifdef NONOGRAM_STATS
+// NONOGRAM_SWEEP_WAY=<dir>/<across>/<last> has every sweep go that way.
+const std::optional<SweepWay> g_sweep_way = [] {
+    SweepWay way;
+    int last = 0;
+    const char* const set = env_knob("SWEEP_WAY");
+    if (set == nullptr || std::sscanf(set, "%d/%d/%d", &way.dir, &way.across, &last) != 3) return std::optional<SweepWay>();
+    way.last = last != 0;
+    return std::optional<SweepWay>(way);
+}();
+#else
+constexpr std::optional<SweepWay> g_sweep_way;
+#endif
+
 struct SolveState {
 
     int probing_min_solutions;
@@ -1567,6 +1608,10 @@ struct SolveState {
     // The direction of the sweep this node is in (0 rows from the top, 1 from
     // the bottom, 2 columns from the left, 3 from the right), -1 outside one.
     int sweep_dir = -1;
+    SweepWay sweep_way;  // of a Sweeper's sweep
+    SweepWay crossed_way;  // the last long winner that began across (across: 0 when none has), see kAcrossTrust
+    double crossed_trust = 1;
+    double crossed_lost = 0;  // the nodes of the looks for such a way that found none
     std::shared_ptr<SweeperBase> sweeper;  // made at the first sweep, on lines the state cache takes
     int sweep_pref = 0;             // the direction that won last
     std::atomic<std::uint64_t> race_limit{~0ULL};  // branch_nodes past which a sweep on trial gives up unless goes_on()
@@ -1576,7 +1621,7 @@ struct SolveState {
     LineSweepMemo* line_memo = g_line_memo.data();
     bool race_abort = false;
     int long_pref = -1, long_wins = 0;  // the direction that won the last sweep past kSweepRace, and how many of those in a row
-    double last_sweep = 0;           // branch nodes of the last region that a sweep finished, its race included
+    double last_sweep = 0;           // branch nodes of the last region that one of the four directions finished, its race included
     bool on_trial = false;           // in the sweep of a region past kSweepBelow
     std::uint64_t tuned = 0;         // branch nodes that tuning the sweeps' order of lines took (see kTuneFrom)
     bool shapes_kept = false;        // whether the state table has a region's count by its shape (count_layers())
@@ -2806,24 +2851,34 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
     if (state.use_state_cache && g_fast_mode && !state.sweeper) make_sweeper(state, pic.key_words, mapped_rows, mapped_cols);
     SweeperBase* const sweeper = state.use_state_cache ? state.sweeper.get() : nullptr;  // probing makes one without the state cache too
     if (sweeper) sweeper->load(pic);
-    // Sweeps in direction `dir` for at most `budget` nodes. True when the race
+    // Sweeps `way` for at most `budget` nodes. True when the race
     // ends there: finished, stopped or not wanted any more.
     bool result = true;
     double gain = 0;  // the share of the region it explored
-    const auto ends = [&](int dir, double budget) {
+    double straight = HUGE_VAL;  // the nodes that the best of the four directions is thought to take
+    const auto ends = [&](const SweepWay& way, double budget) {
+        const int dir = way.dir;
         const std::uint64_t left = stop_at - std::min(stop_at, state.branch_nodes);
         state.race_limit = budget < static_cast<double>(left) ? state.branch_nodes + static_cast<std::uint64_t>(budget) : stop_at;
         state.sweep_dir = dir;
+        state.sweep_way = g_sweep_way.value_or(way);
         const bool done = sweeper ? (state.crew ? state.crew->run(*sweeper, pic) : sweeper->run()) : solve_backtrack(mapped_rows, mapped_cols, pic, state, on_solution, trail);
         state.sweep_dir = -1;
         state.race_limit = ~0ULL;
         if (done) {
-            state.last_sweep = static_cast<double>(state.branch_nodes - first_node);
-            if (state.last_sweep >= g_sweep_race) {
-                state.long_wins = dir == state.long_pref ? state.long_wins + 1 : 1;
-                state.long_pref = dir;
+            const double took = static_cast<double>(state.branch_nodes - first_node);
+            if (way.across == 0) {
+                state.last_sweep = took;
+                if (took >= g_sweep_race) {
+                    state.long_wins = dir == state.long_pref ? state.long_wins + 1 : 1;
+                    state.long_pref = dir;
+                }
+                state.sweep_pref = dir;
+            } else if (took >= kAcrossLearnt) {
+                const double gain = straight / took;
+                state.crossed_trust = std::clamp(state.crossed_way.across > 0 ? std::sqrt(gain * state.crossed_trust) : gain, 1.0, kAcrossTrust);
+                state.crossed_way = way;
             }
-            state.sweep_pref = dir;
             state.trials_won += trial;
             if (trial) state.trial_nodes[state.result != 0] += state.branch_nodes - first_node;
             return true;
@@ -2859,7 +2914,7 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
         return given_up;
     };
     const auto rare = [&] { return static_cast<double>(state.state_hits) * kTuneRare < static_cast<double>(state.state_lookups); };
-    bool over = !trial && sweeper && ends(state.sweep_pref, kSweepTried);
+    bool over = !trial && sweeper && ends(SweepWay{state.sweep_pref}, kSweepTried);
     const auto counts = [&](double nodes) {
         if (over || trial || !sweeper || !count_layers(state, nodes)) return;
         over = true;
@@ -2867,16 +2922,52 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
         if (region_row.empty()) state.solutions_found += static_cast<int>(std::min<u128>(state.result, 2));
     };
     counts(0);
-    if (!over) over = ends(state.sweep_pref, std::max<double>(g_sweep_race, rare() ? 0 : std::min(kSweepAgain * state.last_sweep, kSweepAgainMost)));
+    if (!over) over = ends(SweepWay{state.sweep_pref}, std::max<double>(g_sweep_race, rare() ? 0 : std::min(kSweepAgain * state.last_sweep, kSweepAgainMost)));
     double cost[4] = {};  // the nodes each direction is thought to take
     double spent = 0;  // those the last estimates took
+    // age: the nodes it has run since the last estimates. lean: what its estimates are
+    // divided by.
+    struct Run { SweepWay way; double cost = 0, age = 0, lean = 1; };
+    std::vector<Run> runs;  // the four directions, then ways that begin across
+    bool crossed = false;   // whether those have been looked for
+    // Of `ways` those thought to take the fewest nodes, and after one estimate at most
+    // `limit`, the best first. `enough`: what a sweep takes without them.
+    const auto likely = [&](const std::vector<SweepWay>& ways, double enough, double limit) {
+        std::vector<Run> kept;
+        for (const SweepWay& way : ways) kept.push_back(Run{way});
+        const auto estimates = [&](std::size_t sampled, int round) {
+            std::vector<SweepWay> asked;
+            for (const Run& r : kept) asked.push_back(r.way);
+            std::vector<double> e(asked.size());
+            const double most = kSweepFar * kSweepHopeless * enough;
+            if (state.crew && !asked.empty()) state.crew->estimate(*sweeper, pic, asked, most, sampled, e.data(), round);
+            for (std::size_t i = 0; i < asked.size() && !state.crew; ++i) e[i] = sweeper->estimate(asked[i], most, sampled, round);
+            return e;
+        };
+        const auto keep = [&](std::size_t most, double limit) {
+            std::sort(kept.begin(), kept.end(), [](const Run& a, const Run& b) { return a.cost < b.cost; });
+            while (!kept.empty() && (kept.size() > most || kept.back().cost > limit)) kept.pop_back();
+        };
+        for (int round = 0; round <= kRounds; ++round) {
+            const std::vector<double> e = estimates(SweeperBase::kSampled, round);
+            for (std::size_t i = 0; i < kept.size(); ++i) kept[i].cost += (e[i] - kept[i].cost) / (round + 1);
+            if (round == 0) keep(kAcrossKept, limit);
+        }
+        keep(kAcrossFiner, HUGE_VAL);
+        if (enough >= kAcrossFrom) {
+            const std::vector<double> e = estimates(SweeperBase::kSampled * kFiner, 0);
+            for (std::size_t i = 0; i < kept.size(); ++i) kept[i].cost = std::sqrt(kept[i].cost * e[i]);
+            keep(kAcrossFiner, HUGE_VAL);
+        }
+        return kept;
+    };
     if (!over) {
         ++g_stat_race_ran;
         double least = trial ? static_cast<double>(stop_at - std::min(stop_at, state.branch_nodes)) / kSweepHopeless : HUGE_VAL;
         double best = HUGE_VAL;
         const std::uint64_t before = state.branch_nodes;
         if (state.crew) {
-            state.crew->estimate(*sweeper, pic, {0, 1, 2, 3}, kSweepHopeless * least, SweeperBase::kSampled, cost);
+            state.crew->estimate(*sweeper, pic, {SweepWay{0}, SweepWay{1}, SweepWay{2}, SweepWay{3}}, kSweepHopeless * least, SweeperBase::kSampled, cost);
             best = *std::min_element(cost, cost + 4);
         }
         bool sure = false;
@@ -2889,25 +2980,25 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
                     cost[dir] = kSweepHopeless * best;
                     continue;
                 }
-                cost[dir] = sweeper->estimate(dir, kSweepHopeless * least);
+                cost[dir] = sweeper->estimate(SweepWay{dir}, kSweepHopeless * least);
                 sure = i == 0 && state.long_wins >= 2 && state.last_sweep >= g_sweep_race && cost[dir] < kSweepSure * static_cast<double>(state.branch_nodes - before);
             } else {
-                if (i > 0) over = ends(dir, g_sweep_race);
+                if (i > 0) over = ends(SweepWay{dir}, g_sweep_race);
                 cost[dir] = g_sweep_race / std::max(gain, 1e-300);
             }
             least = std::min(least, cost[dir]);
             best = std::min(best, cost[dir]);
         }
         if (sweeper && !over && !latched && !rare()) {
-            std::vector<int> near;
-            for (int d = 0; d < 4; ++d) if (cost[d] <= kSweepFar * best) near.push_back(d);
+            std::vector<SweepWay> near;
+            for (int d = 0; d < 4; ++d) if (cost[d] <= kSweepFar * best) near.push_back(SweepWay{d});
             for (int round = 1; round <= kRounds && best > kRoundPays * static_cast<double>(state.branch_nodes - before); ++round) {
                 double more[4];
                 const double enough = kSweepFar * kSweepHopeless * best;
                 if (state.crew) state.crew->estimate(*sweeper, pic, near, enough, SweeperBase::kSampled, more, round);
-                for (const int d : near) {
-                    if (!state.crew) more[d] = sweeper->estimate(d, enough, SweeperBase::kSampled, round);
-                    cost[d] *= std::pow(more[d] / cost[d], 1.0 / (round + 1));
+                for (std::size_t i = 0; i < near.size(); ++i) {
+                    if (!state.crew) more[i] = sweeper->estimate(near[i], enough, SweeperBase::kSampled, round);
+                    cost[near[i].dir] += (more[i] - cost[near[i].dir]) / (round + 1);
                 }
                 best = *std::min_element(cost, cost + 4);
             }
@@ -2922,17 +3013,28 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
                 const int dir = static_cast<int>(std::min_element(cost, cost + 4) - cost);
                 const bool tuned = sweeper->tune(dir, kTuneSampled);
                 state.tuned += state.branch_nodes - untuned;
-                if (tuned) cost[dir] = std::min(cost[dir], sweeper->estimate(dir, HUGE_VAL));
+                if (tuned) cost[dir] = std::min(cost[dir], sweeper->estimate(SweepWay{dir}, HUGE_VAL));
             }
         }
         spent = static_cast<double>(state.branch_nodes - before);
+        for (int d = 0; d < 4; ++d) runs.push_back(Run{SweepWay{d}, cost[d]});
+        straight = best;
+        const SweepWay known = state.crossed_way;
+        if (sweeper && !over && known.across > 0 && best >= kAcrossKnown && best < HUGE_VAL && known.across + 2 <= sweeper->crossed(known.dir)) {
+            crossed = true;
+            for (Run& r : likely({known}, best, HUGE_VAL)) {
+                r.lean = state.crossed_trust;
+                r.cost /= r.lean;
+                best = std::min(best, r.cost);
+                runs.push_back(r);
+            }
+        }
         if (best < HUGE_VAL) counts(best);
     }
     static std::optional<SweepOdds> odds[std::size(kSpread)];  // each made when a race first asks for it: most small puzzles never do
     const int won = state.sweep_pref;
-    cost[won] /= kSweepLoyal;
-    const auto outrun = [&](int d) { return kSweepOutran * cost[d] * (d == won ? kSweepLoyal : 1); };
-    double age[4] = {}, ran = 0;  // the nodes each direction, and all since the last estimates, have run
+    if (!runs.empty()) runs[static_cast<std::size_t>(won)].cost /= kSweepLoyal;
+    double ran = 0;  // the nodes all have run since the last estimates
     std::size_t finer = 0;
     while (!over) {
         if (g_stop_requested) {  // the estimates are then none
@@ -2941,51 +3043,76 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
             break;
         }
         if (!odds[finer]) odds[finer].emplace(kSpread[finer]);
-        const auto due = [&](int d, double at) { return (*odds[finer])(at, cost[d]); };
-        int dir = 0;
-        for (int d = 1; d < 4; ++d) if (due(d, age[d]) < due(dir, age[dir])) dir = d;
+        const auto due = [&](const Run& r) { return (*odds[finer])(r.age, r.cost); };
+        Run* run = &runs[0];
+        for (Run& r : runs) if (due(r) < due(*run)) run = &r;
         double next = HUGE_VAL;
-        for (int d = 0; d < 4; ++d) if (d != dir) next = std::min(next, due(d, age[d]));
-        const double least = due(dir, age[dir]);
+        for (const Run& r : runs) if (&r != run) next = std::min(next, due(r));
+        const double least = due(*run);
         const double left = trial ? static_cast<double>(stop_at - std::min(stop_at, state.branch_nodes)) : HUGE_VAL;
+        const bool looks = sweeper && !crossed && finer == 0 && std::min(least, left) >= kAcrossFrom && state.crossed_lost * kAcrossShare <= static_cast<double>(state.branch_nodes);
+        if (looks && (least > left || ran >= kAcrossAfter * spent)) {
+            crossed = true;
+            const std::uint64_t before = state.branch_nodes;
+            const double enough = std::min(least, left);
+            std::vector<SweepWay> ways;
+            for (const int across : kAcross)
+                for (int dir = 0; dir < 4; ++dir)
+                    for (const bool last : {false, true})
+                        if (across + 2 <= sweeper->crossed(dir)) ways.push_back(SweepWay{dir, across, last});
+            std::vector<Run> found = likely(ways, enough, kSweepFar * enough);
+            while (!found.empty() && found.back().cost * kAcrossGain > enough) found.pop_back();
+            if (found.empty()) state.crossed_lost += static_cast<double>(state.branch_nodes - before);
+            runs.insert(runs.end(), found.begin(), found.end());
+            continue;
+        }
         const bool unsure = least > left && sweeper && finer + 1 < std::size(odds) && kFinerWorth * kFiner * spent < left;
         if (least > left && !unsure) {
             given_up = true;
             break;
         }
-        const bool proven = dir == won && least < kSweepProven * state.last_sweep;
+        const auto loyal = [&](const Run& r) { return r.way.across == 0 && r.way.dir == won ? kSweepLoyal : 1; };
+        const auto outrun = [&](const Run& r) { return kSweepOutran * r.cost * loyal(r); };
+        const bool proven = run->way.across == 0 && run->way.dir == won && least < kSweepProven * state.last_sweep;
         const bool refines = sweeper && finer + 1 < std::size(odds) && !proven;
         const double pays = kFinerPays * kFiner * spent;
         const bool worth = least > kFinerWorth * kFiner * spent;
-        if (unsure || (refines && ran >= pays && (worth || age[0] >= outrun(0) || age[1] >= outrun(1) || age[2] >= outrun(2) || age[3] >= outrun(3)))) {
+        if (unsure || (refines && ran >= pays && (worth || std::any_of(runs.begin(), runs.end(), [&](const Run& r) { return r.age >= outrun(r); })))) {
             const std::uint64_t before = state.branch_nodes;
             const std::size_t sampled = SweeperBase::kSampled * (finer == 0 ? kFiner : kFiner * kFiner);
             double best = left / kSweepHopeless;
-            double was[4];
-            for (int d = 0; d < 4; ++d) was[d] = due(d, age[d]);
-            int order[] = {0, 1, 2, 3};
-            std::sort(order, order + 4, [&](int a, int b) { return was[a] < was[b]; });
-            const std::vector<int> near(order, std::find_if(order, order + 4, [&](int d) { return was[d] > kSweepFar * least; }));
-            if (state.crew) state.crew->estimate(*sweeper, pic, near, kSweepHopeless * best, sampled, cost);
-            for (const int d : near) {
-                age[d] = 0;
-                if (!state.crew) cost[d] = sweeper->estimate(d, kSweepHopeless * best, sampled);
-                if (cost[d] > left) cost[d] *= kTrialHopeless;
-                best = std::min(best, cost[d]);
-                if (d == won) cost[d] /= kSweepLoyal;
+            std::vector<std::pair<double, std::size_t>> was;
+            for (std::size_t i = 0; i < runs.size(); ++i) was.emplace_back(due(runs[i]), i);
+            std::sort(was.begin(), was.end());
+            while (was.back().first > kSweepFar * least) was.pop_back();
+            std::vector<SweepWay> near;
+            for (const auto& w : was) near.push_back(runs[w.second].way);
+            std::vector<double> cost(near.size());
+            if (state.crew) state.crew->estimate(*sweeper, pic, near, kSweepHopeless * best, sampled, cost.data());
+            for (std::size_t i = 0; i < near.size(); ++i) {
+                if (!state.crew) cost[i] = sweeper->estimate(near[i], kSweepHopeless * best, sampled);
+                Run& r = runs[was[i].second];
+                // Ways are told apart best by both sizes of sample (see kAcross).
+                if (runs.size() > 4 && finer == 0 && r.age < r.cost) cost[i] = std::sqrt(cost[i] * (r.cost - r.age) * loyal(r));
+                else cost[i] /= std::sqrt(r.lean);
+                if (cost[i] > left) cost[i] *= kTrialHopeless;
+                best = std::min(best, cost[i]);
+                r.age = 0;
+                r.cost = cost[i] / loyal(r);
             }
             ++finer;
             ran = 0;
             spent = static_cast<double>(state.branch_nodes - before);
             continue;
         }
-        double until = std::max(age[dir] * kSweepStep, cost[dir] * kSweepFirst);
-        while (due(dir, until) < kSweepHold * next) until *= kSweepStep;
-        if (refines) until = std::min(until, std::max(age[dir] + std::max(pays - ran, 1000.0), worth ? 0 : outrun(dir)));
+        double until = std::max(run->age * kSweepStep, run->cost * kSweepFirst);
+        while ((*odds[finer])(until, run->cost) < kSweepHold * next) until *= kSweepStep;
+        if (refines) until = std::min(until, std::max(run->age + std::max(pays - ran, 1000.0), worth ? 0 : outrun(*run)));
+        if (looks) until = std::min(until, run->age + std::max(kAcrossAfter * spent - ran, 1000.0));
         // Without a table a sweep starts over.
-        over = ends(dir, sweeper ? until - age[dir] : until);
-        ran += until - age[dir];
-        age[dir] = until;
+        over = ends(run->way, sweeper ? until - run->age : until);
+        ran += until - run->age;
+        run->age = until;
     }
     state.on_trial = false;
     if (trial && given_up) {

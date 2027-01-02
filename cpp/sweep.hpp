@@ -201,14 +201,16 @@ public:
     virtual std::vector<LayerCount::Line> lines(int s) const = 0;
     // The table gets that region's count, found otherwise than by run().
     virtual void counted(u128 count, std::uint64_t nodes) = 0;
-    // Counts it in state.sweep_dir's direction into state.result; false when
+    // Counts it in the way of state.sweep_way into state.result; false when
     // stopped.
     virtual bool run() = 0;
-    // About how many nodes a sweep in direction `dir` takes, from `sampled`
+    // About how many nodes a sweep that goes `way` takes, from `sampled`
     // states of each layer; past `enough` it returns what it has. Each `round`
     // samples others.
     static constexpr std::size_t kSampled = 32;
-    virtual double estimate(int dir, double enough, std::size_t sampled = kSampled, int round = 0) = 0;
+    virtual double estimate(SweepWay way, double enough, std::size_t sampled = kSampled, int round = 0) = 0;
+    // The region's lines that a sweep in direction `dir` crosses.
+    virtual int crossed(int dir) const = 0;
     // Swaps each two neighbouring lines that take fewer states the other way
     // round, for every later sweep in direction `dir`. True when it swapped
     // any.
@@ -491,7 +493,7 @@ public:
 
     bool run() override {
         if (wide_) return wider_->run();
-        start(st_.sweep_dir);
+        start(st_.sweep_way);
         copy(frame(0), frame(1), root_);
         return st_.crew != nullptr ? node<true>(1, 2, 3, root_) : node<false>(1, 2, 3, root_);
     }
@@ -501,9 +503,10 @@ public:
     // stands for, and searched one node further (Chen's estimate of a tree, on
     // a graph: sample() joins what meets). A state that the table holds costs
     // its node only.
-    double estimate(int dir, double enough, std::size_t sampled, int round) override {
-        if (wide_) return wider_->estimate(dir, enough, sampled, round);
-        start(dir);
+    double estimate(SweepWay way, double enough, std::size_t sampled, int round) override {
+        if (wide_) return wider_->estimate(way, enough, sampled, round);
+        const int dir = way.dir;
+        start(way);
         sample_root(dir);
         salt_ += static_cast<std::uint64_t>(round) * 0x9E3779B97F4A7C15ULL;
         const double total = advance(dir, kMaxFastCells, enough, sampled);
@@ -511,9 +514,11 @@ public:
         return total;
     }
 
+    int crossed(int dir) const override { return wide_ ? wider_->crossed(dir) : root_.lines[1 - (dir >> 1)].count(); }
+
     bool tune(int dir, std::size_t sampled) override {
         if (wide_) return wider_->tune(dir, sampled);
-        start(dir);
+        start(SweepWay{dir});
         sample_root(dir);
         std::vector<int> places;  // of the region's lines
         for (int k = 0; k < span_[along_]; ++k)
@@ -600,8 +605,16 @@ public:
         return c;
     }
 
-    void start(int dir) {
+    void start(const SweepWay& way) {
+        const int dir = way.dir;
         along_ = dir >> 1;
+        across_last_ = way.last;
+        across_first_ = Set{};
+        for (Set left = root_.lines[1 - along_]; across_first_.count() < way.across && left.any();) {
+            const Set line = Set::only(way.last ? left.last() : left.first());
+            across_first_ = across_first_ | line;
+            left = left.minus(line);
+        }
         ends_ = all_ends_.get() + dir * kMaxFastCells + base_[along_];
         for (int k = 0, at = 0; k < n_[along_]; ++k) {
             const int l = orders_[dir][k] - base_[along_];
@@ -1433,6 +1446,21 @@ private:
         const int next = dir & 1 ? lines.last() : lines.first();
         return __builtin_expect(tuned_, 0) ? soonest(lines, next) : next;
     }
+    // The crossing line to take next (see SweepWay), -1 once the sweep goes along.
+    int crossing(const Frame& f, const Region& rg) const {
+        const Set lines = f.h->live[1 - along_] & rg.lines[1 - along_] & across_first_;
+        return __builtin_expect(lines.any(), 0) ? (across_last_ ? lines.last() : lines.first()) : -1;
+    }
+    // The first line of `left` on which `cell` is open.
+    int first_open(const Frame& f, Set left, int cell) const {
+        while (!open_cells(f, left.first()).has(cell)) left = left.minus(Set::only(left.first()));
+        return left.first();
+    }
+    // A number for the line that the sweep takes next.
+    int next_line(const Frame& f, const Region& rg, const Set& left) const {
+        const int across = crossing(f, rg);
+        return across >= 0 ? kMaxFastCells + across : first_line(st_.sweep_way.dir, left);
+    }
     // The region's lines in the order the sweep takes them. place: where they
     // are in orders_. before: the lines taken before a line.
     struct Order { int line[kMaxFastCells], place[kMaxFastCells], rank[kMaxFastCells]; Set before[kMaxFastCells]; };
@@ -1646,7 +1674,7 @@ private:
         Set rest = left;
         const Region first = component(f, rest, rg);
         const int lines = left.count() + (f.h->live[1 - along_] & rg.lines[1 - along_]).count();
-        const bool shaped = lines <= kShapeLines && !st_.state_cache.crowded() && !rest.any() && (left.count() & (shape_step_ - 1)) == 0 && first_line(st_.sweep_dir, left) != from;
+        const bool shaped = lines <= kShapeLines && !st_.state_cache.crowded() && !rest.any() && (left.count() & (shape_step_ - 1)) == 0 && next_line(f, rg, left) != from;
         StateTable::Key shape{};
         if (shaped) {
             shape = shape_key(f, rg);
@@ -1683,10 +1711,18 @@ private:
                     st_.race_abort = true;
                     return false;
                 }
-                const int line = first_line(st_.sweep_dir, left);
-                if (line != from) enter(line);
-                from = line;
-                const int cell = first_cell(f, line);
+                const int across = crossing(f, rg);
+                int line, cell;
+                if (__builtin_expect(across >= 0, 0)) {
+                    cell = across;
+                    line = first_open(f, left, cell);
+                    from = kMaxFastCells + cell;
+                } else {
+                    line = first_line(st_.sweep_way.dir, left);
+                    if (line != from) enter(line);
+                    from = line;
+                    cell = first_cell(f, line);
+                }
                 const int row = along_ == 0 ? line : cell, col = along_ == 0 ? cell : line;
                 if (g_debug_stats) ++g_stat_nodes;
                 if ((++st_.branch_nodes & 0xFFFF) == 0 && g_progress_interval > 0.0 && !(CREW && st_.helper != 0)) maybe_print_progress();
@@ -1696,11 +1732,11 @@ private:
                 copy(f, g, rg);
                 const std::uint64_t asked = asked_;
                 const unsigned ok = settle_both(settle_[0], g, settle_[1], f, row, col, rg);
-                ends_[line].cost[ends_[line].last] += static_cast<double>(asked_ - asked);
+                if (across < 0) ends_[line].cost[ends_[line].last] += static_cast<double>(asked_ - asked);
                 const bool full = ok & 1, empty = ok & 2;
                 if (full && empty) {
                     prefetch_state(f, rg);
-                    if (!branch<CREW>(spare, at, free, rg, total, line)) return false;
+                    if (!branch<CREW>(spare, at, free, rg, total, from)) return false;
                     break;
                 }
                 if (!full && !empty) {
@@ -1788,7 +1824,7 @@ private:
         return false;
     }
 
-    // `line`: of the cell branched on, for frames `full` and `empty`. The
+    // `line`: next_line() of the cell branched on, for frames `full` and `empty`. The
     // threads of a crew part here, each taking the values its own way round.
     template <bool CREW>
     bool branch(int full, int empty, int free, const Region& rg, u128& total, int line) {
@@ -1867,7 +1903,14 @@ private:
     struct Sample { StateTable::Key key; double weight; int parent; unsigned char* frame; Region rg; };
 
     using Layers = std::map<int, std::vector<Sample>>;  // by first unknown cell, in the sweep's order
-    int layer_of(const Frame& f, int line) const { return order_.rank[line] * kMaxFastCells + mirrored(line, first_cell(f, line)); }
+    // The crossing lines taken first have the layers before the others'.
+    int layer_of(int dir, const Frame& f, const Region& rg) const {
+        const Set left = f.h->live[along_] & rg.lines[along_];
+        const int across = crossing(f, rg);
+        if (across >= 0) return (across_last_ ? kMaxFastCells - 1 - across : across) * kMaxFastCells + first_open(f, left, across);
+        const int line = first_line(dir, left);
+        return (kMaxFastCells + order_.rank[line]) * kMaxFastCells + mirrored(line, first_cell(f, line));
+    }
     void sample_root(int dir) {
         salt_ = static_cast<std::uint64_t>(_mm_cvtsi128_si64(frame(0).h->key)) * 0xD6E8FEB86659FD93ULL;
         unsigned char* const root = slot();
@@ -1888,8 +1931,7 @@ private:
                 to = slot();
                 copy(f, frame_at(to), part);
             }
-            const int line = first_line(dir, f.h->live[along_] & part.lines[along_]);
-            layers_[layer_of(f, line)].push_back(Sample{state_key(f, part), weight, parent, to, part});
+            layers_[layer_of(dir, f, part)].push_back(Sample{state_key(f, part), weight, parent, to, part});
             if (to == m) return;
         }
         free_.push_back(m);
@@ -1900,11 +1942,13 @@ private:
     // 15% of hard/3867's cycles).
     double advance(int dir, int stop, double enough, std::size_t sampled) {
         double total = 0;
-        while (!layers_.empty() && total <= enough && layers_.begin()->first / kMaxFastCells < stop && !g_stop_requested) {
+        while (!layers_.empty() && total <= enough && layers_.begin()->first / kMaxFastCells - kMaxFastCells < stop && !g_stop_requested) {
             const auto [at, layer] = std::move(*layers_.begin());
             layers_.erase(layers_.begin());
             std::vector<Sample> states = sample(layer, total, sampled);
-            const int line = order_.line[at / kMaxFastCells], cell = mirrored(line, at % kMaxFastCells);
+            const int place = at / kMaxFastCells - kMaxFastCells;  // below 0 a crossing line's
+            const int line = place < 0 ? at % kMaxFastCells : order_.line[place];
+            const int cell = place >= 0 ? mirrored(line, at % kMaxFastCells) : across_last_ ? -1 - place : kMaxFastCells + place;
             const int row = along_ == 0 ? line : cell, col = along_ == 0 ? cell : line;
             st_.branch_nodes += states.size();
             if (g_debug_stats) g_stat_nodes += states.size();
@@ -1942,7 +1986,7 @@ private:
         for (const auto& l : layers_) {
             for (const Sample& s : l.second) {
                 const Frame f = frame_at(s.frame);
-                to[layer_of(f, first_line(dir, f.h->live[along_] & s.rg.lines[along_]))].push_back(s);
+                to[layer_of(dir, f, s.rg)].push_back(s);
             }
         }
         layers_.swap(to);
@@ -2063,7 +2107,8 @@ private:
     __attribute__((always_inline)) void prefetch_next(const Frame& f, const Region& rg) const {
         const Set left = f.h->live[along_] & rg.lines[along_];
         if (!left.any()) return;
-        const int line = first_line(st_.sweep_dir, left), cell = first_cell(f, line);
+        const int over = crossing(f, rg);
+        const int line = over < 0 ? first_line(st_.sweep_way.dir, left) : first_open(f, left, over), cell = over < 0 ? first_cell(f, line) : over;
         const std::uint64_t own = f.along[line].word(0), across = static_cast<std::uint64_t>(_mm_cvtsi128_si64(f.across[cell]));
 #pragma GCC unroll 2
         for (int val = 0; val < 2; ++val) {
@@ -2084,6 +2129,8 @@ private:
     struct End { int row, col; std::int8_t likely; };  // likely: the value that lived last
     std::unique_ptr<Ends[]> all_ends_;  // by direction and line
     Ends* ends_ = nullptr;              // of the direction under way
+    Set across_first_;                  // the crossing lines it takes before all others,
+    bool across_last_ = false;          // from the last one on
     bool tuned_ = false;                // whether that is not the lines as they lie
     std::uint64_t asked_ = 0;          // the lines looked up in settles
     End last_end_{-1, -1, FULL};  // by the board's lines
