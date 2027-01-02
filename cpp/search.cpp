@@ -2760,7 +2760,8 @@ void make_sweeper(SolveState& state, int key_words, const std::vector<const Line
 // (easy_medium/8424 1.6M keys instead of 3.5M, but its sweep has 64k nodes), or whether
 // those ahead can go on from each few neighbouring states, the others left free (up to
 // 40% fewer fillings, for more than they cost).
-bool count_layers(SolveState& state, double nodes) {
+// `begun`: a count that took too many fillings, to go on with after the estimates.
+bool count_layers(SolveState& state, double nodes, std::unique_ptr<LayerCount>& begun) {
     const auto stopped = [] {
         static unsigned asked = 0;
         if ((++asked & 15) == 0 && g_progress_interval > 0.0) maybe_print_progress();
@@ -2769,12 +2770,13 @@ bool count_layers(SolveState& state, double nodes) {
     // What the lists of one region took is kept for those of the next: a page that is
     // given back and asked for again costs some 8000 cycles.
     [[maybe_unused]] static const bool kept = mallopt(M_MMAP_THRESHOLD, 1 << 30) != 0 && mallopt(M_TRIM_THRESHOLD, INT_MAX) != 0;
+    const std::unique_ptr<LayerCount> before = std::move(begun);
     const double most = nodes == 0 ? kMostKeys : std::min(kMostKeysEver, std::pow(nodes * kNodeFillings / kBoundFillings, 1 / kBoundPower));
     if (most < kMostKeys) return false;
     const std::vector<LayerCount::Line> rows = state.sweeper->lines(0), cols = state.sweeper->lines(1);
     if (rows.empty() || cols.empty()) return false;
     LayerCount by_rows(rows, cols, most), by_cols(cols, rows, std::min(most, by_rows.bound()));
-    LayerCount& layers = by_rows.bound() <= by_cols.bound() ? by_rows : by_cols;
+    LayerCount& layers = before ? *before : by_rows.bound() <= by_cols.bound() ? by_rows : by_cols;
     if (layers.bound() > most) return false;
     // A region that differs from an earlier one only in cells that are known, as the
     // halves of easy_large/36950 do, has its count. Its key takes some 100,000
@@ -2804,10 +2806,14 @@ bool count_layers(SolveState& state, double nodes) {
     u128 count = 0;
     std::uint64_t limit = std::max(kMostFillings, static_cast<std::uint64_t>(std::min(nodes * kLayersNode, 1e18)));
     if (state.node_limit) limit = std::min(limit, (state.node_limit - std::min(state.node_limit, state.nodes)) * kLayersNode);
+    const std::uint64_t had = layers.fillings() / kLayersNode;
     const bool done = layers.run(limit, stopped) && layers.count(count);
-    state.branch_nodes += layers.fillings() / kLayersNode;
-    state.nodes += layers.fillings() / kLayersNode;
-    if (!done) return false;
+    state.branch_nodes += layers.fillings() / kLayersNode - had;
+    state.nodes += layers.fillings() / kLayersNode - had;
+    if (!done) {
+        if (!before && layers.goes_on()) begun = std::make_unique<LayerCount>(std::move(layers));
+        return false;
+    }
     state.result = count;
     if (layers.fillings() >= kShapeFillings) {
         state.state_evictions += state.state_cache.insert_any(shape(), count, layers.fillings() / kLayersNode);
@@ -2924,8 +2930,9 @@ bool race_sweeps(const std::vector<const LineSpec*>& mapped_rows,
     };
     const auto rare = [&] { return static_cast<double>(state.state_hits) * kTuneRare < static_cast<double>(state.state_lookups); };
     bool over = !trial && sweeper && ends(SweepWay{state.sweep_pref}, kSweepTried);
+    std::unique_ptr<LayerCount> begun;
     const auto counts = [&](double nodes) {
-        if (over || trial || !sweeper || !count_layers(state, nodes)) return;
+        if (over || trial || !sweeper || !count_layers(state, nodes, begun)) return;
         over = true;
         g_explored_mass = mass + half_pow(static_cast<std::uint64_t>(depth)) * scale;
         if (region_row.empty()) state.solutions_found += static_cast<int>(std::min<u128>(state.result, 2));
