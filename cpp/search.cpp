@@ -2712,6 +2712,11 @@ void make_sweeper(SolveState& state, int key_words, const std::vector<const Line
 // those ahead can go on from each few neighbouring states, the others left free (up to
 // 40% fewer fillings, for more than they cost).
 bool count_layers(SolveState& state, double nodes) {
+    const auto stopped = [] {
+        static unsigned asked = 0;
+        if ((++asked & 15) == 0 && g_progress_interval > 0.0) maybe_print_progress();
+        return g_stop_requested != 0;
+    };
     // What the lists of one region took is kept for those of the next: a page that is
     // given back and asked for again costs some 8000 cycles.
     [[maybe_unused]] static const bool kept = mallopt(M_MMAP_THRESHOLD, 1 << 30) != 0 && mallopt(M_TRIM_THRESHOLD, INT_MAX) != 0;
@@ -2723,8 +2728,11 @@ bool count_layers(SolveState& state, double nodes) {
     LayerCount& layers = by_rows.bound() <= by_cols.bound() ? by_rows : by_cols;
     if (layers.bound() > most) return false;
     u128 count = 0;
-    const bool done = layers.run(std::max(kMostFillings, static_cast<std::uint64_t>(nodes * kLayersNode))) && layers.count(count);
+    std::uint64_t limit = std::max(kMostFillings, static_cast<std::uint64_t>(std::min(nodes * kLayersNode, 1e18)));
+    if (state.node_limit) limit = std::min(limit, (state.node_limit - std::min(state.node_limit, state.nodes)) * kLayersNode);
+    const bool done = layers.run(limit, stopped) && layers.count(count);
     state.branch_nodes += layers.fillings() / kLayersNode;
+    state.nodes += layers.fillings() / kLayersNode;
     if (!done) return false;
     state.result = count;
     state.sweeper->counted(count, layers.fillings() / kLayersNode);
