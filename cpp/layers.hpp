@@ -682,38 +682,40 @@ private:
     // `cell` on make, a bit for each by its hash: what a filling has come to from
     // there on is looked up before the rest of it is made (hard/3867: a third of the
     // fillings are left).
+    // There is one, for the last half of the bytes. Two leave 1% fewer fillings at most,
+    // for 1 to 4% more instructions, and take 6% more cycles on insane/7785's largest
+    // region; with none hard/3867's take 8% more instructions.
     struct Gate {
-        int cell, byte, hash;
+        int cell = -2, byte = 0, hash = 58;
         std::vector<std::uint64_t> bits;
         std::uint64_t place(std::uint64_t key) const { return mix(key >> (8 * byte)) >> hash; }
     };
-    static constexpr int kGates = 2;  // three and five save a few fillings more, and no instructions
 
     void join(Layer& y, const Pattern& p, std::uint32_t at, std::uint32_t n) {
         load(at, n);
         const int blocks = static_cast<int>(y.line.len.size());
         std::uint64_t left[kMaxCells + 1][kBunch];  // of the keys, by the block that is placed
-        const Gate* asked[kMaxCells + 1];
+        bool asked[kMaxCells + 1];
         for (std::uint32_t k = 0; k < n; k += 64) left[blocks][k / 64] = n - k >= 64 ? ~0ULL : (1ULL << (n - k)) - 1;
-        asked[blocks] = nullptr;
+        asked[blocks] = false;
         Turn t[2 * kPlanes];
-        const auto passes = [&](int from, int to, const Gate* g, std::uint64_t full) {
-            asked[to] = g;
-            if (g == asked[from]) {
+        const auto passes = [&](int from, int to, int cell, std::uint64_t full) {  // cell: the filling is made from the one before it on
+            asked[to] = cell <= gate_.cell + 1;
+            if (asked[to] == asked[from]) {
                 std::copy_n(left[from], kBunch, left[to]);
                 return true;
             }
-            const int ways = turns(y, full, g->byte, t);
+            const int ways = turns(y, full, gate_.byte, t);
             std::uint64_t any = 0;
             for (std::uint32_t b = 0; b * 64 < n; ++b) {
                 std::uint64_t some = 0;
                 if (left[from][b] != 0) {
                     std::uint64_t keys[64];
                     behind(t, ways, b, keys);
-                    for (std::uint64_t& k : keys) k = g->place(k);
+                    for (std::uint64_t& k : keys) k = gate_.place(k);
                     for (std::uint64_t m = left[from][b]; m != 0; m &= m - 1) {
                         const int i = __builtin_ctzll(m);
-                        some |= (g->bits[keys[i] >> 6] >> (keys[i] & 63) & 1) << i;
+                        some |= (gate_.bits[keys[i] >> 6] >> (keys[i] & 63) & 1) << i;
                     }
                 }
                 left[to][b] = some;
@@ -721,9 +723,9 @@ private:
             }
             return any != 0;
         };
-        each_filling(y.line, p.may, p.full, [&](int j, int b, std::uint64_t full) { return passes(j + 1, j, gate_[b], full); }, [&](std::uint64_t full) {
+        each_filling(y.line, p.may, p.full, [&](int j, int b, std::uint64_t full) { return passes(j + 1, j, b, full); }, [&](std::uint64_t full) {
             const int from = std::min(blocks, 1);
-            if (!passes(from, 0, gate_[0], full)) return;
+            if (!passes(from, 0, 0, full)) return;
             const int ways = turns(y, full, 0, t);
             const std::uint64_t cells = _pext_u64(full, full_bits_);
             for (std::uint32_t b = 0; b * 64 < n; ++b) {
@@ -857,23 +859,16 @@ private:
         }
         other.from = Keys();
         const int bytes = to.back().byte + 1;
-        for (int g = 1, last = 0; g <= kGates; ++g) {
-            const int byte = (g * bytes + kGates) / (kGates + 1);
-            if (byte <= last || byte >= bytes) continue;
-            last = byte;
-            std::size_t c = 0;  // the first of the crossing lines that the gate is for
-            while (c < count && to[c].byte < byte) ++c;
-            if (c == count) break;
-            Gate gate{side.crossings[c].cell, byte, 58, {}};
+        const int byte = (bytes + 1) / 2;
+        std::size_t first = 0;  // of the crossing lines that the gate is for
+        while (first < count && to[first].byte < byte) ++first;
+        if (byte < bytes && first < count) {
+            gate_ = Gate{side.crossings[first].cell, byte, 58, {}};
             // Eight times the keys in bits take 10% more cycles on insane/7785's large regions.
-            while (1ULL << (64 - gate.hash) < 4 * halves.size() && 64 - gate.hash < 8 * (bytes - byte)) --gate.hash;
-            gate.bits.resize(1ULL << (58 - gate.hash));
-            for (const Half& h : halves) gate.bits[gate.place(h.key) >> 6] |= 1ULL << (gate.place(h.key) & 63);
-            gates_.push_back(std::move(gate));
+            while (1ULL << (64 - gate_.hash) < 4 * halves.size() && 64 - gate_.hash < 8 * (bytes - byte)) --gate_.hash;
+            gate_.bits.resize(1ULL << (58 - gate_.hash));
+            for (const Half& h : halves) gate_.bits[gate_.place(h.key) >> 6] |= 1ULL << (gate_.place(h.key) & 63);
         }
-        for (int b = cells_; b >= 0; --b)
-            for (std::size_t g = gates_.size(); g-- > 0;)
-                if (gates_[g].cell >= b - 1) gate_[b] = &gates_[g];
         shift_ = 62;
         while (halves.size() >> (63 - shift_) != 0) --shift_;
         key_bits_ = full_bits_ = 0;
@@ -939,7 +934,6 @@ private:
     std::vector<std::uint32_t> begins_;  // where those begin
     std::vector<std::uint64_t> taken_;   // a bit for each place of begins_ that has some
     int shift_ = 0;
-    std::vector<Gate> gates_;
-    const Gate* gate_[kMaxCells + 1] = {};  // for a filling made from the cell before this one on
+    Gate gate_;
     unsigned __int128 ways_ = 0;
 };
