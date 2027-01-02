@@ -329,7 +329,7 @@ policy the stats build no longer carries:
   against 860M counted in 60 s, 16900 4.2e9 against 12.7e9. Shipped for
   rows and columns in regions too large for a sweep without trial
   (`RegionPart` in `sweep.hpp`), where hard/3867 and
-  partially_solved/29433 fall into halves. Inside the sweeps of six other
+  easy_large/29433 fall into halves. Inside the sweeps of six other
   hard puzzles no state had a second part of 16 cells worth a split.
 - **Probing only the K most constrained cells**: K=16 and 64 count
   nothing on pikachu and 16900 in 65 s and a fifth on 7785; the full
