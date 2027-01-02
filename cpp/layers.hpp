@@ -599,6 +599,7 @@ private:
         for (std::size_t i = 0; i < n; ++i) {
             PartEnd& part = parts_[other_mix(keys[i]) >> part_shift_];
             if (__builtin_expect(part.end % kBlock == 0, 0)) more_room(part);
+            __builtin_prefetch(pool_.data() + part.end + 4, 1);  // the part's next cache line
             pool_[part.end++] = Key{keys[i], ways[i]};
         }
     }
@@ -881,6 +882,10 @@ private:
         halves_.resize(halves.size() / 4 + 1);
         fulls_.resize(packed_ ? 0 : halves.size());
         for (std::size_t k = halves.size(); k-- > 0;) {
+            if (k >= 32) {  // both lists are larger than the cache, and k's places in them anywhere
+                __builtin_prefetch(&begins_[(halves[k - 32].key >> shift_) + 1], 1);
+                __builtin_prefetch(&halves_[begins_[(halves[k - 16].key >> shift_) + 1] / 4], 1);
+            }
             const std::uint32_t at = --begins_[(halves[k].key >> shift_) + 1];
             const std::uint64_t cells = _pext_u64(halves[k].full, full_bits_);
             halves_[at / 4].of[at % 4] = Kept{halves[k].key << (64 - shift_) | (packed_ ? cells : 0), halves[k].ways};
