@@ -56,6 +56,16 @@ def test_count_line_by_line():
         assert f"Found {count} solution" in run.stdout
 
 
+def test_node_cap_ends_a_count_line_by_line(tmp_path):
+    """All 16! orders are 524,288 fillings, and a node stands for 32 of them."""
+    ones = "1\n" * 16
+    (tmp_path / "puzzle").write_text(f"{ones}---\n{ones}")
+    for cap, whole in ("1000", False), ("100000", True):
+        env = {**os.environ, "NONOGRAM_MAX_NODES": cap}
+        run = subprocess.run(["cpp/solver", str(tmp_path / "puzzle")], cwd=ROOT, env=env, capture_output=True, text=True, check=True)
+        assert ("Found 20,922,789,888,000 solution" in run.stdout) == whole
+
+
 def clues(grid):
     lines = ["".join("x" if full else " " for full in line).split() for line in grid]
     return "\n".join(" ".join(str(len(run)) for run in line) or "0" for line in lines)

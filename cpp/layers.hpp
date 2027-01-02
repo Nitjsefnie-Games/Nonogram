@@ -51,11 +51,13 @@ public:
     std::uint64_t keys() const { return keys_; }  // met so far
 
     // Once, where bound() is not past `most`. False when it takes more than `most`
-    // fillings, or a key or a table gets too large; there is no going on then.
+    // fillings, or a key or a table gets too large, or once stopped() says so, which is
+    // asked before every few thousand keys; there is no going on then.
     // The end that is thought to have the less to do takes the next line. The fillings
     // of the last one are only looked up among the other end's keys, as most go with
     // none of them.
-    bool run(std::uint64_t most) {
+    bool run(std::uint64_t most, bool (*stopped)() = [] { return false; }) {
+        stopped_ = stopped;
         for (std::size_t c = 0; c < cross_.size(); ++c)
             if (cross_[c].open != 0) sides_[1].crossings.push_back(crossing(cross_[c], static_cast<int>(c), static_cast<int>(along_.size()), along_, true));
         for (Side& s : sides_) {
@@ -501,7 +503,7 @@ private:
                     const std::uint32_t some = std::min<std::uint32_t>(64 * kBunch, stop - k);
                     if constexpr (LAST) join(y, patterns_[p], k, some);
                     else store(y, patterns_[p], k, some);
-                    if (fillings_ > most_ || too_many_) return false;
+                    if (fillings_ > most_ || too_many_ || ((++groups_ & 15) == 0 && stopped_())) return false;
                     k += some;
                 }
         }
@@ -893,6 +895,8 @@ private:
     double bound_ = 0;
     bool fits_ = true, overflown_ = false, too_many_ = false;
     int on_ = 0;  // the end that takes a line
+    bool (*stopped_)() = nullptr;
+    unsigned groups_ = 0;  // of keys taken
     std::uint64_t fillings_ = 0, keys_ = 0, most_ = 0;
     std::vector<Pattern> patterns_, index_;  // of the line that is taken, and where to find them
     int pattern_shift_ = 0;
