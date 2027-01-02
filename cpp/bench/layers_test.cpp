@@ -1,5 +1,6 @@
 // LayerCount against trying every filling: random boards of up to 4 by 5, cells
-// known here and there, by rows and by columns, in one go and in many. Then boards
+// known here and there, by rows and by columns, in one go and in many; those of one
+// shape have one count, and an empty line at an edge does not change it. Then boards
 // too large for that, whose tables of keys grow: by rows against by columns, with
 // parts that are taken for large ones, and stopped on the way.
 #include "../layers.hpp"
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <map>
 #include <random>
 
 namespace {
@@ -29,11 +31,28 @@ std::uint64_t column(std::uint64_t board, int c, int height, int width) {
     return cells;
 }
 
+std::vector<std::uint64_t> shape_of(const Lines& rows, const Lines& columns) {
+    std::vector<std::uint64_t> shape;
+    const auto add = [&](std::uint64_t v) { shape.push_back(v); };
+    LayerCount(rows, columns, 1e9).shape(add);
+    add(~0ULL);
+    LayerCount(columns, rows, 1e9).shape(add);
+    return shape;
+}
+
+// With an empty line before line `at`.
+void widen(Lines& lines, Lines& crossing, int at) {
+    lines.insert(lines.begin() + at, LayerCount::Line{});
+    for (LayerCount::Line& l : crossing)
+        for (std::uint64_t* cells : {&l.open, &l.full}) *cells = (*cells >> at << (at + 1)) | (*cells & ((1ULL << at) - 1));
+}
+
 }  // namespace
 
 int main() {
-    std::mt19937_64 random(1);
-    int living = 0;
+    std::mt19937_64 random(1), edge(2);
+    int living = 0, again = 0;
+    std::map<std::vector<std::uint64_t>, std::uint64_t> counts;  // by shape
     for (int round = 0; round < 800; ++round) {
         const int height = 1 + static_cast<int>(random() % 4), width = 1 + static_cast<int>(random() % 5), n = height * width;
         const std::uint64_t all = (1ULL << n) - 1, board = random() & (round % 2 == 0 ? random() : all) & all, known = random() & random() & random() & all;
@@ -66,8 +85,17 @@ int main() {
             }
         }
         living += want > 1;
+        const std::vector<std::uint64_t> shape = shape_of(lines[0], lines[1]);
+        const auto [met, first] = counts.try_emplace(shape, want);
+        again += !first && shape.size() > 1;
+        widen(lines[0], lines[1], edge() % 2 == 0 ? 0 : height);
+        widen(lines[1], lines[0], edge() % 2 == 0 ? 0 : width);
+        if (met->second != want || shape_of(lines[0], lines[1]) != shape) {
+            std::printf("round %d, %d by %d: the shape of a region of %llu, or another with an empty row and column beside it\n", round, height, width, static_cast<unsigned long long>(met->second));
+            return 5;
+        }
     }
-    std::printf("%d boards with several fillings\n", living);
+    std::printf("%d boards with several fillings, %d with cells to fill of a shape met before\n", living, again);
     std::uint64_t keys = 0;
     for (int round = 0; round < 10; ++round) {
         constexpr int kSize = 16;
@@ -101,5 +129,5 @@ int main() {
         }
     }
     std::printf("up to %llu keys\n", static_cast<unsigned long long>(keys));
-    return living > 30 && keys > 20000 ? 0 : 1;
+    return living > 30 && again > 5 && keys > 20000 ? 0 : 1;
 }

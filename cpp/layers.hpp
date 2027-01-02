@@ -48,6 +48,19 @@ public:
     // No fewer keys than it can meet: those whose crossing lines have as many of
     // their unknown cells FULL as the clues of the lines taken ask for.
     double bound() const { return fits_ ? bound_ : HUGE_VAL; }
+    // What the crossing lines still ask for, number by number: with the same of the
+    // lines taken, which a LayerCount the other way round has, all that the count
+    // hangs on. Cells that are known, and where on the board it lies, are not in it.
+    template <class Add>
+    void shape(const Add& add) const {
+        for (const Crossing& c : sides_[0].crossings) {
+            for (std::size_t t = 0; t < c.steps.size(); ++t) {
+                const std::uint64_t open = c.open >> t & 1;
+                add(c.steps[t].size() << 1 | open);
+                for (const Step& s : c.steps[t]) add(open != 0 ? static_cast<std::uint64_t>(s.empty + 1) << 8 | static_cast<std::uint64_t>(s.full + 1) : static_cast<std::uint64_t>(std::max(s.empty, s.full)));
+            }
+        }
+    }
     std::uint64_t fillings() const { return fillings_; }
     std::uint64_t keys() const { return keys_; }  // met so far
 

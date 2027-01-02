@@ -370,6 +370,7 @@ constexpr double kSweepLoyal = 1.4, kSweepHold = 4.0;
 // 64 but for easy_medium/8098 (+5%); one of 16 takes 39% more on hard/23210.
 constexpr int kSweepTried = 100;
 constexpr double kMostKeys = 5e9, kMostKeysEver = 5e10, kNodeFillings = 12, kBoundFillings = 5.6, kBoundPower = 0.65;
+constexpr std::uint64_t kShapeFillings = 100000;  // from which a region's count is kept by its shape
 constexpr std::uint64_t kLayersNode = 32, kMostFillings = 30000000;
 constexpr double kSweepStep = 1.2;  // a direction's next run takes it to this many times the nodes it had, at least
 constexpr double kSweepFirst = 0.25;  // and its first to this share of its estimate
@@ -1578,6 +1579,7 @@ struct SolveState {
     double last_sweep = 0;           // branch nodes of the last region that a sweep finished, its race included
     bool on_trial = false;           // in the sweep of a region past kSweepBelow
     std::uint64_t tuned = 0;         // branch nodes that tuning the sweeps' order of lines took (see kTuneFrom)
+    bool shapes_kept = false;        // whether the state table has a region's count by its shape (count_layers())
     std::uint64_t probe_work = 0;    // probes of the passes run
     std::uint64_t trial_spent = 0;   // branch nodes of the trials given up
     std::uint64_t trials = 0, trials_won = 0;
@@ -2729,6 +2731,31 @@ bool count_layers(SolveState& state, double nodes) {
     LayerCount by_rows(rows, cols, most), by_cols(cols, rows, std::min(most, by_rows.bound()));
     LayerCount& layers = by_rows.bound() <= by_cols.bound() ? by_rows : by_cols;
     if (layers.bound() > most) return false;
+    // A region that differs from an earlier one only in cells that are known, as the
+    // halves of easy_large/36950 do, has its count. Its key takes some 100,000
+    // instructions, so there is none before one has been worth keeping. No other of
+    // the 184 puzzles that branch has such a pair, or one with rows and columns swapped.
+    const auto shape = [&] {
+        std::uint64_t a = 0x9E3779B97F4A7C15ULL, b = 0;
+        const auto add = [&](std::uint64_t v) {
+            const u128 p = static_cast<u128>(a ^ v) * 0xD6E8FEB86659FD93ULL;
+            a = static_cast<std::uint64_t>(p) ^ b;
+            b = (b << 23 | b >> 41) * 0xA0761D6478BD642FULL + (static_cast<std::uint64_t>(p >> 64) ^ v);
+        };
+        by_rows.shape(add);
+        add(~0ULL);
+        by_cols.shape(add);
+        add(0);
+        return StateTable::normalize(a, b);
+    };
+    if (state.shapes_kept) {
+        if (const StateTable::Slot* const hit = state.state_cache.find_any(shape())) {
+            state.state_cache.used(hit);
+            state.result = state.state_cache.count(hit);
+            state.sweeper->counted(state.result, StateTable::decode_work(StateTable::work(hit)));
+            return true;
+        }
+    }
     u128 count = 0;
     std::uint64_t limit = std::max(kMostFillings, static_cast<std::uint64_t>(std::min(nodes * kLayersNode, 1e18)));
     if (state.node_limit) limit = std::min(limit, (state.node_limit - std::min(state.node_limit, state.nodes)) * kLayersNode);
@@ -2737,6 +2764,10 @@ bool count_layers(SolveState& state, double nodes) {
     state.nodes += layers.fillings() / kLayersNode;
     if (!done) return false;
     state.result = count;
+    if (layers.fillings() >= kShapeFillings) {
+        state.state_evictions += state.state_cache.insert_any(shape(), count, layers.fillings() / kLayersNode);
+        state.shapes_kept = true;
+    }
     state.sweeper->counted(count, layers.fillings() / kLayersNode);
     return true;
 }
