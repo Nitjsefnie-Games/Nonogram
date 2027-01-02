@@ -1,4 +1,7 @@
+#include <cerrno>
 #include <chrono>
+#include <climits>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -16,7 +19,7 @@
 namespace {
 
 void print_usage(std::FILE* stream) {
-    std::fprintf(stream, "Usage: solver <puzzle_file> [--print] [--max N] [--print-every N] [--threads N]\n");
+    std::fprintf(stream, "Usage: solver <puzzle_file> [--print] [--max N] [--print-every N] [--threads N] [--estimate N]\n");
     std::fprintf(stream, "\n");
     std::fprintf(stream, "Puzzle file format:\n");
     std::fprintf(stream, "  Row clues (one per line, space-separated numbers)\n");
@@ -32,11 +35,29 @@ void print_usage(std::FILE* stream) {
     std::fprintf(stream, "                   fills (K=6 suggested): much smaller trees on hard\n");
     std::fprintf(stream, "                   unique puzzles; --max N runs on many-solution\n");
     std::fprintf(stream, "                   puzzles stop at a different point. Ignored by --anytime\n");
-    std::fprintf(stream, "  --print-every N  Log count + rate + elapsed every N solutions\n");
-    std::fprintf(stream, "                   (default: progressive batches starting at 10, x1.1)\n");
+    std::fprintf(stream, "  --print-every N  With --max or --anytime: log count + rate + elapsed every\n");
+    std::fprintf(stream, "                   N solutions (default: progressive batches starting at 10,\n");
+    std::fprintf(stream, "                   x1.1)\n");
     std::fprintf(stream, "  --threads N      Count long puzzles on N threads (default 1): sooner, for\n");
     std::fprintf(stream, "                   more processor time in all. No use with --print, --max\n");
     std::fprintf(stream, "                   and --anytime, which visit the solutions one by one\n");
+    std::fprintf(stream, "  --estimate N     Do not solve: estimate the number of solutions from N random\n");
+    std::fprintf(stream, "                   dives, to an order of magnitude at best\n");
+}
+
+// The number behind option argv[i], read whole; anything else ends the program.
+long long number_behind(int argc, char** argv, int& i, long long least, long long most = LLONG_MAX) {
+    const char* const option = argv[i];
+    const char* const text = i + 1 < argc ? argv[++i] : "";
+    char* end = nullptr;
+    errno = 0;
+    const long long n = std::strtoll(text, &end, 10);
+    if (end == text || *end != '\0' || errno != 0 || n < least || n > most) {
+        const std::string upto = most == LLONG_MAX ? "" : " to " + std::to_string(most);
+        std::fprintf(stderr, "%s requires a whole number from %lld%s, not '%s'\n", option, least, upto.c_str(), text);
+        std::exit(1);
+    }
+    return n;
 }
 
 // Format an integer with comma thousands separators (e.g. 30000 -> "30,000").
@@ -103,7 +124,8 @@ void print_grid(const Picture& pic) {
     }
 }
 
-// SIGTERM / SIGINT stop the search at its next branch node instead of
+// SIGTERM / SIGINT stop the search at its next branch node, or the count of a
+// region line by line at the next few thousand keys, instead of
 // killing the process, so a run cut off by a timeout still reports how far
 // it got (explored fraction, and in enumerating mode the solutions so far).
 extern "C" void on_stop_signal(int) { request_stop(); }
@@ -138,66 +160,22 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(a, "--anytime") == 0) {
             anytime = true;
         } else if (std::strcmp(a, "--estimate") == 0) {
-            if (i + 1 >= argc) {
-                std::fprintf(stderr, "--estimate requires a dive count\n");
-                return 1;
-            }
-            try {
-                estimate_dives = std::stoll(argv[++i]);
-            } catch (const std::exception& e) {
-                std::fprintf(stderr, "--estimate: invalid integer: %s\n", e.what());
-                return 1;
-            }
+            estimate_dives = number_behind(argc, argv, i, 1);
         } else if (std::strcmp(a, "--balance") == 0) {
-            if (i + 1 >= argc) {
-                std::fprintf(stderr, "--balance requires a value\n");
-                return 1;
-            }
-            try {
-                balance_k = std::stod(argv[++i]);
-                if (!(balance_k > 0.0)) {
-                    std::fprintf(stderr, "--balance: value must be > 0\n");
-                    return 1;
-                }
-            } catch (const std::exception& e) {
-                std::fprintf(stderr, "--balance: invalid number: %s\n", e.what());
+            const char* const text = i + 1 < argc ? argv[++i] : "";
+            char* end = nullptr;
+            balance_k = std::strtod(text, &end);
+            if (*end != '\0' || !(balance_k > 0.0) || !std::isfinite(balance_k)) {
+                std::fprintf(stderr, "--balance requires a number above 0, not '%s'\n", text);
                 return 1;
             }
         } else if (std::strcmp(a, "--threads") == 0) {
-            char* end = nullptr;
-            const long n = i + 1 < argc ? std::strtol(argv[++i], &end, 10) : 0;
-            if (end == nullptr || *end != '\0' || n < 1 || n > 256) {
-                std::fprintf(stderr, "--threads requires a number from 1 to 256\n");
-                return 1;
-            }
-            threads = static_cast<int>(n);
+            threads = static_cast<int>(number_behind(argc, argv, i, 1, 256));
         } else if (std::strcmp(a, "--max") == 0) {
-            if (i + 1 >= argc) {
-                std::fprintf(stderr, "--max requires a value\n");
-                return 1;
-            }
-            try {
-                max_solutions = std::stoll(argv[++i]);
-                have_max = true;
-            } catch (const std::exception& e) {
-                std::fprintf(stderr, "--max: invalid integer: %s\n", e.what());
-                return 1;
-            }
+            max_solutions = number_behind(argc, argv, i, 0);
+            have_max = true;
         } else if (std::strcmp(a, "--print-every") == 0) {
-            if (i + 1 >= argc) {
-                std::fprintf(stderr, "--print-every requires a value\n");
-                return 1;
-            }
-            try {
-                print_every = std::stoll(argv[++i]);
-                if (print_every <= 0) {
-                    std::fprintf(stderr, "--print-every: value must be > 0\n");
-                    return 1;
-                }
-            } catch (const std::exception& e) {
-                std::fprintf(stderr, "--print-every: invalid integer: %s\n", e.what());
-                return 1;
-            }
+            print_every = number_behind(argc, argv, i, 1);
         } else if (a[0] == '-' && a[1] != '\0') {
             std::fprintf(stderr, "Unknown option: %s\n", a);
             print_usage(stderr);
@@ -240,11 +218,6 @@ int main(int argc, char** argv) {
         double est = estimate_solutions(clues.rows, clues.cols, static_cast<long>(estimate_dives), seed);
         double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::printf("Estimated total solutions: %.4e   (%.1fs)\n", est, secs);
-        if (est > 0.0) {
-            double per_day = 6.4e9;  // ~74k/s observed
-            std::printf("At ~74,000 solutions/s that is ~%.2e years to fully enumerate.\n",
-                        est / per_day / 365.25);
-        }
         return 0;
     }
 
@@ -370,8 +343,10 @@ int main(int argc, char** argv) {
     // --anytime) enumerate.
     const bool count_mode = !print_progress && !have_max && !anytime;
     std::string count_str;
+    if (print_every > 0 && (count_mode || print_progress))
+        std::fprintf(stderr, "--print-every has no effect %s\n", print_progress ? "with --print" : "without --max or --anytime: the solutions are counted, not visited");
     if (count_mode) set_progress_interval(60.0);
-    solve(clues.rows, clues.cols, callback, &strategy, anytime, balance_k, count_mode, &count_str, threads);
+    const bool whole = solve(clues.rows, clues.cols, callback, &strategy, anytime, balance_k, count_mode, &count_str, threads);
 
     auto end = std::chrono::steady_clock::now();
     double elapsed = std::chrono::duration<double>(end - start).count();
@@ -379,7 +354,7 @@ int main(int argc, char** argv) {
 
     std::putchar('\n');
     std::printf("\nTime: %.4fs\n", elapsed);
-    if (stop_requested()) {
+    if (stop_requested() && !whole) {
         // No `Found` line: the count is not known. The tooling reads the
         // absence as a timeout.
         std::printf("Stopped by signal after %.1fs; explored %.8f%% of the search space\n",
@@ -405,7 +380,7 @@ int main(int argc, char** argv) {
                     fmt_int_commas(solution_count).c_str(),
                     fmt_rate(rate).c_str());
     }
-    if (!count_mode && explored_fraction() < 1.0 - 1e-12 && solution_count > 0)
+    if (!count_mode && !whole && explored_fraction() > 0.0)
         std::printf("Explored %.3g%% of the search space; estimated total ~%.3e solutions, ~%s to finish\n",
                     explored_fraction() * 100.0, static_cast<double>(solution_count) / explored_fraction(),
                     fmt_duration(elapsed / explored_fraction() - elapsed).c_str());

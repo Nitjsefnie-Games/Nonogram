@@ -1,9 +1,13 @@
 """The solver's CI checks, after `make -C cpp`; CI has no core for run.sh."""
 import os
 import random
+import re
 import subprocess
 import sys
+import time
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -99,6 +103,64 @@ def test_clue_numbers(tmp_path):
         puzzle.write_text(f"{line}\n---\n1\n0\n1\n")
         run = subprocess.run(["cpp/solver", str(puzzle)], cwd=ROOT, capture_output=True, text=True, check=False)
         assert ("Found 1 solution" in run.stdout, "invalid integer token" in run.stderr) == (found, not found)
+
+
+@pytest.mark.parametrize("option, value", [
+    ("--max", "1e6"), ("--max", "1,000"), ("--max", ""), ("--max", "99999999999999999999"), ("--max", "-1"), ("--print-every", "1e6"), ("--print-every", "0"),
+    ("--threads", "257"), ("--balance", "6,5"), ("--balance", "nan"), ("--estimate", "1e3")])
+def test_a_value_is_read_whole_or_refused(option, value):
+    run = subprocess.run(["cpp/solver", "nonograms/trivial/1", option, value], cwd=ROOT, capture_output=True, text=True, check=False)
+    assert run.returncode == 1 and run.stdout == "" and option in run.stderr and f"'{value}'" in run.stderr
+
+
+def test_help_names_every_option():
+    usage = subprocess.run(["cpp/solver", "--help"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+    options = set(re.findall(r'"(--[a-z-]+)"', (ROOT / "cpp/main.cpp").read_text())) - {"--help"}
+    assert options and sorted(option for option in options if f"\n  {option} " not in usage) == []
+
+
+@pytest.mark.parametrize("options, says", [(["--max", "20"], False), ([], True), (["--max", "20", "--print"], True)])
+def test_print_every_reports_or_says_why_not(options, says):
+    run = subprocess.run(["cpp/solver", "nonograms/trivial/35648", "--print-every", "10", *options], cwd=ROOT, capture_output=True, text=True, check=True)
+    assert ("10 (" in run.stdout and "20 (" in run.stdout, "--print-every" in run.stderr) == (not says, says)
+
+
+@pytest.mark.parametrize("puzzle, options, estimates", [
+    ("trivial/1", ["--print"], False), ("trivial/1", ["--max", "2"], False), ("trivial/11399", ["--anytime"], False),
+    ("trivial/35648", ["--max", "1"], False), ("trivial/35648", ["--max", "1000"], True)])
+def test_only_a_search_cut_short_estimates_the_rest(puzzle, options, estimates):
+    run = subprocess.run(["cpp/solver", f"nonograms/{puzzle}", *options], cwd=ROOT, capture_output=True, text=True, check=True)
+    assert ("Explored" in run.stdout) == estimates and "inf" not in run.stdout, run.stdout
+
+
+@pytest.mark.parametrize("puzzle, says", [("1\n---\n1\n", "Found 1 solution"), ("1\n1\n---\n1\n1\n", "Stopped by signal")])
+def test_a_count_that_is_complete_is_printed_after_a_stop(tmp_path, puzzle, says):
+    """Told to stop before it has read the puzzle, the solver still gets through one without a branch."""
+    os.mkfifo(tmp_path / "puzzle")
+    with subprocess.Popen(["cpp/solver", str(tmp_path / "puzzle")], cwd=ROOT, stdout=subprocess.PIPE, text=True) as run:
+        with open(tmp_path / "puzzle", "w", encoding="ascii") as clue_file:  # opens once the solver does
+            run.terminate()
+            clue_file.write(puzzle)
+        out = run.communicate()[0]
+    assert says in out and ("Found" in out) != ("Stopped" in out)
+
+
+def test_a_count_line_by_line_stops_soon_after_it_is_told_to():
+    def cpu_seconds(pid):
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+    with subprocess.Popen(["cpp/solver", "nonograms/partially_solved/38828"], cwd=ROOT, stdout=subprocess.PIPE, text=True) as run:
+        while cpu_seconds(run.pid) < 2:
+            time.sleep(0.05)
+        run.terminate()
+        told = cpu_seconds(run.pid)
+        while run.poll() is None and cpu_seconds(run.pid) < told + 2:
+            time.sleep(0.05)
+        stopped = run.poll() is not None
+        run.kill()
+        out = run.communicate()[0]
+    assert stopped and "Stopped by signal" in out
 
 
 def test_threads_count_the_same(tmp_path):

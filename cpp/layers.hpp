@@ -66,7 +66,7 @@ public:
 
     // Once, where bound() is not past `most`. False when it takes more than `most`
     // fillings, or a key or a table gets too large, or once stopped() says so, which is
-    // asked before every few thousand keys; there is no going on then.
+    // asked every few thousand keys; there is no going on then.
     // The end that is thought to have the less to do takes the next line. The fillings
     // of the last one are only looked up among the other end's keys, as most go with
     // none of them.
@@ -88,6 +88,7 @@ public:
             on_ = sides_[1].work < sides_[0].work;
             Side& side = sides_[on_];
             if (last) {
+                if (stopped_()) return false;
                 pool_ = Keys();  // its memory is for what meet() makes
                 const std::vector<int> as = meet();
                 set_layer(as.data());
@@ -101,6 +102,7 @@ public:
             } else {
                 side.from.clear();
                 end_parts(side.from);
+                if (too_many_) return false;
             }
             ++side.at;
             if (!last) look_ahead();
@@ -667,6 +669,10 @@ private:
     void end_parts(Keys& to) {
         for (const PartEnd& part : parts_) {
             if (part.blocks == 0) continue;
+            if (stopped_()) {
+                too_many_ = true;  // for run() to end
+                return;
+            }
             const std::size_t n = part.blocks * (kBlock - 1);
             std::size_t slots = 64;
             while (slots < 3 * n) slots *= 2;

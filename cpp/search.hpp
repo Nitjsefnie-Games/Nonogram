@@ -12,12 +12,13 @@ enum class Strategy {
 };
 
 // Calls on_solution(pic) for each solution; false from it ends the search.
-// *out_strategy, if given, is the technique the search needed.
+// *out_strategy, if given, is the technique the search needed. True when the search
+// went through all of its space, false when something ended it before.
 //
 // keep_probing: "anytime" mode, in which probing is never shut off. Deep
 // enumerations (e.g. pikachu) then keep finding solutions, at the cost of probes on
 // easy puzzles.
-void solve(const std::vector<std::vector<int>>& rows,
+bool solve(const std::vector<std::vector<int>>& rows,
            const std::vector<std::vector<int>>& cols,
            std::function<bool(const Picture&)> on_solution,
            Strategy* out_strategy = nullptr,

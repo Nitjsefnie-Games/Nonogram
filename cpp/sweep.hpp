@@ -1900,7 +1900,7 @@ private:
     // 15% of hard/3867's cycles).
     double advance(int dir, int stop, double enough, std::size_t sampled) {
         double total = 0;
-        while (!layers_.empty() && total <= enough && layers_.begin()->first / kMaxFastCells < stop) {
+        while (!layers_.empty() && total <= enough && layers_.begin()->first / kMaxFastCells < stop && !g_stop_requested) {
             const auto [at, layer] = std::move(*layers_.begin());
             layers_.erase(layers_.begin());
             std::vector<Sample> states = sample(layer, total, sampled);
