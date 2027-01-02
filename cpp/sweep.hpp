@@ -11,6 +11,19 @@ constexpr std::uint64_t kContradiction = 0x5555555555555555ULL;  // as a content
 inline __m128i low96(__m128i x) { return _mm_and_si128(x, _mm_set_epi32(0, -1, -1, -1)); }
 inline __m128i high96(__m128i x) { return _mm_and_si128(x, _mm_set_epi32(-1, -1, -1, 0)); }
 inline bool none(__m128i x) { return _mm_testz_si128(x, x); }
+#ifdef __AVX512F__
+// Two entries of a table that doubles, 32 bytes each with the key in front: those whose
+// key has `bit` go to `far`, the others to `near`, in their order and with zeros behind.
+// one: the second belongs to the first. No branch, as none of this can be foreseen.
+inline void part(const void* two, std::size_t bit, bool one, void* near, void* far) {
+    const __m512i x = _mm512_load_si512(two);
+    const unsigned has = _mm512_test_epi64_mask(x, _mm512_set1_epi64(static_cast<long long>(bit)));
+    const unsigned first = has & 1, second = (has >> (one ? 0 : 4)) & 1;
+    const __mmask8 goes = static_cast<__mmask8>(first * 0x0F | second * 0xF0);
+    _mm512_store_si512(near, _mm512_maskz_compress_epi64(static_cast<__mmask8>(~goes), x));
+    _mm512_store_si512(far, _mm512_maskz_compress_epi64(goes, x));
+}
+#endif
 
 // The language hash is that of the choices left once the cells in `settled` are.
 template <int LW>
@@ -102,6 +115,12 @@ private:
         const std::size_t after = before * (before == kMinSlots ? 8 : 2);
         if (slots_.extend(after)) {
             mask_ = after - 2;
+#ifdef __AVX512F__
+            if (sizeof(Line) == 32 && after == 2 * before) {
+                for (std::size_t i = 0; i < before; i += 2) part(&slots_[i], before, false, &slots_[i], &slots_[i + before]);
+                return;
+            }
+#endif
             for (std::size_t i = 0; i < before; i += 2) {
                 const Line line[2] = {slots_[i + 1], slots_[i]};
                 slots_[i] = slots_[i + 1] = Line{};
@@ -168,6 +187,12 @@ private:
         const std::size_t after = before * (before == kMinPairs ? 8 : 2);
         if (pairs_.extend(after)) {
             mask_ = after - 1;
+#ifdef __AVX512F__
+            if (after == 2 * before) {
+                for (std::size_t i = 0; i < before; ++i) part(&pairs_[i], before, pairs_[i].e[0].state() & SweepLine::kMany, &pairs_[i], &pairs_[i + before]);
+                return;
+            }
+#endif
             for (std::size_t i = 0; i < before; ++i) put(std::exchange(pairs_[i], Pair{}));
             return;
         }
