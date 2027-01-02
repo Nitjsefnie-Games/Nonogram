@@ -24,6 +24,7 @@
 class LayerCount {
 public:
     static inline std::size_t near = 1 << 16;  // keys in a part, below which 16 bits say where one is; less only in a test
+    static inline double few = 1 << 16;  // fillings of the last line, below which each meets the other end's keys at once; less only in a test
     static constexpr int kMaxCells = 62;  // of a line: its clue's automaton then has 64 states at most
 
     // A line of the board: its clue, its unknown cells and its FULL ones.
@@ -99,6 +100,7 @@ public:
                 pool_ = Keys();  // its memory is for what meet() makes
                 const std::vector<int> as = meet();
                 set_layer(as.data());
+                begin_meetings(side.made);
             } else {
                 begin_parts(side.made);
                 if (mirrored_) set_mirror(side.crossings, side.at + 1);
@@ -106,6 +108,7 @@ public:
             if (!(last ? take<true>(side.next, side.from) : take<false>(side.next, side.from))) return false;
             keys_ += side.from.size();
             if (last) {
+                if (stores_) meet_parts();
                 for (unsigned k = 0; k < kWaiting; ++k) pass_on();
             } else {
                 side.from.clear();
@@ -670,10 +673,11 @@ private:
         ++part.blocks;
         used_ += kBlock;
     }
+    template <bool LAST = false>
     void put_in_parts(const std::uint64_t* keys, const std::uint64_t* ways, std::size_t n) {
-        if (used_ > kMostKept) gather();
+        if (used_ > (LAST ? kMostWaiting : kMostKept)) LAST ? meet_parts() : gather();
         for (std::size_t i = 0; i < n; ++i) {
-            PartEnd& part = parts_[other_mix(keys[i]) >> part_shift_];
+            PartEnd& part = parts_[(LAST ? keys[i] : other_mix(keys[i])) >> part_shift_];
             if (__builtin_expect(part.end % kBlock == 0, 0)) more_room(part);
             __builtin_prefetch(pool_.data() + part.end + 4, 1);  // the part's next cache line
             pool_[part.end++] = Key{keys[i], ways[i]};
@@ -823,6 +827,11 @@ private:
                     its_ways[some] = ways_of_[at + 64 * b + i];
                     some += taken_[first >> 6] >> (first & 63) & 1;
                 }
+                if (stores_) {
+                    for (unsigned k = 0; k < some; ++k) hashes[k] |= cells;
+                    put_in_parts<true>(hashes, its_ways, some);
+                    continue;
+                }
                 for (unsigned k = 0; k < some; ++k) {
                     const std::uint64_t h = hashes[k], first = h >> shift_;
                     __builtin_prefetch(&begins_[first]);
@@ -830,6 +839,39 @@ private:
                 }
             }
         });
+    }
+    // What the last line's fillings come to is kept in parts as well, by the first bits
+    // of its hash, with the cells in those that are free: what is alike meets the other
+    // end's keys once, and a part only those of a part. Against each filling on its own,
+    // cycles: medium/38309 -53%, medium/38332 -27%, insane/7785 -11%, hard/3867 +4%,
+    // where a third of what is kept is alike. With 2^22 at a time medium/38309 takes
+    // 12% more instructions, with 2^25 6% fewer for twice the memory.
+    // Not shipped: lines cut in two to four pieces, at which equal keys come together
+    // (medium/38309 a fifth fewer fillings of pieces than of lines at best, before
+    // what the cuts cost).
+    static constexpr std::size_t kMostWaiting = std::size_t{1} << 24;
+    void begin_meetings(double made) {
+        stores_ = made >= few && __builtin_popcountll(full_bits_) <= free_;
+        if (stores_) begin_parts(std::min(made, static_cast<double>(kMostWaiting)));
+    }
+    __attribute__((noinline)) void meet_parts() {
+        const std::uint64_t cells = (1ULL << free_) - 1;
+        for (PartEnd& part : parts_) {
+            if (part.blocks == 0) continue;
+            const std::size_t n = part.blocks * (kBlock - 1);
+            std::size_t slots = 64;
+            while (slots < 3 * n) slots *= 2;
+            room(met_, n + 1);
+            Key* const its = met_.data() - 1;
+            const std::uint32_t keys = n < near ? merge(part, near_, slots, its) : merge(part, places_, slots, its);
+            for (std::uint32_t k = 1; k <= keys; ++k) {
+                const std::uint64_t h = its[k].key & ~cells, first = h >> shift_;
+                __builtin_prefetch(&begins_[first]);
+                pass_on() = Made{h << (64 - shift_), its[k].key & cells, its[k].ways, first};
+            }
+            part = PartEnd{};
+        }
+        used_ = kBlock;
     }
     // Where a filling's keys begin arrives while others are made, and then they do.
     struct Made { std::uint64_t word = 0, full = 0, ways = 0, first = 0; };
@@ -1027,6 +1069,8 @@ private:
     std::vector<std::uint32_t> places_;  // where a part's keys are
     std::vector<std::uint16_t> near_;    // the same for one of fewer than 2^16
     Made waiting_[kWaiting];
+    bool stores_ = false;  // see meet_parts()
+    Keys met_;
     unsigned turn_ = 0;
     std::vector<Four> halves_;  // the other end's keys
     std::vector<std::uint64_t> fulls_;

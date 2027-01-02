@@ -91,6 +91,7 @@ int main() {
             const auto cells = [&](std::uint64_t of) { return row ? of >> (at * width) & ((1ULL << width) - 1) : column(of, at, height, width); };
             lines[row ? 0 : 1].push_back(LayerCount::Line{clues[i], cells(all & ~known), cells(board & known)});
         }
+        LayerCount::few = round % 8 < 4 ? 1 << 16 : 0;
         for (int dir = 0; dir < 2; ++dir) {
             LayerCount layers(lines[dir], lines[1 - dir], 1e9);
             const bool own = LayerCount::mirrored(lines[dir], lines[1 - dir]);
@@ -134,10 +135,12 @@ int main() {
             if (std::isinf(layers.bound()) || !layers.run(~0ULL) || !layers.count(got[dir])) return 2;
             keys = std::max(keys, layers.keys());
             LayerCount::near = 1000;  // parts as large as no board here makes them
+            LayerCount::few = 0;
             LayerCount wide(lines[dir], lines[1 - dir], 1e18);
             unsigned __int128 same = 0;
             if (!wide.run(~0ULL) || !wide.count(same) || same != got[dir]) return 4;
             LayerCount::near = 1 << 16;
+            LayerCount::few = 1 << 16;
             LayerCount cut(lines[dir], lines[1 - dir], 1e18);  // stopped some way in
             static int asked;
             asked = 0;
